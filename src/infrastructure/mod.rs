@@ -1,5 +1,7 @@
 pub mod constants;
+pub mod copilot;
 pub mod database;
+pub mod git;
 pub mod github_oauth;
 pub mod phase_loader;
 pub mod providers;

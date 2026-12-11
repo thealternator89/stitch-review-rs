@@ -24,9 +24,10 @@ use crate::backend::{BackendEvent, ReviewBackend, WorkerPoolStatus};
 use crate::domain::{
     AppSettings, CopilotAuthStatus, CopilotModelInfo, PrKey, PrListItem, PrMetadata, PrReviewState,
     PrTab, ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot, default_parallelism,
-    is_phase_model_missing, lookup_remembered_author_persona, lookup_remembered_repo_path,
-    parse_any_pr_url, pr_author_key, resolve_effective_parallelism, system_cpu_count,
+    is_phase_model_missing, lookup_remembered_author_persona, parse_any_pr_url, pr_author_key,
+    resolve_effective_parallelism, system_cpu_count,
 };
+use crate::infrastructure::git::resolve_repo_path;
 use crate::infrastructure::runtime::spawn_tokio;
 use crate::ui::components::dialogs::open_dirty_repo_dialog;
 use crate::ui::components::model_dropdown::build_model_select_state;
@@ -36,7 +37,7 @@ use crate::ui::popup::configure_subview::{
 use crate::ui::popup::pr_row::{PrRowCallbacks, render_pr_row};
 use crate::ui::popup::progress_subview::{ProgressCallbacks, render_progress_subview};
 use crate::ui::theme::{
-    color_blue, color_blue_surface, color_green, color_red, color_red_surface,
+    color_amber, color_blue, color_blue_surface, color_green, color_red, color_red_surface,
 };
 use crate::ui::window_manager::WindowManager;
 
@@ -53,6 +54,7 @@ pub struct ToolboxPopupView {
     tab_counts: HashMap<PrTab, usize>,
     phases: Vec<ReviewPhase>,
     models: Vec<CopilotModelInfo>,
+    models_loading: bool,
     settings: AppSettings,
     auth_status: CopilotAuthStatus,
     worker_status: WorkerPoolStatus,
@@ -64,6 +66,7 @@ pub struct ToolboxPopupView {
     screen: PopupScreen,
     list_gen: u64,
     progress_gen: u64,
+    models_gen: u64,
     _subscriptions: Vec<Subscription>,
     _draft_subscriptions: Vec<Subscription>,
 }
@@ -95,6 +98,7 @@ impl ToolboxPopupView {
             tab_counts: HashMap::new(),
             phases: Vec::new(),
             models: Vec::new(),
+            models_loading: true,
             settings: AppSettings::default(),
             auth_status: CopilotAuthStatus::Checking,
             worker_status: WorkerPoolStatus::default(),
@@ -106,6 +110,7 @@ impl ToolboxPopupView {
             screen: PopupScreen::List,
             list_gen: 0,
             progress_gen: 0,
+            models_gen: 0,
             _subscriptions: vec![search_sub, activation_sub],
             _draft_subscriptions: Vec::new(),
         };
@@ -140,6 +145,7 @@ impl ToolboxPopupView {
                             }
                             BackendEvent::AuthStatusChanged(auth) => {
                                 this.auth_status = auth;
+                                this.refresh_models(window, cx);
                                 cx.notify();
                             }
                             BackendEvent::SettingsChanged(settings) => {
@@ -177,7 +183,7 @@ impl ToolboxPopupView {
                 })
                 .await;
 
-                let _ = cx.update(|_, cx| {
+                let _ = cx.update(|window, cx| {
                     entity.update(cx, |this, cx| {
                         if let Ok(p) = phases {
                             this.phases = p;
@@ -185,6 +191,7 @@ impl ToolboxPopupView {
                         if let Ok(m) = models {
                             this.models = m;
                         }
+                        this.models_loading = false;
                         if let Ok(s) = settings {
                             this.settings = s;
                         }
@@ -193,6 +200,54 @@ impl ToolboxPopupView {
                         }
                         if let Ok(w) = ws {
                             this.worker_status = w;
+                        }
+                        this.sync_configure_models(window, cx);
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+    }
+
+    fn sync_configure_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let PopupScreen::Configure(ref mut draft) = self.screen {
+            let selected = draft
+                .model_select
+                .read(cx)
+                .selected_value()
+                .cloned()
+                .unwrap_or_else(|| self.settings.copilot_model.clone());
+            if !self.models.is_empty() {
+                draft.model_select = build_model_select_state(&self.models, &selected, window, cx);
+            }
+            if !self.models_loading {
+                for p in &self.phases {
+                    if is_phase_model_missing(p, &self.models, false) {
+                        draft.enabled_phase_ids.remove(&p.id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn refresh_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.models_gen = self.models_gen.wrapping_add(1);
+        let req_gen = self.models_gen;
+        self.models_loading = true;
+        let backend = self.backend.clone();
+        let entity = cx.entity().clone();
+        window
+            .spawn(cx, async move |cx| {
+                let res = spawn_tokio(async move { backend.list_models().await }).await;
+                let _ = cx.update(|window, cx| {
+                    entity.update(cx, |this, cx| {
+                        if this.models_gen != req_gen {
+                            return;
+                        }
+                        this.models_loading = false;
+                        if let Ok(loaded) = res {
+                            this.models = loaded;
+                            this.sync_configure_models(window, cx);
                         }
                         cx.notify();
                     });
@@ -237,12 +292,13 @@ impl ToolboxPopupView {
             .iter()
             .any(|i| i.key == PrKey::from_metadata(&pr) && i.state == PrReviewState::Reviewed);
 
-        if let Some(repo_path) = lookup_repo_path_with_root(&self.settings, &pr.repository_name) {
+        if let Some(repo_path) = resolve_repo_path(&self.settings, &pr.repository_name) {
             let enabled_phase_ids: Vec<String> = self
                 .phases
                 .iter()
                 .filter(|p| {
-                    p.template_error.is_none() && !is_phase_model_missing(p, &self.models, false)
+                    p.template_error.is_none()
+                        && !is_phase_model_missing(p, &self.models, self.models_loading)
                 })
                 .map(|p| p.id.clone())
                 .collect();
@@ -303,7 +359,7 @@ impl ToolboxPopupView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let initial_repo = lookup_repo_path_with_root(&self.settings, &pr.repository_name)
+        let initial_repo = resolve_repo_path(&self.settings, &pr.repository_name)
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
 
@@ -319,7 +375,8 @@ impl ToolboxPopupView {
             .phases
             .iter()
             .filter(|p| {
-                p.template_error.is_none() && !is_phase_model_missing(p, &self.models, false)
+                p.template_error.is_none()
+                    && !is_phase_model_missing(p, &self.models, self.models_loading)
             })
             .map(|p| p.id.clone())
             .collect();
@@ -418,6 +475,9 @@ impl ToolboxPopupView {
             instructions_input,
         }));
         self.refresh_phases(window, cx);
+        if self.models.len() <= 1 && !self.models_loading {
+            self.refresh_models(window, cx);
+        }
         cx.notify();
     }
 
@@ -436,7 +496,11 @@ impl ToolboxPopupView {
                                 for p in &loaded {
                                     if !old_ids.contains(&p.id)
                                         && p.template_error.is_none()
-                                        && !is_phase_model_missing(p, &this.models, false)
+                                        && !is_phase_model_missing(
+                                            p,
+                                            &this.models,
+                                            this.models_loading,
+                                        )
                                     {
                                         draft.enabled_phase_ids.insert(p.id.clone());
                                     }
@@ -644,6 +708,7 @@ impl Render for ToolboxPopupView {
                         draft,
                         &self.phases,
                         &self.models,
+                        self.models_loading,
                         &callbacks,
                         window,
                         cx,
@@ -787,7 +852,24 @@ impl Render for ToolboxPopupView {
             }),
         };
 
-        let copilot_connected = matches!(self.auth_status, CopilotAuthStatus::Connected(_));
+        let (copilot_dot_color, copilot_status_label) = match &self.auth_status {
+            CopilotAuthStatus::Checking => (color_amber(), "Copilot: Checking...".to_string()),
+            CopilotAuthStatus::Connected(info) => {
+                let label = match info
+                    .login
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(login) => format!("Copilot: Connected (@{login})"),
+                    None => "Copilot: Connected".to_string(),
+                };
+                (color_green(), label)
+            }
+            CopilotAuthStatus::Disconnected { .. } => {
+                (color_red(), "Copilot: Disconnected".to_string())
+            }
+        };
 
         v_flex()
             .size_full()
@@ -1112,34 +1194,11 @@ impl Render for ToolboxPopupView {
                                 div()
                                     .size(px(7.))
                                     .rounded(px(999.))
-                                    .bg(if copilot_connected {
-                                        color_green()
-                                    } else {
-                                        color_red()
-                                    }),
+                                    .bg(copilot_dot_color),
                             )
-                            .child(if copilot_connected {
-                                "Copilot: Connected"
-                            } else {
-                                "Copilot: Disconnected"
-                            }),
+                            .child(copilot_status_label),
                     ),
             )
             .into_any_element()
     }
-}
-
-fn lookup_repo_path_with_root(settings: &AppSettings, repo_name: &str) -> Option<PathBuf> {
-    if let Some(remembered) = lookup_remembered_repo_path(settings, repo_name) {
-        return Some(remembered);
-    }
-    let trimmed = repo_name.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    settings
-        .default_repos_dir
-        .as_ref()
-        .map(|root| root.join(trimmed))
-        .filter(|candidate| candidate.is_dir())
 }

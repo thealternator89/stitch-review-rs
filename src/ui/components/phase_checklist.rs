@@ -20,17 +20,19 @@ pub struct PhaseChecklistCallbacks {
     pub on_toggle_critic: Rc<dyn Fn(bool, &mut Window, &mut App)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_phase_checklist(
     phases: &[ReviewPhase],
     enabled_ids: &HashSet<String>,
     models: &[CopilotModelInfo],
+    models_loading: bool,
     critic_enabled: bool,
     callbacks: &PhaseChecklistCallbacks,
     _window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let groups = group_phases_for_render(phases, enabled_ids, models, false);
+    let groups = group_phases_for_render(phases, enabled_ids, models, models_loading);
 
     let mut container = v_flex()
         .w_full()
@@ -56,7 +58,7 @@ pub fn render_phase_checklist(
             .iter()
             .filter_map(|&idx| {
                 let p = &phases[idx];
-                (!is_phase_model_missing(p, models, false)).then(|| p.id.clone())
+                (!is_phase_model_missing(p, models, models_loading)).then(|| p.id.clone())
             })
             .collect();
 
@@ -107,7 +109,7 @@ pub fn render_phase_checklist(
 
         for idx in group.phase_indices {
             let phase = &phases[idx];
-            let missing_model = is_phase_model_missing(phase, models, false);
+            let missing_model = is_phase_model_missing(phase, models, models_loading);
             let checked = !missing_model && enabled_ids.contains(&phase.id);
             let phase_id = phase.id.clone();
             let on_toggle_phase = callbacks.on_toggle_phase.clone();

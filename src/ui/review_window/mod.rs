@@ -16,9 +16,10 @@ use gpui_kit::{
 use crate::backend::{BackendEvent, ReviewBackend};
 use crate::domain::{
     PersistedPrReview, PrKey, PrReviewState, ReviewComment, ReviewCommentStatus, ReviewJobConfig,
-    default_parallelism, lookup_remembered_author_persona, lookup_remembered_repo_path,
-    pr_author_key, resolve_effective_parallelism, system_cpu_count,
+    default_parallelism, lookup_remembered_author_persona, pr_author_key,
+    resolve_effective_parallelism, system_cpu_count,
 };
+use crate::infrastructure::git::resolve_repo_path;
 use crate::infrastructure::runtime::spawn_tokio;
 use crate::ui::components::comment_card::{
     CommentCardCallbacks, render_changed_files_panel, render_comment_card,
@@ -192,8 +193,7 @@ impl ReviewResultsWindow {
                 .await;
 
                 if let (Ok(settings), Ok(phases), Ok(models)) = (settings, phases, models)
-                    && let Some(repo_path) =
-                        lookup_remembered_repo_path(&settings, &pr.repository_name)
+                    && let Some(repo_path) = resolve_repo_path(&settings, &pr.repository_name)
                 {
                     let enabled_phase_ids: Vec<String> = phases
                         .into_iter()

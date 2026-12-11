@@ -21,10 +21,10 @@ use gpui_kit::{
 
 use crate::backend::{BackendEvent, ConnectorKind, ReviewBackend};
 use crate::domain::{
-    AppSettings, CopilotAuthStatus, CopilotModelInfo, GitHubLoginState, MAX_PERSONA_GUIDELINES_LEN,
-    MAX_PERSONA_NAME_LEN, MAX_PERSONAS, ReviewPersona, SecretUpdates, ThemeMode,
-    UsageTelemetrySummary, default_parallelism, max_parallelism_limit, system_cpu_count,
-    validate_personas,
+    AppSettings, CopilotAuthSource, CopilotAuthStatus, CopilotModelInfo, GitHubLoginState,
+    MAX_PERSONA_GUIDELINES_LEN, MAX_PERSONA_NAME_LEN, MAX_PERSONAS, ReviewPersona, SecretUpdates,
+    ThemeMode, UsageTelemetrySummary, default_parallelism, max_parallelism_limit,
+    system_cpu_count, validate_personas,
 };
 use crate::infrastructure::runtime::spawn_tokio;
 use crate::ui::components::model_dropdown::{ModelOption, build_model_select_state};
@@ -111,6 +111,9 @@ pub struct SettingsWindow {
     per_pr_slider: Entity<SliderState>,
     worktree_dir_input: Entity<InputState>,
     repos_root_input: Entity<InputState>,
+
+    models_gen: u64,
+    auth_gen: u64,
 
     _subscriptions: Vec<Subscription>,
     _slider_subs: Vec<Subscription>,
@@ -238,6 +241,8 @@ impl SettingsWindow {
             per_pr_slider,
             worktree_dir_input,
             repos_root_input,
+            models_gen: 0,
+            auth_gen: 0,
             _subscriptions: vec![wt_sub, root_sub],
             _slider_subs: vec![g_sub, p_sub],
             _model_sub: None,
@@ -255,10 +260,11 @@ impl SettingsWindow {
         window
             .spawn(cx, async move |cx| {
                 while let Ok(ev) = rx.recv().await {
-                    let ok = cx.update(|_, cx| {
+                    let ok = cx.update(|window, cx| {
                         entity.update(cx, |this, cx| match ev {
                             BackendEvent::AuthStatusChanged(auth) => {
                                 this.auth_status = auth;
+                                this.refresh_models(window, cx);
                                 cx.notify();
                             }
                             BackendEvent::GitHubLoginUpdated(login) => {
@@ -308,6 +314,8 @@ impl SettingsWindow {
                         }
                         if let Ok(s) = settings {
                             this.apply_loaded_settings(s, window, cx);
+                        } else {
+                            this.rebuild_model_select(window, cx);
                         }
                         cx.notify();
                     });
@@ -354,22 +362,93 @@ impl SettingsWindow {
         self.repos_root_input
             .update(cx, |i, cx| i.set_value(root_str, window, cx));
 
-        if !self.models.is_empty() {
-            let select = build_model_select_state(&self.models, &s.copilot_model, window, cx);
-            let sub = cx.subscribe(&select, |this, _, event, cx| {
-                if let SelectEvent::Confirm(Some(model_id)) = event {
-                    this.settings.copilot_model = model_id.clone();
-                    this.persist_settings_only(cx);
-                    cx.notify();
-                }
-            });
-            self._model_sub = Some(sub);
-            self.model_select = Some(select);
-        }
-
-        self.rebuild_persona_rows(&s.pr_reviewer.personas, window, cx);
         self.settings = s;
+        self.rebuild_model_select(window, cx);
+        self.rebuild_persona_rows(&self.settings.pr_reviewer.personas.clone(), window, cx);
         self.sync_concurrency_sliders(cx);
+    }
+
+    fn rebuild_model_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.models.is_empty() {
+            return;
+        }
+        let select = build_model_select_state(&self.models, &self.settings.copilot_model, window, cx);
+        let sub = cx.subscribe(&select, |this, _, event, cx| {
+            if let SelectEvent::Confirm(Some(model_id)) = event {
+                this.settings.copilot_model = model_id.clone();
+                this.persist_settings_only(cx);
+                cx.notify();
+            }
+        });
+        self._model_sub = Some(sub);
+        self.model_select = Some(select);
+    }
+
+    fn refresh_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.models_gen = self.models_gen.wrapping_add(1);
+        let req_gen = self.models_gen;
+        let backend = self.backend.clone();
+        let entity = cx.entity().clone();
+        window
+            .spawn(cx, async move |cx| {
+                let res = spawn_tokio(async move { backend.list_models().await }).await;
+                let _ = cx.update(|window, cx| {
+                    entity.update(cx, |this, cx| {
+                        if this.models_gen != req_gen {
+                            return;
+                        }
+                        if let Ok(models) = res {
+                            this.models = models;
+                            this.rebuild_model_select(window, cx);
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+    }
+
+    fn refresh_copilot_status_and_models(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.auth_gen = self.auth_gen.wrapping_add(1);
+        self.models_gen = self.models_gen.wrapping_add(1);
+        let auth_gen = self.auth_gen;
+        let models_gen = self.models_gen;
+        self.auth_status = CopilotAuthStatus::Checking;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        let entity = cx.entity().clone();
+        window
+            .spawn(cx, async move |cx| {
+                let (auth_res, models_res) = spawn_tokio(async move {
+                    let auth = backend.get_auth_status().await;
+                    let models = backend.list_models().await;
+                    (auth, models)
+                })
+                .await;
+
+                let _ = cx.update(|window, cx| {
+                    entity.update(cx, |this, cx| {
+                        if this.auth_gen == auth_gen
+                            && let Ok(auth) = auth_res
+                        {
+                            this.auth_status = auth;
+                        }
+                        if this.models_gen == models_gen
+                            && let Ok(models) = models_res
+                        {
+                            this.models = models;
+                            this.rebuild_model_select(window, cx);
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
     }
 
     fn sync_concurrency_sliders(&mut self, cx: &mut Context<Self>) {
@@ -907,6 +986,17 @@ impl SettingsWindow {
     fn render_copilot_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let is_connected = matches!(self.auth_status, CopilotAuthStatus::Connected(_));
+        let is_checking = matches!(self.auth_status, CopilotAuthStatus::Checking);
+        let is_oauth_connected = matches!(
+            &self.auth_status,
+            CopilotAuthStatus::Connected(info)
+                if info.auth_source == Some(CopilotAuthSource::GitHubOAuth)
+        );
+        let is_cli_connected = matches!(
+            &self.auth_status,
+            CopilotAuthStatus::Connected(info)
+                if info.auth_source == Some(CopilotAuthSource::ImplicitCli)
+        );
 
         let status_detail = match &self.auth_status {
             CopilotAuthStatus::Checking => "Checking Copilot authentication...".to_string(),
@@ -920,6 +1010,18 @@ impl SettingsWindow {
             CopilotAuthStatus::Disconnected { error, .. } => {
                 error.clone().unwrap_or_else(|| "Not signed in".to_string())
             }
+        };
+        let runtime_detail = match &self.auth_status {
+            CopilotAuthStatus::Connected(info) => {
+                match (info.cli_version.as_deref(), info.protocol_version.as_deref()) {
+                    (Some(cli), Some(proto)) => {
+                        Some(format!("Copilot CLI v{cli} (protocol v{proto})"))
+                    }
+                    (Some(cli), None) => Some(format!("Copilot CLI v{cli}")),
+                    _ => None,
+                }
+            }
+            _ => None,
         };
 
         v_flex()
@@ -956,7 +1058,13 @@ impl SettingsWindow {
                                     } else {
                                         color_amber()
                                     })
-                                    .child(if is_connected { "Connected" } else { "Disconnected" }),
+                                    .child(if is_checking {
+                                        "Checking..."
+                                    } else if is_connected {
+                                        "Connected"
+                                    } else {
+                                        "Disconnected"
+                                    }),
                             ),
                     )
                     .child(
@@ -965,6 +1073,15 @@ impl SettingsWindow {
                             .text_color(theme.muted_foreground)
                             .child(status_detail),
                     )
+                    .when_some(runtime_detail, |el, rt| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_color(theme.muted_foreground)
+                                .child(rt),
+                        )
+                    })
                     .child(match &self.login_state {
                         GitHubLoginState::AwaitingAuthorization {
                             user_code,
@@ -1111,7 +1228,7 @@ impl SettingsWindow {
                             .into_any_element(),
                         GitHubLoginState::Idle => h_flex()
                             .gap_2()
-                            .when(!is_connected, |el| {
+                            .when(!is_connected || is_cli_connected, |el| {
                                 el.child(
                                     Button::new("oauth-sign-in")
                                         .primary()
@@ -1141,7 +1258,7 @@ impl SettingsWindow {
                                         })),
                                 )
                             })
-                            .when(is_connected, |el| {
+                            .when(is_oauth_connected, |el| {
                                 el.child(
                                     Button::new("oauth-sign-out")
                                         .ghost()
@@ -1161,6 +1278,17 @@ impl SettingsWindow {
                                         })),
                                 )
                             })
+                            .child(
+                                Button::new("copilot-refresh-status")
+                                    .ghost()
+                                    .small()
+                                    .disabled(is_checking)
+                                    .icon(Icon::new(LucideIcon::RefreshCw).xsmall())
+                                    .label("Refresh")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.refresh_copilot_status_and_models(window, cx);
+                                    })),
+                            )
                             .into_any_element(),
                     })
                     .child(
@@ -1182,7 +1310,19 @@ impl SettingsWindow {
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.sidebar)
-                    .child(div().text_sm().font_semibold().child("Default Copilot Model"))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_sm().font_semibold().child("Default Copilot Model"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{} model(s) available", self.models.len())),
+                            ),
+                    )
                     .when_some(self.model_select.as_ref(), |el, sel| {
                         el.child(Select::new(sel))
                     }),

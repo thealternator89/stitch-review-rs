@@ -9,14 +9,15 @@ use tokio::sync::{RwLock, broadcast, watch};
 
 use crate::backend::{BackendEvent, ConnectorKind, ReviewBackend, WorkerPoolStatus};
 use crate::domain::{
-    AppSettings, CopilotAuthInfo, CopilotAuthSource, CopilotAuthStatus, CopilotModelInfo,
-    GitHubLoginState, PersistedPrReview, PrKey, PrListItem, PrMetadata, PrReviewState,
-    PrSearchType, PrTab, ReviewCommentStatus, ReviewJobConfig, ReviewPhase,
-    ReviewProgressSnapshot, SecretUpdates, UsageTelemetrySummary, WorktreeCheckResult,
-    WorktreeCleanResult, default_parallelism, max_parallelism_limit, parse_any_pr_url,
-    system_cpu_count,
+    AppSettings, CopilotAuthStatus, CopilotModelInfo, GitHubLoginState, PersistedPrReview, PrKey,
+    PrListItem, PrMetadata, PrReviewState, PrSearchType, PrTab, ReviewCommentStatus,
+    ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot, SecretUpdates, UsageTelemetrySummary,
+    WorktreeCheckResult, WorktreeCleanResult, default_parallelism, max_parallelism_limit,
+    parse_any_pr_url, system_cpu_count,
 };
+use crate::infrastructure::copilot::CopilotService;
 use crate::infrastructure::database::Database;
+use crate::infrastructure::git::GitService;
 use crate::infrastructure::github_oauth::{DevicePollResult, GitHubAuthService};
 use crate::infrastructure::phase_loader::{
     default_pr_reviewer_dir, ensure_pr_reviewer_dirs, load_phases_from_dir, open_directory_in_os,
@@ -44,6 +45,8 @@ pub struct LiveBackend {
     phases_dir: PathBuf,
     cached_settings: Arc<RwLock<AppSettings>>,
     github_auth: Arc<GitHubAuthService>,
+    git: Arc<GitService>,
+    copilot: Arc<CopilotService>,
     remote_prs: Arc<RwLock<RemotePrCache>>,
     oauth_cancel_tx: Arc<tokio::sync::Mutex<Option<watch::Sender<bool>>>>,
     auto_poll_tx: watch::Sender<Option<u64>>,
@@ -72,6 +75,11 @@ impl LiveBackend {
         let initial_settings = settings_store.load()?;
         let initial_poll = initial_settings.auto_poll_interval_secs;
         let github_auth = Arc::new(GitHubAuthService::new(settings_store.clone())?);
+        let git = Arc::new(GitService::new());
+        let copilot = Arc::new(CopilotService::new(
+            settings_store.clone(),
+            github_auth.clone(),
+        ));
         let (events_tx, _) = broadcast::channel(256);
         let (auto_poll_tx, _) = watch::channel(initial_poll);
         Ok(Self {
@@ -80,6 +88,8 @@ impl LiveBackend {
             phases_dir,
             cached_settings: Arc::new(RwLock::new(initial_settings)),
             github_auth,
+            git,
+            copilot,
             remote_prs: Arc::new(RwLock::new(RemotePrCache::default())),
             oauth_cancel_tx: Arc::new(tokio::sync::Mutex::new(None)),
             auto_poll_tx,
@@ -416,94 +426,17 @@ impl ReviewBackend for LiveBackend {
     }
 
     async fn list_models(&self) -> anyhow::Result<Vec<CopilotModelInfo>> {
-        Ok(vec![CopilotModelInfo {
-            id: "auto".to_string(),
-            name: "Auto (Recommended)".to_string(),
-            billing_multiplier: None,
-        }])
+        match self.copilot.list_models().await {
+            Ok(models) => Ok(models),
+            Err(err) => {
+                eprintln!("Warning: failed to fetch Copilot models ({err}); using fallback.");
+                Ok(CopilotService::fallback_models())
+            }
+        }
     }
 
     async fn get_auth_status(&self) -> anyhow::Result<CopilotAuthStatus> {
-        let store = self.settings_store.clone();
-        let maybe_token =
-            tokio::task::spawn_blocking(move || store.load_github_oauth_token()).await??;
-        let Some(mut token) = maybe_token else {
-            return Ok(CopilotAuthStatus::Disconnected {
-                info: None,
-                error: Some(
-                    "Not signed in via GitHub OAuth (Copilot CLI probe arrives in Milestone 4)."
-                        .to_string(),
-                ),
-            });
-        };
-
-        let now = Utc::now();
-        let mut refreshed = false;
-        if token.needs_refresh(now) && token.can_refresh(now) {
-            match self
-                .github_auth
-                .refresh_stored_token(Some(&token.access_token))
-                .await
-            {
-                Ok(new_tok) => {
-                    token = new_tok;
-                    refreshed = true;
-                }
-                Err(err) => {
-                    return Ok(CopilotAuthStatus::Disconnected {
-                        info: None,
-                        error: Some(err.to_string()),
-                    });
-                }
-            }
-        }
-
-        match self
-            .github_auth
-            .fetch_authenticated_login(&token.access_token)
-            .await
-        {
-            Ok(login) => Ok(CopilotAuthStatus::Connected(CopilotAuthInfo {
-                is_authenticated: true,
-                auth_source: Some(CopilotAuthSource::GitHubOAuth),
-                login: Some(login),
-                auth_type: Some("oauth".to_string()),
-                host: Some("github.com".to_string()),
-                status_message: Some("Authenticated via GitHub Device Flow".to_string()),
-                cli_version: None,
-                protocol_version: None,
-            })),
-            Err(first_err) => {
-                if !refreshed
-                    && token.can_refresh(Utc::now())
-                    && let Ok(new_tok) = self
-                        .github_auth
-                        .refresh_stored_token(Some(&token.access_token))
-                        .await
-                    && let Ok(login) = self
-                        .github_auth
-                        .fetch_authenticated_login(&new_tok.access_token)
-                        .await
-                {
-                    return Ok(CopilotAuthStatus::Connected(CopilotAuthInfo {
-                        is_authenticated: true,
-                        auth_source: Some(CopilotAuthSource::GitHubOAuth),
-                        login: Some(login),
-                        auth_type: Some("oauth".to_string()),
-                        host: Some("github.com".to_string()),
-                        status_message: Some(
-                            "Authenticated via GitHub Device Flow".to_string(),
-                        ),
-                        cli_version: None,
-                        protocol_version: None,
-                    }));
-                }
-                Ok(CopilotAuthStatus::Disconnected {
-                    info: None,
-                    error: Some(first_err.to_string()),
-                })
-            }
-        }
+        Ok(self.copilot.resolve_and_check_auth().await)
     }
 
     async fn get_worker_status(&self) -> anyhow::Result<WorkerPoolStatus> {
@@ -581,6 +514,15 @@ impl ReviewBackend for LiveBackend {
         let ws = Self::compute_worker_status(&saved);
         *self.cached_settings.write().await = saved.clone();
         let _ = self.auto_poll_tx.send_replace(saved.auto_poll_interval_secs);
+
+        self.copilot.stop().await;
+        let copilot = self.copilot.clone();
+        let tx = self.events_tx.clone();
+        runtime().spawn(async move {
+            let status = copilot.resolve_and_check_auth().await;
+            let _ = tx.send(BackendEvent::AuthStatusChanged(status));
+        });
+
         self.emit(BackendEvent::SettingsChanged(saved));
         self.emit(BackendEvent::WorkerPoolChanged(ws));
         Ok(msg)
@@ -627,6 +569,7 @@ impl ReviewBackend for LiveBackend {
 
         let auth = self.github_auth.clone();
         let store = self.settings_store.clone();
+        let copilot = self.copilot.clone();
         let tx = self.events_tx.clone();
         let mut interval_secs = device.interval.max(5);
         let device_code = device.device_code;
@@ -678,20 +621,8 @@ impl ReviewBackend for LiveBackend {
                             return;
                         }
 
-                        let login = auth.fetch_authenticated_login(&token.access_token).await.ok();
-                        let connected = CopilotAuthStatus::Connected(CopilotAuthInfo {
-                            is_authenticated: true,
-                            auth_source: Some(CopilotAuthSource::GitHubOAuth),
-                            login,
-                            auth_type: Some("oauth".to_string()),
-                            host: Some("github.com".to_string()),
-                            status_message: Some(
-                                "Authenticated via GitHub Device Flow".to_string(),
-                            ),
-                            cli_version: None,
-                            protocol_version: None,
-                        });
-                        let _ = tx.send(BackendEvent::AuthStatusChanged(connected));
+                        let auth_status = copilot.resolve_and_check_auth().await;
+                        let _ = tx.send(BackendEvent::AuthStatusChanged(auth_status));
                         let _ = tx.send(BackendEvent::GitHubLoginUpdated(GitHubLoginState::Idle));
                         return;
                     }
@@ -717,12 +648,10 @@ impl ReviewBackend for LiveBackend {
         }
         let store = self.settings_store.clone();
         tokio::task::spawn_blocking(move || store.delete_github_oauth_token()).await??;
-        let status = CopilotAuthStatus::Disconnected {
-            info: None,
-            error: Some("Signed out".to_string()),
-        };
+        self.copilot.stop().await;
+        let next_status = self.copilot.resolve_and_check_auth().await;
         self.emit(BackendEvent::GitHubLoginUpdated(GitHubLoginState::Idle));
-        self.emit(BackendEvent::AuthStatusChanged(status));
+        self.emit(BackendEvent::AuthStatusChanged(next_status));
         Ok(())
     }
 
@@ -765,11 +694,26 @@ impl ReviewBackend for LiveBackend {
     }
 
     async fn check_orphan_worktrees(&self) -> anyhow::Result<WorktreeCheckResult> {
-        Ok(WorktreeCheckResult::default())
+        let base_dir = {
+            let guard = self.cached_settings.read().await;
+            guard.git_worktree_base_dir.clone()
+        };
+        let Some(dir) = base_dir else {
+            anyhow::bail!("Configure a Git Worktree Base Directory first.");
+        };
+        let git = self.git.clone();
+        tokio::task::spawn_blocking(move || git.check_worktrees(&dir)).await?
     }
 
     async fn clean_orphan_worktrees(&self) -> anyhow::Result<WorktreeCleanResult> {
-        Ok(WorktreeCleanResult::default())
+        let base_dir = {
+            let guard = self.cached_settings.read().await;
+            guard.git_worktree_base_dir.clone()
+        };
+        let Some(dir) = base_dir else {
+            anyhow::bail!("Configure a Git Worktree Base Directory first.");
+        };
+        self.git.clean_worktrees(&dir).await
     }
 
     async fn open_phases_folder(&self) -> anyhow::Result<PathBuf> {
@@ -1004,6 +948,47 @@ mod tests {
         let counts = backend.tab_counts().await.unwrap();
         assert_eq!(counts.get(&PrTab::All), Some(&2));
         assert_eq!(counts.get(&PrTab::Reviewed), Some(&1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_backend_checks_and_cleans_orphan_worktrees() {
+        let dir = temp_dir("worktrees");
+        let phases_dir = dir.join("pr-reviewer");
+        let wt_base = dir.join("wt_base");
+        ensure_pr_reviewer_dirs(&phases_dir).unwrap();
+        std::fs::create_dir_all(&wt_base).unwrap();
+
+        let store = Arc::new(SettingsStore::with_backend(
+            dir.join("settings.json"),
+            "stitch-review-test",
+            Arc::new(MemorySecretBackend::new()),
+        ));
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let backend = LiveBackend::with_components(store, db, phases_dir).unwrap();
+
+        // Errors when git_worktree_base_dir is unset
+        assert!(backend.check_orphan_worktrees().await.is_err());
+
+        let mut settings = backend.get_settings().await.unwrap();
+        settings.git_worktree_base_dir = Some(wt_base.clone());
+        backend
+            .save_settings(settings, SecretUpdates::default())
+            .await
+            .unwrap();
+
+        let orphan = wt_base.join("my-repo_pr_101_stale");
+        std::fs::create_dir_all(&orphan).unwrap();
+
+        let check = backend.check_orphan_worktrees().await.unwrap();
+        assert_eq!(check.directories.len(), 1);
+        assert_eq!(check.directories[0], orphan);
+
+        let cleaned = backend.clean_orphan_worktrees().await.unwrap();
+        assert_eq!(cleaned.removed, 1);
+        assert!(cleaned.errors.is_empty());
+        assert!(!orphan.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

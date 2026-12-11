@@ -9,6 +9,7 @@ async-trait = "0.1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 directories = "6"
+github-copilot-sdk = { version = "1", default-features = false, features = ["runtime"] }
 globset = "0.4"
 gpui-kit = "0.7"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
