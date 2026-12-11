@@ -23,7 +23,8 @@ use crate::backend::{BackendEvent, ConnectorKind, ReviewBackend};
 use crate::domain::{
     AppSettings, CopilotAuthStatus, CopilotModelInfo, GitHubLoginState, MAX_PERSONA_GUIDELINES_LEN,
     MAX_PERSONA_NAME_LEN, MAX_PERSONAS, ReviewPersona, SecretUpdates, ThemeMode,
-    default_parallelism, max_parallelism_limit, system_cpu_count, validate_personas,
+    UsageTelemetrySummary, default_parallelism, max_parallelism_limit, system_cpu_count,
+    validate_personas,
 };
 use crate::infrastructure::runtime::spawn_tokio;
 use crate::ui::components::model_dropdown::{ModelOption, build_model_select_state};
@@ -84,6 +85,7 @@ pub struct SettingsWindow {
     models: Vec<CopilotModelInfo>,
     auth_status: CopilotAuthStatus,
     login_state: GitHubLoginState,
+    usage_summary: UsageTelemetrySummary,
     status_banner: Option<(bool, String)>,
 
     // Connectors inputs
@@ -111,6 +113,8 @@ pub struct SettingsWindow {
     repos_root_input: Entity<InputState>,
 
     _subscriptions: Vec<Subscription>,
+    _slider_subs: Vec<Subscription>,
+    _model_sub: Option<Subscription>,
     _persona_subs: Vec<Subscription>,
 }
 
@@ -188,6 +192,27 @@ impl SettingsWindow {
             cx.notify();
         });
 
+        let wt_sub = cx.subscribe(&worktree_dir_input, |this, input, event, cx| {
+            if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                let val = input.read(cx).value().trim().to_string();
+                let next = (!val.is_empty()).then(|| PathBuf::from(val));
+                if this.settings.git_worktree_base_dir != next {
+                    this.settings.git_worktree_base_dir = next;
+                    this.persist_settings_only(cx);
+                }
+            }
+        });
+        let root_sub = cx.subscribe(&repos_root_input, |this, input, event, cx| {
+            if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                let val = input.read(cx).value().trim().to_string();
+                let next = (!val.is_empty()).then(|| PathBuf::from(val));
+                if this.settings.default_repos_dir != next {
+                    this.settings.default_repos_dir = next;
+                    this.persist_settings_only(cx);
+                }
+            }
+        });
+
         let mut view = Self {
             backend: backend.clone(),
             active_tab: SettingsTab::Connectors,
@@ -195,6 +220,7 @@ impl SettingsWindow {
             models: Vec::new(),
             auth_status: CopilotAuthStatus::Checking,
             login_state: GitHubLoginState::Idle,
+            usage_summary: UsageTelemetrySummary::default(),
             status_banner: None,
             azure_org_input,
             azure_project_input,
@@ -212,7 +238,9 @@ impl SettingsWindow {
             per_pr_slider,
             worktree_dir_input,
             repos_root_input,
-            _subscriptions: vec![g_sub, p_sub],
+            _subscriptions: vec![wt_sub, root_sub],
+            _slider_subs: vec![g_sub, p_sub],
+            _model_sub: None,
             _persona_subs: Vec::new(),
         };
 
@@ -257,11 +285,12 @@ impl SettingsWindow {
         let entity = cx.entity().clone();
         window
             .spawn(cx, async move |cx| {
-                let (settings, models, auth) = spawn_tokio(async move {
+                let (settings, models, auth, usage) = spawn_tokio(async move {
                     tokio::join!(
                         backend.get_settings(),
                         backend.list_models(),
                         backend.get_auth_status(),
+                        backend.get_usage_summary(),
                     )
                 })
                 .await;
@@ -273,6 +302,9 @@ impl SettingsWindow {
                         }
                         if let Ok(a) = auth {
                             this.auth_status = a;
+                        }
+                        if let Ok(u) = usage {
+                            this.usage_summary = u;
                         }
                         if let Ok(s) = settings {
                             this.apply_loaded_settings(s, window, cx);
@@ -331,12 +363,78 @@ impl SettingsWindow {
                     cx.notify();
                 }
             });
-            self._subscriptions.push(sub);
+            self._model_sub = Some(sub);
             self.model_select = Some(select);
         }
 
         self.rebuild_persona_rows(&s.pr_reviewer.personas, window, cx);
         self.settings = s;
+        self.sync_concurrency_sliders(cx);
+    }
+
+    fn sync_concurrency_sliders(&mut self, cx: &mut Context<Self>) {
+        let cpu = system_cpu_count();
+        let max_g = max_parallelism_limit(cpu).max(1);
+        let g = self
+            .settings
+            .global_parallelism
+            .unwrap_or_else(|| default_parallelism(cpu))
+            .clamp(1, max_g);
+        let p = self
+            .settings
+            .per_pr_parallelism
+            .unwrap_or(2)
+            .clamp(1, g);
+
+        self.global_slider = cx.new(|_| {
+            SliderState::new()
+                .min(1.0)
+                .max(max_g as f32)
+                .step(1.0)
+                .default_value(g as f32)
+        });
+        self.per_pr_slider = cx.new(|_| {
+            SliderState::new()
+                .min(1.0)
+                .max(g as f32)
+                .step(1.0)
+                .default_value(p as f32)
+        });
+
+        let g_sub = cx.subscribe(&self.global_slider, |this, _, event, cx| {
+            let val = match event {
+                SliderEvent::Change(v) | SliderEvent::Release(v) => v.start().round() as usize,
+            };
+            let cpu = system_cpu_count();
+            let max_g = max_parallelism_limit(cpu).max(1);
+            let next_g = val.clamp(1, max_g);
+            this.settings.global_parallelism = Some(next_g);
+            let cur_p = this.settings.per_pr_parallelism.unwrap_or(2).clamp(1, next_g);
+            this.settings.per_pr_parallelism = Some(cur_p);
+            if matches!(event, SliderEvent::Release(_)) {
+                this.persist_settings_only(cx);
+                this.sync_concurrency_sliders(cx);
+            }
+            cx.notify();
+        });
+
+        let p_sub = cx.subscribe(&self.per_pr_slider, |this, _, event, cx| {
+            let val = match event {
+                SliderEvent::Change(v) | SliderEvent::Release(v) => v.start().round() as usize,
+            };
+            let g = this
+                .settings
+                .global_parallelism
+                .unwrap_or_else(|| default_parallelism(system_cpu_count()))
+                .max(1);
+            this.settings.per_pr_parallelism = Some(val.clamp(1, g));
+            if matches!(event, SliderEvent::Release(_)) {
+                this.persist_settings_only(cx);
+            }
+            cx.notify();
+        });
+
+        self._slider_subs = vec![g_sub, p_sub];
     }
 
     fn rebuild_persona_rows(
@@ -433,12 +531,23 @@ impl SettingsWindow {
             .spawn(cx, async move |cx| {
                 let res = spawn_tokio(async move { backend.save_settings(settings, secrets).await })
                     .await;
-                let _ = cx.update(|_, cx| {
+                let _ = cx.update(|window, cx| {
                     entity.update(cx, |this, cx| {
-                        this.status_banner = Some(match res {
-                            Ok(()) => (true, "Connectors & credentials saved.".to_string()),
-                            Err(e) => (false, format!("Save failed: {e}")),
-                        });
+                        match res {
+                            Ok(()) => {
+                                this.azure_pat_input
+                                    .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+                                this.github_pat_input
+                                    .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+                                this.conf_token_input
+                                    .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+                                this.status_banner =
+                                    Some((true, "Connectors & credentials saved.".to_string()));
+                            }
+                            Err(e) => {
+                                this.status_banner = Some((false, format!("Save failed: {e}")));
+                            }
+                        }
                         cx.notify();
                     });
                 });
@@ -715,12 +824,21 @@ impl SettingsWindow {
                                 let ent = cx.entity().clone();
                                 window
                                     .spawn(cx, async move |cx| {
-                                        let res = spawn_tokio(async move {
-                                            backend.import_from_stitch().await
+                                        let (res, reloaded) = spawn_tokio(async move {
+                                            let r = backend.import_from_stitch().await;
+                                            let s = if r.is_ok() {
+                                                backend.get_settings().await.ok()
+                                            } else {
+                                                None
+                                            };
+                                            (r, s)
                                         })
                                         .await;
-                                        let _ = cx.update(|_, cx| {
+                                        let _ = cx.update(|window, cx| {
                                             ent.update(cx, |this, cx| {
+                                                if let Some(s) = reloaded {
+                                                    this.apply_loaded_settings(s, window, cx);
+                                                }
                                                 this.status_banner = Some(match res {
                                                     Ok(msg) => (true, msg),
                                                     Err(e) => (false, format!("{e}")),
@@ -1502,14 +1620,46 @@ impl SettingsWindow {
                                     .small()
                                     .icon(Icon::new(LucideIcon::FolderOpen).xsmall())
                                     .label("Open Phases Folder")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.status_banner = Some((
-                                            true,
-                                            "Phases directory (~/.stitch/pr-reviewer/) will be wired to OS open in Milestone 2.".into(),
-                                        ));
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let backend = this.backend.clone();
+                                        let ent = cx.entity().clone();
+                                        window
+                                            .spawn(cx, async move |cx| {
+                                                let res = spawn_tokio(async move {
+                                                    backend.open_phases_folder().await
+                                                })
+                                                .await;
+                                                let _ = cx.update(|_, cx| {
+                                                    ent.update(cx, |this, cx| {
+                                                        this.status_banner = Some(match res {
+                                                            Ok(dir) => (
+                                                                true,
+                                                                format!(
+                                                                    "Opened {}",
+                                                                    dir.display()
+                                                                ),
+                                                            ),
+                                                            Err(e) => (false, format!("{e}")),
+                                                        });
+                                                        cx.notify();
+                                                    });
+                                                });
+                                            })
+                                            .detach();
                                     })),
                             ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(format!(
+                                "Reviewed PRs: {} · Logged sessions: {} · Tokens: {} in / {} out",
+                                self.usage_summary.reviewed_pr_count,
+                                self.usage_summary.session_count,
+                                self.usage_summary.total_input_tokens,
+                                self.usage_summary.total_output_tokens,
+                            )),
                     )
                     .child(
                         div()

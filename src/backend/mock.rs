@@ -14,7 +14,7 @@ use crate::domain::{
     PhaseRunStatus, PhaseUsage, PrDiffFile, PrDiffStatus, PrErrorInfo, PrHostType, PrKey,
     PrListItem, PrMetadata, PrReviewerSettingsConfig, PrTab, ReviewComment, ReviewCommentStatus,
     ReviewCommentType, ReviewJobConfig, ReviewPersona, ReviewPhase, ReviewProgressSnapshot,
-    SecretUpdates, WorktreeCheckResult, WorktreeCleanResult, parse_any_pr_url,
+    SecretUpdates, UsageTelemetrySummary, WorktreeCheckResult, WorktreeCleanResult, parse_any_pr_url,
     resolve_billing_multiplier, system_cpu_count,
 };
 use crate::infrastructure::runtime::runtime;
@@ -602,6 +602,29 @@ impl ReviewBackend for MockBackend {
             removed: 1,
             errors: Vec::new(),
         })
+    }
+
+    async fn open_phases_folder(&self) -> anyhow::Result<PathBuf> {
+        let dir = crate::infrastructure::phase_loader::default_pr_reviewer_dir();
+        crate::infrastructure::phase_loader::ensure_pr_reviewer_dirs(&dir)?;
+        crate::infrastructure::phase_loader::open_directory_in_os(&dir)?;
+        Ok(dir)
+    }
+
+    async fn get_usage_summary(&self) -> anyhow::Result<UsageTelemetrySummary> {
+        let guard = self.state.read().await;
+        let mut summary = UsageTelemetrySummary::default();
+        for rec in &guard.prs {
+            if let Some(ref rev) = rec.review {
+                summary.reviewed_pr_count += 1;
+                summary.session_count += 1;
+                summary.total_input_tokens += rev.usage.input_tokens;
+                summary.total_output_tokens += rev.usage.output_tokens;
+                summary.total_cache_read_tokens += rev.usage.cache_read_tokens;
+                summary.total_cost += rev.usage.cost;
+            }
+        }
+        Ok(summary)
     }
 }
 

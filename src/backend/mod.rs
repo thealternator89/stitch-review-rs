@@ -1,3 +1,4 @@
+pub mod live;
 pub mod mock;
 
 use std::collections::HashMap;
@@ -9,7 +10,8 @@ use tokio::sync::broadcast;
 use crate::domain::{
     AppSettings, CopilotAuthStatus, CopilotModelInfo, GitHubLoginState, PersistedPrReview,
     PrErrorInfo, PrKey, PrListItem, PrMetadata, PrTab, ReviewJobConfig, ReviewPhase,
-    ReviewProgressSnapshot, SecretUpdates, WorktreeCheckResult, WorktreeCleanResult,
+    ReviewProgressSnapshot, SecretUpdates, UsageTelemetrySummary, WorktreeCheckResult,
+    WorktreeCleanResult,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,4 +106,6 @@ pub trait ReviewBackend: Send + Sync {
 
     async fn check_orphan_worktrees(&self) -> anyhow::Result<WorktreeCheckResult>;
     async fn clean_orphan_worktrees(&self) -> anyhow::Result<WorktreeCleanResult>;
+    async fn open_phases_folder(&self) -> anyhow::Result<PathBuf>;
+    async fn get_usage_summary(&self) -> anyhow::Result<UsageTelemetrySummary>;
 }

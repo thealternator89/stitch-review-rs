@@ -8,30 +8,48 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
+use crate::backend::live::LiveBackend;
 use crate::backend::mock::MockBackend;
 use crate::backend::{BackendEvent, ReviewBackend};
 use crate::domain::{PrTab, ThemeMode};
-use crate::infrastructure::runtime::spawn_tokio;
+use crate::infrastructure::runtime::{runtime, spawn_tokio};
 use crate::ui::tray::{TrayAction, TrayController};
 use crate::ui::window_manager::WindowManager;
 
 fn main() {
     let mock_enabled = std::env::var("STITCH_REVIEW_MOCK")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(true);
-    if !mock_enabled {
-        eprintln!("Note: Milestone 1 runs with MockBackend (STITCH_REVIEW_MOCK=1).");
-    }
+        .unwrap_or(false);
 
-    let mock_backend = Arc::new(MockBackend::new());
-    mock_backend.start_initial_demo();
-    let backend: Arc<dyn ReviewBackend> = mock_backend;
+    let (backend, initial_theme): (Arc<dyn ReviewBackend>, ThemeMode) = if mock_enabled {
+        let mock_backend = Arc::new(MockBackend::new());
+        mock_backend.start_initial_demo();
+        (mock_backend, ThemeMode::Auto)
+    } else {
+        match LiveBackend::new() {
+            Ok(live) => {
+                let theme = runtime()
+                    .block_on(live.get_settings())
+                    .map(|s| s.theme)
+                    .unwrap_or(ThemeMode::Auto);
+                (Arc::new(live), theme)
+            }
+            Err(err) => {
+                eprintln!(
+                    "Error: failed to initialize LiveBackend ({err}); falling back to MockBackend."
+                );
+                let mock_backend = Arc::new(MockBackend::new());
+                mock_backend.start_initial_demo();
+                (mock_backend, ThemeMode::Auto)
+            }
+        }
+    };
 
     gpui_kit::application()
         .with_assets(branding::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            WindowManager::init(backend.clone(), ThemeMode::Auto, cx);
+            WindowManager::init(backend.clone(), initial_theme, cx);
 
             // Create system tray icon on the main thread inside run().
             let (tray_tx, mut tray_rx) = mpsc::unbounded_channel();

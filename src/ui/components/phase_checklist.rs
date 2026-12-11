@@ -41,6 +41,15 @@ pub fn render_phase_checklist(
         .border_color(theme.border)
         .bg(theme.sidebar);
 
+    if groups.is_empty() {
+        container = container.child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("No phase markdown files found in ~/.stitch/pr-reviewer/phases/."),
+        );
+    }
+
     for (g_idx, group) in groups.into_iter().enumerate() {
         let selectable_phase_ids: Vec<String> = group
             .phase_indices

@@ -233,7 +233,7 @@ impl ToolboxPopupView {
             .iter()
             .any(|i| i.key == PrKey::from_metadata(&pr) && i.state == PrReviewState::Reviewed);
 
-        if let Some(repo_path) = lookup_remembered_repo_path(&self.settings, &pr.repository_name) {
+        if let Some(repo_path) = lookup_repo_path_with_root(&self.settings, &pr.repository_name) {
             let enabled_phase_ids: Vec<String> = self
                 .phases
                 .iter()
@@ -299,7 +299,7 @@ impl ToolboxPopupView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let initial_repo = lookup_remembered_repo_path(&self.settings, &pr.repository_name)
+        let initial_repo = lookup_repo_path_with_root(&self.settings, &pr.repository_name)
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
 
@@ -413,7 +413,38 @@ impl ToolboxPopupView {
             critic_enabled: self.settings.pr_reviewer.critic_enabled,
             instructions_input,
         }));
+        self.refresh_phases(window, cx);
         cx.notify();
+    }
+
+    fn refresh_phases(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        let entity = cx.entity().clone();
+        window
+            .spawn(cx, async move |cx| {
+                let res = spawn_tokio(async move { backend.load_phases().await }).await;
+                let _ = cx.update(|_, cx| {
+                    entity.update(cx, |this, cx| {
+                        if let Ok(loaded) = res {
+                            let old_ids: HashSet<String> =
+                                this.phases.iter().map(|p| p.id.clone()).collect();
+                            if let PopupScreen::Configure(ref mut draft) = this.screen {
+                                for p in &loaded {
+                                    if !old_ids.contains(&p.id)
+                                        && p.template_error.is_none()
+                                        && !is_phase_model_missing(p, &this.models, false)
+                                    {
+                                        draft.enabled_phase_ids.insert(p.id.clone());
+                                    }
+                                }
+                            }
+                            this.phases = loaded;
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
     }
 
     fn open_progress_for_pr(
@@ -809,6 +840,7 @@ impl Render for ToolboxPopupView {
                                                         let _ = cx.update(|window, cx| {
                                                             ent.update(cx, |this, cx| {
                                                                 this.refreshing = false;
+                                                                this.refresh_phases(window, cx);
                                                                 this.reload_prs(window, cx);
                                                             });
                                                         });
@@ -1043,4 +1075,19 @@ impl Render for ToolboxPopupView {
             )
             .into_any_element()
     }
+}
+
+fn lookup_repo_path_with_root(settings: &AppSettings, repo_name: &str) -> Option<PathBuf> {
+    if let Some(remembered) = lookup_remembered_repo_path(settings, repo_name) {
+        return Some(remembered);
+    }
+    let trimmed = repo_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    settings
+        .default_repos_dir
+        .as_ref()
+        .map(|root| root.join(trimmed))
+        .filter(|candidate| candidate.is_dir())
 }

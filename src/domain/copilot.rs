@@ -48,6 +48,16 @@ pub struct PhaseUsage {
     pub multiplier: f64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsageTelemetrySummary {
+    pub session_count: usize,
+    pub reviewed_pr_count: usize,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cache_read_tokens: u64,
+    pub total_cost: f64,
+}
+
 pub fn lookup_model_billing_multiplier(
     models: &[CopilotModelInfo],
     model_id: &str,
