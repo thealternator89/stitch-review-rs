@@ -28,11 +28,13 @@ fn main() {
     } else {
         match LiveBackend::new() {
             Ok(live) => {
+                let live = Arc::new(live);
                 let theme = runtime()
                     .block_on(live.get_settings())
                     .map(|s| s.theme)
                     .unwrap_or(ThemeMode::Auto);
-                (Arc::new(live), theme)
+                live.start_background_tasks();
+                (live, theme)
             }
             Err(err) => {
                 eprintln!(

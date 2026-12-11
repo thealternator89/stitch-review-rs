@@ -35,7 +35,9 @@ use crate::ui::popup::configure_subview::{
 };
 use crate::ui::popup::pr_row::{PrRowCallbacks, render_pr_row};
 use crate::ui::popup::progress_subview::{ProgressCallbacks, render_progress_subview};
-use crate::ui::theme::{color_blue, color_blue_surface, color_green, color_red};
+use crate::ui::theme::{
+    color_blue, color_blue_surface, color_green, color_red, color_red_surface,
+};
 use crate::ui::window_manager::WindowManager;
 
 enum PopupScreen {
@@ -58,6 +60,7 @@ pub struct ToolboxPopupView {
     search_input: Entity<InputState>,
     search_query: String,
     refreshing: bool,
+    popup_error: Option<String>,
     screen: PopupScreen,
     list_gen: u64,
     progress_gen: u64,
@@ -99,6 +102,7 @@ impl ToolboxPopupView {
             search_input,
             search_query: String::new(),
             refreshing: false,
+            popup_error: None,
             screen: PopupScreen::List,
             list_gen: 0,
             progress_gen: 0,
@@ -828,18 +832,23 @@ impl Render for ToolboxPopupView {
                                             .icon(Icon::new(LucideIcon::RefreshCw).xsmall())
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.refreshing = true;
+                                                this.popup_error = None;
                                                 cx.notify();
                                                 let backend = this.backend.clone();
                                                 let ent = cx.entity().clone();
                                                 window
                                                     .spawn(cx, async move |cx| {
-                                                        let _ = spawn_tokio(async move {
+                                                        let res = spawn_tokio(async move {
                                                             backend.refresh_prs().await
                                                         })
                                                         .await;
                                                         let _ = cx.update(|window, cx| {
                                                             ent.update(cx, |this, cx| {
                                                                 this.refreshing = false;
+                                                                if let Err(err) = res {
+                                                                    this.popup_error =
+                                                                        Some(err.to_string());
+                                                                }
                                                                 this.refresh_phases(window, cx);
                                                                 this.reload_prs(window, cx);
                                                             });
@@ -944,6 +953,8 @@ impl Render for ToolboxPopupView {
                                         .xsmall()
                                         .label(format!("Load PR #{}", parsed.pr_number))
                                         .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.popup_error = None;
+                                            cx.notify();
                                             let backend = this.backend.clone();
                                             let u = url_text.clone();
                                             let ent = cx.entity().clone();
@@ -955,18 +966,25 @@ impl Render for ToolboxPopupView {
                                                     .await;
                                                     let _ = cx.update(|window, cx| {
                                                         ent.update(cx, |this, cx| {
-                                                            if res.is_ok() {
-                                                                this.active_tab = PrTab::All;
-                                                                this.search_query.clear();
-                                                                this.search_input.update(
-                                                                    cx,
-                                                                    |inp, cx| {
-                                                                        inp.set_value(
-                                                                            "", window, cx,
-                                                                        );
-                                                                    },
-                                                                );
-                                                                this.reload_prs(window, cx);
+                                                            match res {
+                                                                Ok(_) => {
+                                                                    this.active_tab = PrTab::All;
+                                                                    this.search_query.clear();
+                                                                    this.search_input.update(
+                                                                        cx,
+                                                                        |inp, cx| {
+                                                                            inp.set_value(
+                                                                                "", window, cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                    this.reload_prs(window, cx);
+                                                                }
+                                                                Err(err) => {
+                                                                    this.popup_error =
+                                                                        Some(err.to_string());
+                                                                    cx.notify();
+                                                                }
                                                             }
                                                         });
                                                     });
@@ -977,6 +995,40 @@ impl Render for ToolboxPopupView {
                         )
                     }),
             )
+            .when_some(self.popup_error.clone(), |el, err_msg| {
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .mx_3()
+                        .mt_2()
+                        .p_2()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .rounded(theme.radius)
+                        .bg(color_red_surface())
+                        .border_1()
+                        .border_color(color_red())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(color_red())
+                                .child(err_msg),
+                        )
+                        .child(
+                            Button::new("popup-dismiss-err")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(LucideIcon::X).xsmall())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.popup_error = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             // 4 Tabs
             .child(
                 h_flex()

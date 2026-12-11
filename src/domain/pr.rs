@@ -240,6 +240,30 @@ pub struct WorktreeCleanResult {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TicketData {
+    pub id: Option<String>,
+    pub title: String,
+    pub description: String,
+    pub acceptance_criteria: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocPageData {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownDoc {
+    pub id: String,
+    pub title: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

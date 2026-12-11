@@ -502,7 +502,7 @@ impl SettingsWindow {
         });
     }
 
-    fn save_connectors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn extract_connector_form(&mut self, cx: &mut Context<Self>) -> (AppSettings, SecretUpdates) {
         self.settings.connectors.azure_dev_ops.org =
             self.azure_org_input.read(cx).value().trim().to_string();
         self.settings.connectors.azure_dev_ops.project =
@@ -523,8 +523,11 @@ impl SettingsWindow {
             github_token: (!gh_tok.is_empty()).then_some(gh_tok),
             confluence_token: (!conf_tok.is_empty()).then_some(conf_tok),
         };
+        (self.settings.clone(), secrets)
+    }
 
-        let settings = self.settings.clone();
+    fn save_connectors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (settings, secrets) = self.extract_connector_form(cx);
         let backend = self.backend.clone();
         let entity = cx.entity().clone();
         window
@@ -869,13 +872,27 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let (settings, secrets) = self.extract_connector_form(cx);
+        self.status_banner = Some((true, "Testing connection...".to_string()));
+        cx.notify();
+
         let backend = self.backend.clone();
         let entity = cx.entity().clone();
         window
             .spawn(cx, async move |cx| {
-                let res = spawn_tokio(async move { backend.test_connection(kind).await }).await;
-                let _ = cx.update(|_, cx| {
+                let res = spawn_tokio(async move {
+                    backend.save_settings(settings, secrets).await?;
+                    backend.test_connection(kind).await
+                })
+                .await;
+                let _ = cx.update(|window, cx| {
                     entity.update(cx, |this, cx| {
+                        this.azure_pat_input
+                            .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+                        this.github_pat_input
+                            .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+                        this.conf_token_input
+                            .update(cx, |i, cx| i.set_value(String::new(), window, cx));
                         this.status_banner = Some(match res {
                             Ok(msg) => (true, msg),
                             Err(e) => (false, format!("{e}")),
@@ -952,10 +969,12 @@ impl SettingsWindow {
                         GitHubLoginState::AwaitingAuthorization {
                             user_code,
                             verification_uri,
+                            copied,
                             ..
                         } => {
                             let code_copy = user_code.clone();
                             let uri_open = verification_uri.clone();
+                            let is_copied = *copied;
                             v_flex()
                                 .p_3()
                                 .gap_2()
@@ -989,14 +1008,22 @@ impl SettingsWindow {
                                                 .ghost()
                                                 .xsmall()
                                                 .icon(Icon::new(LucideIcon::Copy).xsmall())
-                                                .label("Copy")
-                                                .on_click(move |_, _, cx| {
+                                                .label(if is_copied { "Copied" } else { "Copy" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.write_to_clipboard(
                                                         ClipboardItem::new_string(
                                                             code_copy.clone(),
                                                         ),
                                                     );
-                                                }),
+                                                    if let GitHubLoginState::AwaitingAuthorization {
+                                                        ref mut copied,
+                                                        ..
+                                                    } = this.login_state
+                                                    {
+                                                        *copied = true;
+                                                        cx.notify();
+                                                    }
+                                                })),
                                         )
                                         .child(
                                             Button::new("oauth-open-uri")
@@ -1007,6 +1034,23 @@ impl SettingsWindow {
                                                 .on_click(move |_, _, cx| {
                                                     cx.open_url(&uri_open);
                                                 }),
+                                        )
+                                        .child(
+                                            Button::new("oauth-cancel")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    let backend = this.backend.clone();
+                                                    window
+                                                        .spawn(cx, async move |_| {
+                                                            let _ = spawn_tokio(async move {
+                                                                backend.sign_out_github().await
+                                                            })
+                                                            .await;
+                                                        })
+                                                        .detach();
+                                                })),
                                         ),
                                 )
                                 .into_any_element()
@@ -1021,7 +1065,51 @@ impl SettingsWindow {
                             .text_color(color_blue())
                             .child("Verifying GitHub authorization...")
                             .into_any_element(),
-                        _ => h_flex()
+                        GitHubLoginState::Failed(err) => v_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .p_2()
+                                    .rounded(theme.radius)
+                                    .bg(color_red_surface())
+                                    .border_1()
+                                    .border_color(color_red())
+                                    .text_xs()
+                                    .text_color(color_red())
+                                    .child(err.clone()),
+                            )
+                            .child(
+                                h_flex().gap_2().child(
+                                    Button::new("oauth-retry-sign-in")
+                                        .primary()
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::LogIn).xsmall())
+                                        .label("Sign in with GitHub")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let backend = this.backend.clone();
+                                            let ent = cx.entity().clone();
+                                            window
+                                                .spawn(cx, async move |cx| {
+                                                    let res = spawn_tokio(async move {
+                                                        backend.start_github_oauth().await
+                                                    })
+                                                    .await;
+                                                    if let Err(err) = res {
+                                                        let _ = cx.update(|_, cx| {
+                                                            ent.update(cx, |this, cx| {
+                                                                this.status_banner =
+                                                                    Some((false, err.to_string()));
+                                                                cx.notify();
+                                                            });
+                                                        });
+                                                    }
+                                                })
+                                                .detach();
+                                        })),
+                                ),
+                            )
+                            .into_any_element(),
+                        GitHubLoginState::Idle => h_flex()
                             .gap_2()
                             .when(!is_connected, |el| {
                                 el.child(
@@ -1032,12 +1120,22 @@ impl SettingsWindow {
                                         .label("Sign in with GitHub")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             let backend = this.backend.clone();
+                                            let ent = cx.entity().clone();
                                             window
-                                                .spawn(cx, async move |_| {
-                                                    let _ = spawn_tokio(async move {
+                                                .spawn(cx, async move |cx| {
+                                                    let res = spawn_tokio(async move {
                                                         backend.start_github_oauth().await
                                                     })
                                                     .await;
+                                                    if let Err(err) = res {
+                                                        let _ = cx.update(|_, cx| {
+                                                            ent.update(cx, |this, cx| {
+                                                                this.status_banner =
+                                                                    Some((false, err.to_string()));
+                                                                cx.notify();
+                                                            });
+                                                        });
+                                                    }
                                                 })
                                                 .detach();
                                         })),
