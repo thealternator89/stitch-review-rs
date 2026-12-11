@@ -1,0 +1,1844 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{Duration as ChronoDuration, Utc};
+use tokio::sync::{RwLock, broadcast, watch};
+
+use crate::backend::{BackendEvent, ConnectorKind, ReviewBackend, WorkerPoolStatus};
+use crate::domain::{
+    AppSettings, CodeContextLine, CopilotAuthInfo, CopilotAuthSource, CopilotAuthStatus,
+    CopilotModelInfo, CopilotUsage, GitHubLoginState, PersistedPrReview, PhaseProgress,
+    PhaseRunStatus, PhaseUsage, PrDiffFile, PrDiffStatus, PrErrorInfo, PrHostType, PrKey,
+    PrListItem, PrMetadata, PrReviewerSettingsConfig, PrTab, ReviewComment, ReviewCommentStatus,
+    ReviewCommentType, ReviewJobConfig, ReviewPersona, ReviewPhase, ReviewProgressSnapshot,
+    SecretUpdates, WorktreeCheckResult, WorktreeCleanResult, parse_any_pr_url,
+    resolve_billing_multiplier, system_cpu_count,
+};
+use crate::infrastructure::runtime::runtime;
+
+#[derive(Debug, Clone)]
+struct MockPrRecord {
+    metadata: PrMetadata,
+    tabs: HashSet<PrTab>,
+    state: crate::domain::PrReviewState,
+    queue_position: Option<usize>,
+    active_status_snippet: Option<String>,
+    last_error: Option<PrErrorInfo>,
+    progress: Option<ReviewProgressSnapshot>,
+    review: Option<PersistedPrReview>,
+}
+
+struct MockState {
+    prs: Vec<MockPrRecord>,
+    phases: Vec<ReviewPhase>,
+    models: Vec<CopilotModelInfo>,
+    settings: AppSettings,
+    auth_status: CopilotAuthStatus,
+    cancel_channels: HashMap<PrKey, watch::Sender<bool>>,
+    active_sessions: usize,
+    demo_started: bool,
+}
+
+pub struct MockBackend {
+    state: Arc<RwLock<MockState>>,
+    events_tx: broadcast::Sender<BackendEvent>,
+}
+
+impl Default for MockBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MockBackend {
+    pub fn new() -> Self {
+        let (events_tx, _) = broadcast::channel(256);
+        let state = build_initial_mock_state();
+        Self {
+            state: Arc::new(RwLock::new(state)),
+            events_tx,
+        }
+    }
+
+    /// Starts a gentle background simulation for PR #142 so the UI shows live progress on launch.
+    /// Kept separate from `MockBackend::new()` so unit tests remain deterministic.
+    pub fn start_initial_demo(&self) {
+        let state = self.state.clone();
+        let tx = self.events_tx.clone();
+        runtime().spawn(async move {
+            let key = {
+                let mut guard = state.write().await;
+                if guard.demo_started {
+                    return;
+                }
+                guard.demo_started = true;
+                PrKey::new(PrHostType::Azure, "my-repo", "142")
+            };
+
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            {
+                let mut guard = state.write().await;
+                guard.cancel_channels.insert(key.clone(), cancel_tx);
+            }
+
+            let config = ReviewJobConfig {
+                repo_path: PathBuf::from("/Users/dev/repos/my-repo"),
+                enabled_phase_ids: vec![
+                    "010-definition-of-done.md".into(),
+                    "020-security-audit.md".into(),
+                    "030-performance.md".into(),
+                    "040-style-guide.md".into(),
+                ],
+                model_override: "auto".into(),
+                persona_name: "Strict Reviewer".into(),
+                per_pr_parallelism: 2,
+                critic_enabled: true,
+                custom_instructions: String::new(),
+            };
+
+            run_mock_pipeline(state, tx, key, config, cancel_rx, 1).await;
+        });
+    }
+
+    fn emit(&self, event: BackendEvent) {
+        let _ = self.events_tx.send(event);
+    }
+}
+
+#[async_trait]
+impl ReviewBackend for MockBackend {
+    fn subscribe(&self) -> broadcast::Receiver<BackendEvent> {
+        self.events_tx.subscribe()
+    }
+
+    async fn list_prs(&self, tab: PrTab) -> anyhow::Result<Vec<PrListItem>> {
+        let guard = self.state.read().await;
+        let mut items: Vec<PrListItem> = guard
+            .prs
+            .iter()
+            .filter(|rec| rec.tabs.contains(&tab))
+            .map(to_pr_list_item)
+            .collect();
+
+        if tab == PrTab::Reviewed {
+            items.sort_by_key(|a| std::cmp::Reverse(a.reviewed_at));
+        }
+        Ok(items)
+    }
+
+    async fn tab_counts(&self) -> anyhow::Result<HashMap<PrTab, usize>> {
+        let guard = self.state.read().await;
+        let mut counts = HashMap::new();
+        for tab in PrTab::ALL {
+            let count = guard.prs.iter().filter(|r| r.tabs.contains(&tab)).count();
+            counts.insert(tab, count);
+        }
+        Ok(counts)
+    }
+
+    async fn refresh_prs(&self) -> anyhow::Result<()> {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        self.emit(BackendEvent::PrListChanged);
+        Ok(())
+    }
+
+    async fn resolve_pr_url(&self, url: &str) -> anyhow::Result<PrListItem> {
+        let Some((host_type, parsed)) = parse_any_pr_url(url) else {
+            anyhow::bail!("Could not parse PR URL. Expected an Azure DevOps or GitHub PR URL.");
+        };
+
+        let key = PrKey::new(host_type, &parsed.repo_name, parsed.pr_number.to_string());
+        let mut guard = self.state.write().await;
+
+        if let Some(existing) = guard.prs.iter().find(|r| PrKey::from_metadata(&r.metadata) == key)
+        {
+            return Ok(to_pr_list_item(existing));
+        }
+
+        let new_rec = MockPrRecord {
+            metadata: PrMetadata {
+                id: parsed.pr_number.to_string(),
+                title: format!(
+                    "Loaded PR #{} in {} ({})",
+                    parsed.pr_number,
+                    parsed.repo_name,
+                    host_type.label()
+                ),
+                description: "Loaded directly from PR URL.".to_string(),
+                source_branch: "feature/from-url".to_string(),
+                target_branch: "main".to_string(),
+                author: "Alex Rivera".to_string(),
+                author_unique_name: "alex@example.com".to_string(),
+                repository_name: parsed.repo_name.clone(),
+                repository_id: Some(format!("repo-{}", parsed.repo_name)),
+                host_type,
+                url: Some(url.trim().to_string()),
+            },
+            tabs: [PrTab::All].into_iter().collect(),
+            state: crate::domain::PrReviewState::Ready,
+            queue_position: None,
+            active_status_snippet: None,
+            last_error: None,
+            progress: None,
+            review: None,
+        };
+        let item = to_pr_list_item(&new_rec);
+        guard.prs.insert(0, new_rec);
+        drop(guard);
+
+        self.emit(BackendEvent::PrListChanged);
+        Ok(item)
+    }
+
+    async fn enqueue_review(&self, pr: PrMetadata, config: ReviewJobConfig) -> anyhow::Result<()> {
+        let key = PrKey::from_metadata(&pr);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        let worker_status = {
+            let mut guard = self.state.write().await;
+
+            // Remember repo path on start
+            if !config.repo_path.as_os_str().is_empty() {
+                guard
+                    .settings
+                    .repo_paths
+                    .insert(pr.repository_name.clone(), config.repo_path.clone());
+            }
+
+            // Collect phases before mutably borrowing guard.prs
+            let phases: Vec<PhaseProgress> = config
+                .enabled_phase_ids
+                .iter()
+                .filter_map(|id| guard.phases.iter().find(|p| &p.id == id))
+                .map(|p| PhaseProgress {
+                    id: p.id.clone(),
+                    title: p.title.clone(),
+                    group: p.group.clone(),
+                    status: PhaseRunStatus::Pending,
+                    status_text: None,
+                    reason: None,
+                    comment_count: 0,
+                })
+                .collect();
+
+            if phases.is_empty() {
+                anyhow::bail!("Select at least one review phase.");
+            }
+
+            let Some(rec) = guard
+                .prs
+                .iter_mut()
+                .find(|r| PrKey::from_metadata(&r.metadata) == key)
+            else {
+                anyhow::bail!("PR not found in mock store");
+            };
+
+            let snapshot = ReviewProgressSnapshot {
+                pr_key: key.clone(),
+                pr_title: pr.title.clone(),
+                commit_sha: Some("a1b2c3d".to_string()),
+                diff_files: sample_diff_files(),
+                phases,
+                critic_status: config.critic_enabled.then_some(PhaseRunStatus::Pending),
+                critic_status_text: None,
+            };
+
+            rec.state = crate::domain::PrReviewState::Pending;
+            rec.queue_position = Some(1);
+            rec.active_status_snippet = Some("Queued for worker...".to_string());
+            rec.last_error = None;
+            rec.progress = Some(snapshot);
+
+            guard.cancel_channels.insert(key.clone(), cancel_tx);
+            compute_worker_status(&guard)
+        };
+
+        self.emit(BackendEvent::PrListChanged);
+        self.emit(BackendEvent::WorkerPoolChanged(worker_status));
+
+        let state_arc = self.state.clone();
+        let tx = self.events_tx.clone();
+        runtime().spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            if *cancel_rx.borrow() {
+                return;
+            }
+            run_mock_pipeline(state_arc, tx, key, config, cancel_rx, 0).await;
+        });
+
+        Ok(())
+    }
+
+    async fn cancel_review(&self, pr_key: &PrKey) -> anyhow::Result<()> {
+        let worker_status = {
+            let mut guard = self.state.write().await;
+            if let Some(cancel_tx) = guard.cancel_channels.remove(pr_key) {
+                let _ = cancel_tx.send(true);
+            }
+            if let Some(rec) = guard
+                .prs
+                .iter_mut()
+                .find(|r| PrKey::from_metadata(&r.metadata) == *pr_key)
+            {
+                let revert_state = if rec.review.is_some() {
+                    crate::domain::PrReviewState::Reviewed
+                } else {
+                    crate::domain::PrReviewState::Ready
+                };
+                rec.state = revert_state;
+                rec.queue_position = None;
+                rec.active_status_snippet = None;
+                rec.progress = None;
+                rec.last_error = Some(PrErrorInfo {
+                    message: "Review cancelled by user.".to_string(),
+                    is_dirty_repo: false,
+                    occurred_at: Utc::now(),
+                });
+            }
+            compute_worker_status(&guard)
+        };
+
+        self.emit(BackendEvent::PrListChanged);
+        self.emit(BackendEvent::WorkerPoolChanged(worker_status));
+        Ok(())
+    }
+
+    async fn dismiss_error(&self, pr_key: &PrKey) -> anyhow::Result<()> {
+        let mut guard = self.state.write().await;
+        if let Some(rec) = guard
+            .prs
+            .iter_mut()
+            .find(|r| PrKey::from_metadata(&r.metadata) == *pr_key)
+        {
+            rec.last_error = None;
+        }
+        drop(guard);
+        self.emit(BackendEvent::PrListChanged);
+        Ok(())
+    }
+
+    async fn get_review_progress(
+        &self,
+        pr_key: &PrKey,
+    ) -> anyhow::Result<Option<ReviewProgressSnapshot>> {
+        let guard = self.state.read().await;
+        Ok(guard
+            .prs
+            .iter()
+            .find(|r| PrKey::from_metadata(&r.metadata) == *pr_key)
+            .and_then(|r| r.progress.clone()))
+    }
+
+    async fn get_review_result(
+        &self,
+        pr_key: &PrKey,
+    ) -> anyhow::Result<Option<PersistedPrReview>> {
+        let guard = self.state.read().await;
+        Ok(guard
+            .prs
+            .iter()
+            .find(|r| PrKey::from_metadata(&r.metadata) == *pr_key)
+            .and_then(|r| r.review.clone()))
+    }
+
+    async fn post_comment(
+        &self,
+        pr_key: &PrKey,
+        comment_id: &str,
+        edited_text: Option<String>,
+    ) -> anyhow::Result<PersistedPrReview> {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        let updated = {
+            let mut guard = self.state.write().await;
+            let rec = guard
+                .prs
+                .iter_mut()
+                .find(|r| PrKey::from_metadata(&r.metadata) == *pr_key)
+                .ok_or_else(|| anyhow::anyhow!("PR not found"))?;
+            let review = rec
+                .review
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("No persisted review found"))?;
+
+            let mut target_sig: Option<(String, Option<String>, Option<usize>)> = None;
+            for c in review
+                .critiqued_comments
+                .iter_mut()
+                .chain(review.raw_comments.iter_mut())
+            {
+                if c.id == comment_id {
+                    target_sig = Some((c.comment.clone(), c.file.clone(), c.line));
+                    if let Some(ref text) = edited_text {
+                        c.comment = text.clone();
+                    }
+                    c.posted = true;
+                }
+            }
+
+            if let Some((orig_text, file, line)) = target_sig {
+                for c in review
+                    .critiqued_comments
+                    .iter_mut()
+                    .chain(review.raw_comments.iter_mut())
+                {
+                    if !c.posted
+                        && c.comment == orig_text
+                        && c.file == file
+                        && c.line == line
+                    {
+                        if let Some(ref text) = edited_text {
+                            c.comment = text.clone();
+                        }
+                        c.posted = true;
+                    }
+                }
+            }
+
+            review.clone()
+        };
+
+        self.emit(BackendEvent::ReviewResultUpdated(pr_key.clone()));
+        self.emit(BackendEvent::PrListChanged);
+        Ok(updated)
+    }
+
+    async fn set_comment_dismissed(
+        &self,
+        pr_key: &PrKey,
+        comment_id: &str,
+        dismissed: bool,
+    ) -> anyhow::Result<PersistedPrReview> {
+        let updated = {
+            let mut guard = self.state.write().await;
+            let rec = guard
+                .prs
+                .iter_mut()
+                .find(|r| PrKey::from_metadata(&r.metadata) == *pr_key)
+                .ok_or_else(|| anyhow::anyhow!("PR not found"))?;
+            let review = rec
+                .review
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("No persisted review found"))?;
+
+            if dismissed {
+                review.dismissed_ids.insert(comment_id.to_string());
+            } else {
+                review.dismissed_ids.remove(comment_id);
+            }
+            review.clone()
+        };
+
+        self.emit(BackendEvent::ReviewResultUpdated(pr_key.clone()));
+        Ok(updated)
+    }
+
+    async fn load_phases(&self) -> anyhow::Result<Vec<ReviewPhase>> {
+        Ok(self.state.read().await.phases.clone())
+    }
+
+    async fn list_models(&self) -> anyhow::Result<Vec<CopilotModelInfo>> {
+        Ok(self.state.read().await.models.clone())
+    }
+
+    async fn get_auth_status(&self) -> anyhow::Result<CopilotAuthStatus> {
+        Ok(self.state.read().await.auth_status.clone())
+    }
+
+    async fn get_worker_status(&self) -> anyhow::Result<WorkerPoolStatus> {
+        let guard = self.state.read().await;
+        Ok(compute_worker_status(&guard))
+    }
+
+    async fn get_settings(&self) -> anyhow::Result<AppSettings> {
+        Ok(self.state.read().await.settings.clone())
+    }
+
+    async fn save_settings(
+        &self,
+        mut settings: AppSettings,
+        secrets: SecretUpdates,
+    ) -> anyhow::Result<()> {
+        if let Some(pat) = secrets.azure_pat {
+            settings.connectors.azure_dev_ops.pat = (!pat.trim().is_empty()).then_some(pat);
+        }
+        if let Some(tok) = secrets.github_token {
+            settings.connectors.github.token = (!tok.trim().is_empty()).then_some(tok);
+        }
+        if let Some(tok) = secrets.confluence_token {
+            settings.connectors.atlassian.token = (!tok.trim().is_empty()).then_some(tok);
+        }
+
+        let worker_status = {
+            let mut guard = self.state.write().await;
+            guard.settings = settings.clone();
+            compute_worker_status(&guard)
+        };
+
+        self.emit(BackendEvent::SettingsChanged(settings));
+        self.emit(BackendEvent::WorkerPoolChanged(worker_status));
+        Ok(())
+    }
+
+    async fn remember_repo_path(&self, repo_name: &str, path: PathBuf) -> anyhow::Result<()> {
+        let settings = {
+            let mut guard = self.state.write().await;
+            guard
+                .settings
+                .repo_paths
+                .insert(repo_name.to_string(), path);
+            guard.settings.clone()
+        };
+        self.emit(BackendEvent::SettingsChanged(settings));
+        Ok(())
+    }
+
+    async fn remember_author_persona(
+        &self,
+        author_key: &str,
+        persona_name: &str,
+    ) -> anyhow::Result<()> {
+        let settings = {
+            let mut guard = self.state.write().await;
+            guard
+                .settings
+                .author_personas
+                .insert(author_key.to_string(), persona_name.to_string());
+            guard.settings.clone()
+        };
+        self.emit(BackendEvent::SettingsChanged(settings));
+        Ok(())
+    }
+
+    async fn import_from_stitch(&self) -> anyhow::Result<String> {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Ok("Imported 2 connectors, 2 personas, and 2 repo mappings from Stitch (Mock).".to_string())
+    }
+
+    async fn start_github_oauth(&self) -> anyhow::Result<()> {
+        let state_arc = self.state.clone();
+        let tx = self.events_tx.clone();
+        self.emit(BackendEvent::GitHubLoginUpdated(
+            GitHubLoginState::RequestingCode,
+        ));
+
+        runtime().spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = tx.send(BackendEvent::GitHubLoginUpdated(
+                GitHubLoginState::AwaitingAuthorization {
+                    user_code: "STCH-4829".to_string(),
+                    verification_uri: "https://github.com/login/device".to_string(),
+                    expires_at: Utc::now() + ChronoDuration::minutes(15),
+                    copied: false,
+                },
+            ));
+
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let _ = tx.send(BackendEvent::GitHubLoginUpdated(GitHubLoginState::Verifying));
+
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let connected = CopilotAuthStatus::Connected(CopilotAuthInfo {
+                is_authenticated: true,
+                auth_source: Some(CopilotAuthSource::GitHubOAuth),
+                login: Some("mock-reviewer".to_string()),
+                auth_type: Some("oauth".to_string()),
+                host: Some("github.com".to_string()),
+                status_message: Some("Authenticated via GitHub Device Flow (Mock)".to_string()),
+                cli_version: Some("1.0.0-mock".to_string()),
+                protocol_version: Some("2".to_string()),
+            });
+            state_arc.write().await.auth_status = connected.clone();
+            let _ = tx.send(BackendEvent::AuthStatusChanged(connected));
+            let _ = tx.send(BackendEvent::GitHubLoginUpdated(GitHubLoginState::Idle));
+        });
+
+        Ok(())
+    }
+
+    async fn sign_out_github(&self) -> anyhow::Result<()> {
+        let disconnected = CopilotAuthStatus::Disconnected {
+            info: None,
+            error: Some("Signed out".to_string()),
+        };
+        self.state.write().await.auth_status = disconnected.clone();
+        self.emit(BackendEvent::AuthStatusChanged(disconnected));
+        Ok(())
+    }
+
+    async fn test_connection(&self, connector: ConnectorKind) -> anyhow::Result<String> {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let guard = self.state.read().await;
+        match connector {
+            ConnectorKind::AzureDevOps => {
+                if guard.settings.connectors.azure_dev_ops.org.trim().is_empty() {
+                    anyhow::bail!("Azure DevOps Organization is required.");
+                }
+                Ok(format!(
+                    "Connected to Azure DevOps org '{}' (Mock).",
+                    guard.settings.connectors.azure_dev_ops.org
+                ))
+            }
+            ConnectorKind::GitHub => Ok("Connected to GitHub API as @mock-reviewer (Mock).".into()),
+            ConnectorKind::Confluence => {
+                if guard.settings.connectors.atlassian.url.trim().is_empty() {
+                    anyhow::bail!("Confluence URL is required.");
+                }
+                Ok("Connected to Atlassian Confluence (Mock).".into())
+            }
+        }
+    }
+
+    async fn check_orphan_worktrees(&self) -> anyhow::Result<WorktreeCheckResult> {
+        Ok(WorktreeCheckResult {
+            directories: vec![PathBuf::from("/tmp/stitch-worktrees/my-repo_pr_118_old")],
+        })
+    }
+
+    async fn clean_orphan_worktrees(&self) -> anyhow::Result<WorktreeCleanResult> {
+        Ok(WorktreeCleanResult {
+            removed: 1,
+            errors: Vec::new(),
+        })
+    }
+}
+
+async fn run_mock_pipeline(
+    state_arc: Arc<RwLock<MockState>>,
+    tx: broadcast::Sender<BackendEvent>,
+    key: PrKey,
+    config: ReviewJobConfig,
+    cancel_rx: watch::Receiver<bool>,
+    start_phase_idx: usize,
+) {
+    // Transition Pending -> Reviewing
+    {
+        let mut guard = state_arc.write().await;
+        guard.active_sessions = guard.active_sessions.saturating_add(1);
+        if let Some(rec) = guard
+            .prs
+            .iter_mut()
+            .find(|r| PrKey::from_metadata(&r.metadata) == key)
+        {
+            rec.state = crate::domain::PrReviewState::Reviewing;
+            rec.queue_position = None;
+            rec.active_status_snippet = Some("Checking out PR worktree...".to_string());
+            if let Some(ref prog) = rec.progress {
+                let _ = tx.send(BackendEvent::ReviewProgressUpdated(prog.clone()));
+            }
+        }
+        let ws = compute_worker_status(&guard);
+        let _ = tx.send(BackendEvent::PrListChanged);
+        let _ = tx.send(BackendEvent::WorkerPoolChanged(ws));
+    }
+
+    // Optional simulated error when user enters "dirty" or "fail" in custom instructions
+    let lower_instr = config.custom_instructions.to_ascii_lowercase();
+    if lower_instr.contains("dirty") || lower_instr.contains("fail") {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        if *cancel_rx.borrow() {
+            return;
+        }
+        let is_dirty = lower_instr.contains("dirty");
+        let err = PrErrorInfo {
+            message: if is_dirty {
+                "Local repository has uncommitted changes. Commit/stash or enable Git Worktree Support."
+                    .to_string()
+            } else {
+                "Simulated review failure requested via custom instructions.".to_string()
+            },
+            is_dirty_repo: is_dirty,
+            occurred_at: Utc::now(),
+        };
+        let ws = {
+            let mut guard = state_arc.write().await;
+            guard.active_sessions = guard.active_sessions.saturating_sub(1);
+            guard.cancel_channels.remove(&key);
+            if let Some(rec) = guard
+                .prs
+                .iter_mut()
+                .find(|r| PrKey::from_metadata(&r.metadata) == key)
+            {
+                rec.state = if rec.review.is_some() {
+                    crate::domain::PrReviewState::Reviewed
+                } else {
+                    crate::domain::PrReviewState::Ready
+                };
+                rec.active_status_snippet = None;
+                rec.progress = None;
+                rec.last_error = Some(err.clone());
+            }
+            compute_worker_status(&guard)
+        };
+        let _ = tx.send(BackendEvent::ReviewError {
+            pr_key: key,
+            error: err,
+        });
+        let _ = tx.send(BackendEvent::PrListChanged);
+        let _ = tx.send(BackendEvent::WorkerPoolChanged(ws));
+        return;
+    }
+
+    let phase_count = config.enabled_phase_ids.len();
+    for idx in start_phase_idx..phase_count {
+        if *cancel_rx.borrow() {
+            return;
+        }
+
+        // Mark Running with intent snippet
+        let maybe_snapshot = {
+            let mut guard = state_arc.write().await;
+            let rec = guard
+                .prs
+                .iter_mut()
+                .find(|r| PrKey::from_metadata(&r.metadata) == key);
+            if let Some(rec) = rec {
+                if let Some(ref mut prog) = rec.progress {
+                    if let Some(p) = prog.phases.get_mut(idx) {
+                        p.status = PhaseRunStatus::Running;
+                        p.status_text = Some(format!("Inspecting changed files for {}...", p.title));
+                        rec.active_status_snippet = Some(format!("{}: Inspecting diff...", p.title));
+                    }
+                    Some(prog.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(snap) = maybe_snapshot {
+            let _ = tx.send(BackendEvent::ReviewProgressUpdated(snap));
+            let _ = tx.send(BackendEvent::PrListChanged);
+        }
+
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        if *cancel_rx.borrow() {
+            return;
+        }
+
+        // Mark Completed (or Skipped for the last phase if >= 4 phases to show Skipped UI)
+        let maybe_snapshot = {
+            let mut guard = state_arc.write().await;
+            let rec = guard
+                .prs
+                .iter_mut()
+                .find(|r| PrKey::from_metadata(&r.metadata) == key);
+            if let Some(rec) = rec {
+                if let Some(ref mut prog) = rec.progress {
+                    if let Some(p) = prog.phases.get_mut(idx) {
+                        if phase_count >= 4 && idx == phase_count - 1 {
+                            p.status = PhaseRunStatus::Skipped;
+                            p.reason = Some("No matching files found".to_string());
+                            p.status_text = None;
+                        } else {
+                            p.status = PhaseRunStatus::Completed;
+                            p.comment_count = (idx % 2) + 1;
+                            p.status_text = None;
+                        }
+                    }
+                    Some(prog.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(snap) = maybe_snapshot {
+            let _ = tx.send(BackendEvent::ReviewProgressUpdated(snap));
+        }
+    }
+
+    // Critic pass if enabled
+    if config.critic_enabled {
+        if *cancel_rx.borrow() {
+            return;
+        }
+        let maybe_snapshot = {
+            let mut guard = state_arc.write().await;
+            let rec = guard
+                .prs
+                .iter_mut()
+                .find(|r| PrKey::from_metadata(&r.metadata) == key);
+            if let Some(rec) = rec {
+                rec.active_status_snippet = Some("AI Critic verifying draft comments...".into());
+                if let Some(ref mut prog) = rec.progress {
+                    prog.critic_status = Some(PhaseRunStatus::Running);
+                    prog.critic_status_text =
+                        Some("Checking existing PR threads and deduplicating findings...".into());
+                    Some(prog.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(snap) = maybe_snapshot {
+            let _ = tx.send(BackendEvent::ReviewProgressUpdated(snap));
+            let _ = tx.send(BackendEvent::PrListChanged);
+        }
+
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
+
+    // Complete and persist review
+    let (completed_snap, worker_status) = {
+        let mut guard = state_arc.write().await;
+        guard.active_sessions = guard.active_sessions.saturating_sub(1);
+        guard.cancel_channels.remove(&key);
+        let models = guard.models.clone();
+        let chosen_model = if config.model_override.trim().is_empty() {
+            guard.settings.copilot_model.clone()
+        } else {
+            config.model_override.clone()
+        };
+        let mult = resolve_billing_multiplier(&models, &chosen_model, None);
+
+        let mut snap_out = None;
+        if let Some(rec) = guard
+            .prs
+            .iter_mut()
+            .find(|r| PrKey::from_metadata(&r.metadata) == key)
+        {
+            if let Some(ref mut prog) = rec.progress {
+                if config.critic_enabled {
+                    prog.critic_status = Some(PhaseRunStatus::Completed);
+                    prog.critic_status_text = Some("Verified 3 comments, rejected 1".into());
+                }
+                snap_out = Some(prog.clone());
+            }
+
+            let phase_progress = rec
+                .progress
+                .as_ref()
+                .map(|p| p.phases.clone())
+                .unwrap_or_default();
+
+            let (raw_comments, critiqued_comments) =
+                build_generated_mock_comments(&rec.metadata.id);
+
+            let usage = CopilotUsage {
+                input_tokens: 18_420,
+                output_tokens: 2_310,
+                cache_read_tokens: 9_100,
+                cost: 0.042 * mult,
+                multiplier: Some(mult),
+                model: Some(chosen_model.clone()),
+                phases: Some(vec![PhaseUsage {
+                    phase_title: "Security Audit".into(),
+                    model: chosen_model,
+                    input_tokens: 18_420,
+                    output_tokens: 2_310,
+                    cache_read_tokens: 9_100,
+                    cost: 0.042 * mult,
+                    multiplier: mult,
+                }]),
+            };
+
+            rec.review = Some(PersistedPrReview {
+                key: key.clone(),
+                metadata: rec.metadata.clone(),
+                commit_sha: "e4f91a2b".to_string(),
+                diff_files: sample_diff_files(),
+                phase_progress,
+                raw_comments,
+                critiqued_comments,
+                dismissed_ids: HashSet::new(),
+                usage,
+                usage_session_id: Some(1),
+                critic_ran: config.critic_enabled,
+                reviewed_at: Utc::now(),
+            });
+            rec.state = crate::domain::PrReviewState::Reviewed;
+            rec.tabs.insert(PrTab::Reviewed);
+            rec.active_status_snippet = None;
+            rec.last_error = None;
+        }
+        (snap_out, compute_worker_status(&guard))
+    };
+
+    if let Some(snap) = completed_snap {
+        let _ = tx.send(BackendEvent::ReviewProgressUpdated(snap));
+    }
+    let _ = tx.send(BackendEvent::ReviewCompleted(key.clone()));
+    let _ = tx.send(BackendEvent::ReviewResultUpdated(key));
+    let _ = tx.send(BackendEvent::PrListChanged);
+    let _ = tx.send(BackendEvent::WorkerPoolChanged(worker_status));
+}
+
+fn compute_worker_status(state: &MockState) -> WorkerPoolStatus {
+    let cpu = system_cpu_count();
+    let max_sessions = state
+        .settings
+        .global_parallelism
+        .unwrap_or_else(|| crate::domain::default_parallelism(cpu))
+        .max(1);
+    let active_jobs = state
+        .prs
+        .iter()
+        .filter(|r| r.state == crate::domain::PrReviewState::Reviewing)
+        .count();
+    let queued_jobs = state
+        .prs
+        .iter()
+        .filter(|r| r.state == crate::domain::PrReviewState::Pending)
+        .count();
+    WorkerPoolStatus {
+        active_sessions: state.active_sessions.max(active_jobs),
+        max_sessions,
+        active_jobs,
+        queued_jobs,
+    }
+}
+
+fn to_pr_list_item(rec: &MockPrRecord) -> PrListItem {
+    let (comment_count, posted_count, reviewed_at) = if let Some(ref rev) = rec.review {
+        let active: Vec<&ReviewComment> = if rev.critic_ran {
+            rev.critiqued_comments
+                .iter()
+                .filter(|c| c.status != Some(ReviewCommentStatus::Rejected))
+                .collect()
+        } else {
+            rev.raw_comments.iter().collect()
+        };
+        let posted = active.iter().filter(|c| c.posted).count();
+        (Some(active.len()), Some(posted), Some(rev.reviewed_at))
+    } else {
+        (None, None, None)
+    };
+
+    PrListItem {
+        key: PrKey::from_metadata(&rec.metadata),
+        metadata: rec.metadata.clone(),
+        state: rec.state,
+        queue_position: rec.queue_position,
+        active_status_snippet: rec.active_status_snippet.clone(),
+        last_error: rec.last_error.clone(),
+        comment_count,
+        posted_count,
+        reviewed_at,
+    }
+}
+
+fn sample_diff_files() -> Vec<PrDiffFile> {
+    vec![
+        PrDiffFile {
+            path: "src/auth/token_refresh.rs".into(),
+            status: PrDiffStatus::Modified,
+        },
+        PrDiffFile {
+            path: "src/db/pool_manager.rs".into(),
+            status: PrDiffStatus::Added,
+        },
+        PrDiffFile {
+            path: "src/legacy/session_cache.rs".into(),
+            status: PrDiffStatus::Deleted,
+        },
+        PrDiffFile {
+            path: "src/api/middleware/rate_limit_v2.rs".into(),
+            status: PrDiffStatus::Renamed,
+        },
+        PrDiffFile {
+            path: "scripts/deploy.sh".into(),
+            status: PrDiffStatus::TypeChanged,
+        },
+    ]
+}
+
+fn build_generated_mock_comments(pr_id: &str) -> (Vec<ReviewComment>, Vec<ReviewComment>) {
+    let raw1 = ReviewComment {
+        id: format!("raw-1-{pr_id}"),
+        comment_type: ReviewCommentType::Line,
+        file: Some("src/auth/token_refresh.rs".into()),
+        line: Some(44),
+        context: Some(3),
+        comment: "### Race condition on concurrent refresh\n\nTwo tasks calling `refresh_if_expired()` concurrently will both issue OAuth refresh requests, invalidating the first rotated refresh token.\n\nConsider guarding with a `tokio::sync::Mutex<()>` and re-checking `needs_refresh()` after acquiring the lock.".into(),
+        phase: Some("Security Audit".into()),
+        phase_id: Some("020-security-audit.md".into()),
+        code_lines: Some(vec![
+            CodeContextLine { line: 42, text: "pub async fn refresh_if_expired(&self) -> Result<Token> {".into(), is_target: false },
+            CodeContextLine { line: 43, text: "    let current = self.store.load()?;".into(), is_target: false },
+            CodeContextLine { line: 44, text: "    if current.needs_refresh(Utc::now()) {".into(), is_target: true },
+            CodeContextLine { line: 45, text: "        return self.request_new_token(&current).await;".into(), is_target: false },
+            CodeContextLine { line: 46, text: "    }".into(), is_target: false },
+        ]),
+        posted: false,
+        status: None,
+        reason: None,
+        thread_id: None,
+        merged_from_indices: None,
+    };
+
+    let raw2 = ReviewComment {
+        id: format!("raw-2-{pr_id}"),
+        comment_type: ReviewCommentType::General,
+        file: None,
+        line: None,
+        context: None,
+        comment: "Please add an integration test covering `RefreshError::InvalidGrant` so keychain cleanup is verified.".into(),
+        phase: Some("Definition of Done".into()),
+        phase_id: Some("010-definition-of-done.md".into()),
+        code_lines: None,
+        posted: false,
+        status: None,
+        reason: None,
+        thread_id: None,
+        merged_from_indices: None,
+    };
+
+    let crit1 = ReviewComment {
+        id: format!("critic-1-{pr_id}"),
+        status: Some(ReviewCommentStatus::Approved),
+        ..raw1.clone()
+    };
+    let crit2 = ReviewComment {
+        id: format!("critic-2-{pr_id}"),
+        status: Some(ReviewCommentStatus::Edited),
+        ..raw2.clone()
+    };
+
+    (vec![raw1, raw2], vec![crit1, crit2])
+}
+
+fn build_initial_mock_state() -> MockState {
+    let now = Utc::now();
+    let models = vec![
+        CopilotModelInfo {
+            id: "auto".into(),
+            name: "Auto (Recommended)".into(),
+            billing_multiplier: None,
+        },
+        CopilotModelInfo {
+            id: "claude-sonnet-4".into(),
+            name: "Claude Sonnet 4".into(),
+            billing_multiplier: Some(1.0),
+        },
+        CopilotModelInfo {
+            id: "gpt-4.1".into(),
+            name: "GPT-4.1".into(),
+            billing_multiplier: Some(0.0),
+        },
+        CopilotModelInfo {
+            id: "claude-haiku-4.5".into(),
+            name: "Claude Haiku 4.5".into(),
+            billing_multiplier: Some(0.33),
+        },
+        CopilotModelInfo {
+            id: "claude-opus-4".into(),
+            name: "Claude Opus 4".into(),
+            billing_multiplier: Some(3.0),
+        },
+    ];
+
+    let phases = vec![
+        ReviewPhase {
+            id: "010-definition-of-done.md".into(),
+            title: "Definition of Done".into(),
+            group: "Ungrouped".into(),
+            include: vec![],
+            exclude: vec![],
+            attach: vec!["description".into(), "story".into()],
+            body: "Verify acceptance criteria and test coverage.".into(),
+            template: Some("standard-phase.md".into()),
+            template_error: None,
+            model: None,
+        },
+        ReviewPhase {
+            id: "020-security-audit.md".into(),
+            title: "Security Audit".into(),
+            group: "Security".into(),
+            include: vec!["src/**/*.rs".into()],
+            exclude: vec!["**/tests/**".into()],
+            attach: vec!["description".into()],
+            body: "Check auth boundaries, path traversal, and secret handling.".into(),
+            template: None,
+            template_error: None,
+            model: Some("claude-sonnet-4".into()),
+        },
+        ReviewPhase {
+            id: "025-legacy-check.md".into(),
+            title: "Legacy Security Check".into(),
+            group: "Security".into(),
+            include: vec![],
+            exclude: vec![],
+            attach: vec![],
+            body: "Deprecated check.".into(),
+            template: None,
+            template_error: None,
+            model: Some("deprecated-model-v0".into()),
+        },
+        ReviewPhase {
+            id: "030-performance.md".into(),
+            title: "Performance & Concurrency".into(),
+            group: "Performance".into(),
+            include: vec!["**/*.rs".into()],
+            exclude: vec![],
+            attach: vec![],
+            body: "Check lock contention, unbounded spawns, and allocations.".into(),
+            template: None,
+            template_error: None,
+            model: None,
+        },
+        ReviewPhase {
+            id: "040-style-guide.md".into(),
+            title: "Rust Style & Idioms".into(),
+            group: "Style".into(),
+            include: vec!["**/*.rs".into()],
+            exclude: vec![],
+            attach: vec![],
+            body: "Check clarity, error propagation, and module boundaries.".into(),
+            template: None,
+            template_error: None,
+            model: None,
+        },
+        ReviewPhase {
+            id: "050-broken-template.md".into(),
+            title: "Broken Template Phase".into(),
+            group: "Style".into(),
+            include: vec![],
+            exclude: vec![],
+            attach: vec![],
+            body: "Uses missing template.".into(),
+            template: Some("missing.md".into()),
+            template_error: Some(
+                "Template \"missing.md\" is missing the required <%content%> placeholder.".into(),
+            ),
+            model: None,
+        },
+    ];
+
+    let mut settings = AppSettings::default();
+    settings.connectors.azure_dev_ops.org = "acme-engineering".into();
+    settings.connectors.azure_dev_ops.project = "platform".into();
+    settings.connectors.azure_dev_ops.pat = Some("mock-azure-pat".into());
+    settings.connectors.github.owner = "acme".into();
+    settings.connectors.atlassian.url = "https://acme.atlassian.net/wiki".into();
+    settings.connectors.atlassian.username = "reviewer@acme.dev".into();
+    settings.global_parallelism = Some(4);
+    settings.per_pr_parallelism = Some(2);
+    settings.pr_reviewer = PrReviewerSettingsConfig {
+        personas: vec![
+            ReviewPersona {
+                name: "Strict Reviewer".into(),
+                guidelines: "Focus on correctness, concurrency hazards, and missing edge-case tests."
+                    .into(),
+            },
+            ReviewPersona {
+                name: "Mentor".into(),
+                guidelines: "Explain the why behind suggestions and offer concise code examples."
+                    .into(),
+            },
+        ],
+        critic_enabled: true,
+    };
+    settings
+        .repo_paths
+        .insert("my-repo".into(), PathBuf::from("/Users/dev/repos/my-repo"));
+    settings
+        .repo_paths
+        .insert("api-core".into(), PathBuf::from("/Users/dev/repos/api-core"));
+    settings
+        .author_personas
+        .insert("alice@acme.dev".into(), "Strict Reviewer".into());
+    settings
+        .author_personas
+        .insert("bob@acme.dev".into(), "Mentor".into());
+
+    // Sample PR #142 (Reviewing)
+    let pr_142_meta = PrMetadata {
+        id: "142".into(),
+        title: "Fix token refresh race condition".into(),
+        description: "Serializes OAuth refresh calls using a single-flight mutex.".into(),
+        source_branch: "fix/token-refresh-race".into(),
+        target_branch: "main".into(),
+        author: "Alice Chen".into(),
+        author_unique_name: "alice@acme.dev".into(),
+        repository_name: "my-repo".into(),
+        repository_id: Some("repo-1".into()),
+        host_type: PrHostType::Azure,
+        url: Some("https://dev.azure.com/acme-engineering/platform/_git/my-repo/pullrequest/142".into()),
+    };
+    let pr_142_progress = ReviewProgressSnapshot {
+        pr_key: PrKey::from_metadata(&pr_142_meta),
+        pr_title: pr_142_meta.title.clone(),
+        commit_sha: Some("8a41f0c".into()),
+        diff_files: sample_diff_files(),
+        phases: vec![
+            PhaseProgress {
+                id: "010-definition-of-done.md".into(),
+                title: "Definition of Done".into(),
+                group: "Ungrouped".into(),
+                status: PhaseRunStatus::Completed,
+                status_text: None,
+                reason: None,
+                comment_count: 1,
+            },
+            PhaseProgress {
+                id: "020-security-audit.md".into(),
+                title: "Security Audit".into(),
+                group: "Security".into(),
+                status: PhaseRunStatus::Running,
+                status_text: Some("Checking token_refresh.rs for lock ordering...".into()),
+                reason: None,
+                comment_count: 0,
+            },
+            PhaseProgress {
+                id: "030-performance.md".into(),
+                title: "Performance & Concurrency".into(),
+                group: "Performance".into(),
+                status: PhaseRunStatus::Pending,
+                status_text: None,
+                reason: None,
+                comment_count: 0,
+            },
+            PhaseProgress {
+                id: "040-style-guide.md".into(),
+                title: "Rust Style & Idioms".into(),
+                group: "Style".into(),
+                status: PhaseRunStatus::Pending,
+                status_text: None,
+                reason: None,
+                comment_count: 0,
+            },
+        ],
+        critic_status: Some(PhaseRunStatus::Pending),
+        critic_status_text: None,
+    };
+
+    // Sample PR #140 (Pending)
+    let pr_140_meta = PrMetadata {
+        id: "140".into(),
+        title: "Add structured audit logging for webhook deliveries".into(),
+        description: "Logs webhook payload hashes and retry counts.".into(),
+        source_branch: "feat/webhook-audit".into(),
+        target_branch: "main".into(),
+        author: "Dana Patel".into(),
+        author_unique_name: "dana@acme.dev".into(),
+        repository_name: "my-repo".into(),
+        repository_id: Some("repo-1".into()),
+        host_type: PrHostType::Azure,
+        url: Some("https://dev.azure.com/acme-engineering/platform/_git/my-repo/pullrequest/140".into()),
+    };
+
+    // Sample PR #139 (Ready)
+    let pr_139_meta = PrMetadata {
+        id: "139".into(),
+        title: "Add rate limiting middleware".into(),
+        description: "Token bucket limiter per tenant.".into(),
+        source_branch: "feat/rate-limiter".into(),
+        target_branch: "main".into(),
+        author: "Bob Miller".into(),
+        author_unique_name: "bob@acme.dev".into(),
+        repository_name: "my-repo".into(),
+        repository_id: Some("repo-1".into()),
+        host_type: PrHostType::Azure,
+        url: Some("https://dev.azure.com/acme-engineering/platform/_git/my-repo/pullrequest/139".into()),
+    };
+
+    // Sample PR #138 (Ready + orthogonal error strip, unmapped repo path)
+    let pr_138_meta = PrMetadata {
+        id: "138".into(),
+        title: "Upgrade Stripe webhook signature verifier".into(),
+        description: "Supports v2 timestamp tolerance window.".into(),
+        source_branch: "chore/stripe-sig".into(),
+        target_branch: "main".into(),
+        author: "You".into(),
+        author_unique_name: "me@acme.dev".into(),
+        repository_name: "payments-svc".into(),
+        repository_id: Some("repo-2".into()),
+        host_type: PrHostType::Azure,
+        url: Some("https://dev.azure.com/acme-engineering/platform/_git/payments-svc/pullrequest/138".into()),
+    };
+
+    // Sample PR #131 (Reviewed — rich multi-badge comments & rejected comments)
+    let pr_131_meta = PrMetadata {
+        id: "131".into(),
+        title: "Refactor SQLite connection pool".into(),
+        description: "Enables WAL mode and busy_timeout across all readers.".into(),
+        source_branch: "refactor/sqlite-pool".into(),
+        target_branch: "main".into(),
+        author: "Carol Wu".into(),
+        author_unique_name: "carol@acme.dev".into(),
+        repository_name: "api-core".into(),
+        repository_id: Some("repo-3".into()),
+        host_type: PrHostType::Azure,
+        url: Some("https://dev.azure.com/acme-engineering/platform/_git/api-core/pullrequest/131".into()),
+    };
+    let pr_131_review = build_rich_reviewed_pr(&pr_131_meta, now - ChronoDuration::minutes(24));
+
+    // Sample PR #127 (Reviewed tab only — persisted merged PR)
+    let pr_127_meta = PrMetadata {
+        id: "127".into(),
+        title: "Harden JWT audience validation on internal routes".into(),
+        description: "Rejects tokens without explicit service audience claim.".into(),
+        source_branch: "sec/jwt-aud".into(),
+        target_branch: "main".into(),
+        author: "Eve Torres".into(),
+        author_unique_name: "eve@acme.dev".into(),
+        repository_name: "auth-gateway".into(),
+        repository_id: Some("repo-4".into()),
+        host_type: PrHostType::GitHub,
+        url: Some("https://github.com/acme/auth-gateway/pull/127".into()),
+    };
+    let pr_127_review = build_second_reviewed_pr(&pr_127_meta, now - ChronoDuration::hours(5));
+
+    let prs = vec![
+        MockPrRecord {
+            metadata: pr_142_meta,
+            tabs: [PrTab::Assigned, PrTab::All].into_iter().collect(),
+            state: crate::domain::PrReviewState::Reviewing,
+            queue_position: None,
+            active_status_snippet: Some("Security Audit: Checking token_refresh.rs...".into()),
+            last_error: None,
+            progress: Some(pr_142_progress),
+            review: None,
+        },
+        MockPrRecord {
+            metadata: pr_140_meta,
+            tabs: [PrTab::Assigned, PrTab::All].into_iter().collect(),
+            state: crate::domain::PrReviewState::Pending,
+            queue_position: Some(1),
+            active_status_snippet: Some("Waiting for available worker slot".into()),
+            last_error: None,
+            progress: None,
+            review: None,
+        },
+        MockPrRecord {
+            metadata: pr_139_meta,
+            tabs: [PrTab::Assigned, PrTab::All].into_iter().collect(),
+            state: crate::domain::PrReviewState::Ready,
+            queue_position: None,
+            active_status_snippet: None,
+            last_error: None,
+            progress: None,
+            review: None,
+        },
+        MockPrRecord {
+            metadata: pr_138_meta,
+            tabs: [PrTab::Created, PrTab::All].into_iter().collect(),
+            state: crate::domain::PrReviewState::Ready,
+            queue_position: None,
+            active_status_snippet: None,
+            last_error: Some(PrErrorInfo {
+                message: "Previous run timed out after 180s waiting on Copilot CLI.".into(),
+                is_dirty_repo: false,
+                occurred_at: now - ChronoDuration::minutes(8),
+            }),
+            progress: None,
+            review: None,
+        },
+        MockPrRecord {
+            metadata: pr_131_meta,
+            tabs: [PrTab::Created, PrTab::All, PrTab::Reviewed]
+                .into_iter()
+                .collect(),
+            state: crate::domain::PrReviewState::Reviewed,
+            queue_position: None,
+            active_status_snippet: None,
+            last_error: None,
+            progress: None,
+            review: Some(pr_131_review),
+        },
+        MockPrRecord {
+            metadata: pr_127_meta,
+            tabs: [PrTab::Reviewed].into_iter().collect(),
+            state: crate::domain::PrReviewState::Reviewed,
+            queue_position: None,
+            active_status_snippet: None,
+            last_error: None,
+            progress: None,
+            review: Some(pr_127_review),
+        },
+    ];
+
+    MockState {
+        prs,
+        phases,
+        models,
+        settings,
+        auth_status: CopilotAuthStatus::Connected(CopilotAuthInfo {
+            is_authenticated: true,
+            auth_source: Some(CopilotAuthSource::GitHubOAuth),
+            login: Some("mock-reviewer".into()),
+            auth_type: Some("oauth".into()),
+            host: Some("github.com".into()),
+            status_message: Some("Connected (Mock)".into()),
+            cli_version: Some("1.0.0-mock".into()),
+            protocol_version: Some("2".into()),
+        }),
+        cancel_channels: HashMap::new(),
+        active_sessions: 1,
+        demo_started: false,
+    }
+}
+
+fn build_rich_reviewed_pr(
+    meta: &PrMetadata,
+    reviewed_at: chrono::DateTime<Utc>,
+) -> PersistedPrReview {
+    let c1 = ReviewComment {
+        id: "critic-1".into(),
+        comment_type: ReviewCommentType::Line,
+        file: Some("src/db/pool_manager.rs".into()),
+        line: Some(88),
+        context: Some(3),
+        comment: "### Missing `PRAGMA foreign_keys = ON` on pooled connections\n\n`WAL` and `busy_timeout` are configured in `open_connection()`, but `foreign_keys = ON` is only set on the migration connection. SQLite resets `foreign_keys` per connection.".into(),
+        phase: Some("Security Audit".into()),
+        phase_id: Some("020-security-audit.md".into()),
+        code_lines: Some(vec![
+            CodeContextLine { line: 85, text: "pub fn open_connection(path: &Path) -> Result<SqliteConn> {".into(), is_target: false },
+            CodeContextLine { line: 86, text: "    let conn = SqliteConn::open(path)?;".into(), is_target: false },
+            CodeContextLine { line: 87, text: "    conn.exec(\"PRAGMA busy_timeout = 5000;\")?;".into(), is_target: false },
+            CodeContextLine { line: 88, text: "    conn.exec(\"PRAGMA journal_mode = WAL;\")?;".into(), is_target: true },
+            CodeContextLine { line: 89, text: "    Ok(conn)".into(), is_target: false },
+        ]),
+        posted: false,
+        status: Some(ReviewCommentStatus::Approved),
+        reason: None,
+        thread_id: None,
+        merged_from_indices: None,
+    };
+
+    let c2 = ReviewComment {
+        id: "critic-2".into(),
+        comment_type: ReviewCommentType::Line,
+        file: Some("src/db/pool_manager.rs".into()),
+        line: Some(112),
+        context: Some(2),
+        comment: "Consider bounding the reader semaphore to `max_readers.max(1)` so a zero config value cannot deadlock all queries.".into(),
+        phase: Some("Performance & Concurrency".into()),
+        phase_id: Some("030-performance.md".into()),
+        code_lines: Some(vec![
+            CodeContextLine { line: 110, text: "pub fn new_pool(max_readers: usize) -> Self {".into(), is_target: false },
+            CodeContextLine { line: 111, text: "    let permits = Arc::new(Semaphore::new(max_readers));".into(), is_target: false },
+            CodeContextLine { line: 112, text: "    Self { permits }".into(), is_target: true },
+            CodeContextLine { line: 113, text: "}".into(), is_target: false },
+        ]),
+        posted: false,
+        status: Some(ReviewCommentStatus::Edited),
+        reason: None,
+        thread_id: None,
+        merged_from_indices: None,
+    };
+
+    let c3 = ReviewComment {
+        id: "critic-3".into(),
+        comment_type: ReviewCommentType::General,
+        file: None,
+        line: None,
+        context: None,
+        comment: "Two phases noted that `usage_sessions` retention pruning runs synchronously during startup. Moving `prune_expired_sessions()` onto a background Tokio task avoids delaying tray startup on large histories.".into(),
+        phase: Some("Performance & Concurrency".into()),
+        phase_id: Some("030-performance.md".into()),
+        code_lines: None,
+        posted: false,
+        status: Some(ReviewCommentStatus::Merged),
+        reason: None,
+        thread_id: None,
+        merged_from_indices: Some(vec![2, 4]),
+    };
+
+    let c4 = ReviewComment {
+        id: "critic-4".into(),
+        comment_type: ReviewCommentType::Line,
+        file: Some("src/api/middleware/rate_limit_v2.rs".into()),
+        line: Some(31),
+        context: Some(2),
+        comment: "Thread #42 was marked resolved, but `tokio::sync::Mutex` is still held across `.await` on line 31. Suggest switching to `std::sync::Mutex` or dropping the guard before awaiting.".into(),
+        phase: Some("Performance & Concurrency".into()),
+        phase_id: Some("030-performance.md".into()),
+        code_lines: Some(vec![
+            CodeContextLine { line: 30, text: "let mut buckets = self.inner.lock().await;".into(), is_target: false },
+            CodeContextLine { line: 31, text: "self.telemetry.record_hit(&key).await;".into(), is_target: true },
+            CodeContextLine { line: 32, text: "buckets.check(key)".into(), is_target: false },
+        ]),
+        posted: false,
+        status: Some(ReviewCommentStatus::Reply),
+        reason: None,
+        thread_id: Some(42),
+        merged_from_indices: None,
+    };
+
+    let rej1 = ReviewComment {
+        id: "critic-5".into(),
+        comment_type: ReviewCommentType::Line,
+        file: Some("src/db/pool_manager.rs".into()),
+        line: Some(15),
+        context: Some(1),
+        comment: "Rename `conn` to `connection` for clarity.".into(),
+        phase: Some("Rust Style & Idioms".into()),
+        phase_id: Some("040-style-guide.md".into()),
+        code_lines: Some(vec![CodeContextLine {
+            line: 15,
+            text: "let conn = open()?;".into(),
+            is_target: true,
+        }]),
+        posted: false,
+        status: Some(ReviewCommentStatus::Rejected),
+        reason: Some("Pedantic nitpick".into()),
+        thread_id: None,
+        merged_from_indices: None,
+    };
+
+    let rej2 = ReviewComment {
+        id: "critic-6".into(),
+        comment_type: ReviewCommentType::General,
+        file: None,
+        line: None,
+        context: None,
+        comment: "Consider migrating the entire codebase to async SQLx.".into(),
+        phase: Some("Definition of Done".into()),
+        phase_id: Some("010-definition-of-done.md".into()),
+        code_lines: None,
+        posted: false,
+        status: Some(ReviewCommentStatus::Rejected),
+        reason: Some("Out of scope".into()),
+        thread_id: None,
+        merged_from_indices: None,
+    };
+
+    let raw = vec![
+        ReviewComment {
+            id: "raw-1-131".into(),
+            status: None,
+            ..c1.clone()
+        },
+        ReviewComment {
+            id: "raw-2-131".into(),
+            status: None,
+            ..c2.clone()
+        },
+        ReviewComment {
+            id: "raw-3-131".into(),
+            status: None,
+            ..rej1.clone()
+        },
+    ];
+
+    PersistedPrReview {
+        key: PrKey::from_metadata(meta),
+        metadata: meta.clone(),
+        commit_sha: "7c31d90a".into(),
+        diff_files: sample_diff_files(),
+        phase_progress: vec![
+            PhaseProgress {
+                id: "010-definition-of-done.md".into(),
+                title: "Definition of Done".into(),
+                group: "Ungrouped".into(),
+                status: PhaseRunStatus::Completed,
+                status_text: None,
+                reason: None,
+                comment_count: 1,
+            },
+            PhaseProgress {
+                id: "020-security-audit.md".into(),
+                title: "Security Audit".into(),
+                group: "Security".into(),
+                status: PhaseRunStatus::Completed,
+                status_text: None,
+                reason: None,
+                comment_count: 1,
+            },
+            PhaseProgress {
+                id: "030-performance.md".into(),
+                title: "Performance & Concurrency".into(),
+                group: "Performance".into(),
+                status: PhaseRunStatus::Completed,
+                status_text: None,
+                reason: None,
+                comment_count: 3,
+            },
+        ],
+        raw_comments: raw,
+        critiqued_comments: vec![c1, c2, c3, c4, rej1, rej2],
+        dismissed_ids: HashSet::new(),
+        usage: CopilotUsage {
+            input_tokens: 24_810,
+            output_tokens: 3_190,
+            cache_read_tokens: 12_400,
+            cost: 0.068,
+            multiplier: Some(1.0),
+            model: Some("claude-sonnet-4".into()),
+            phases: Some(vec![
+                PhaseUsage {
+                    phase_title: "Security Audit".into(),
+                    model: "claude-sonnet-4".into(),
+                    input_tokens: 9_200,
+                    output_tokens: 1_100,
+                    cache_read_tokens: 4_200,
+                    cost: 0.025,
+                    multiplier: 1.0,
+                },
+                PhaseUsage {
+                    phase_title: "Critic".into(),
+                    model: "claude-sonnet-4".into(),
+                    input_tokens: 15_610,
+                    output_tokens: 2_090,
+                    cache_read_tokens: 8_200,
+                    cost: 0.043,
+                    multiplier: 1.0,
+                },
+            ]),
+        },
+        usage_session_id: Some(131),
+        critic_ran: true,
+        reviewed_at,
+    }
+}
+
+fn build_second_reviewed_pr(
+    meta: &PrMetadata,
+    reviewed_at: chrono::DateTime<Utc>,
+) -> PersistedPrReview {
+    let c1 = ReviewComment {
+        id: "critic-1-127".into(),
+        comment_type: ReviewCommentType::Line,
+        file: Some("src/jwt/validator.rs".into()),
+        line: Some(54),
+        context: Some(2),
+        comment: "`aud` validation uses `.contains()` instead of exact match on normalized service URI, allowing prefix matches.".into(),
+        phase: Some("Security Audit".into()),
+        phase_id: Some("020-security-audit.md".into()),
+        code_lines: Some(vec![
+            CodeContextLine { line: 53, text: "pub fn check_audience(claims: &Claims, expected: &str) -> bool {".into(), is_target: false },
+            CodeContextLine { line: 54, text: "    claims.aud.iter().any(|a| a.starts_with(expected))".into(), is_target: true },
+            CodeContextLine { line: 55, text: "}".into(), is_target: false },
+        ]),
+        posted: true,
+        status: Some(ReviewCommentStatus::Approved),
+        reason: None,
+        thread_id: None,
+        merged_from_indices: None,
+    };
+
+    PersistedPrReview {
+        key: PrKey::from_metadata(meta),
+        metadata: meta.clone(),
+        commit_sha: "f09b221e".into(),
+        diff_files: vec![PrDiffFile {
+            path: "src/jwt/validator.rs".into(),
+            status: PrDiffStatus::Modified,
+        }],
+        phase_progress: vec![PhaseProgress {
+            id: "020-security-audit.md".into(),
+            title: "Security Audit".into(),
+            group: "Security".into(),
+            status: PhaseRunStatus::Completed,
+            status_text: None,
+            reason: None,
+            comment_count: 1,
+        }],
+        raw_comments: vec![c1.clone()],
+        critiqued_comments: vec![c1],
+        dismissed_ids: HashSet::new(),
+        usage: CopilotUsage {
+            input_tokens: 8_400,
+            output_tokens: 950,
+            cache_read_tokens: 3_100,
+            cost: 0.019,
+            multiplier: Some(1.0),
+            model: Some("claude-sonnet-4".into()),
+            phases: None,
+        },
+        usage_session_id: Some(127),
+        critic_ran: true,
+        reviewed_at,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::PrReviewState;
+
+    #[tokio::test]
+    async fn lists_all_four_tabs_and_counts() {
+        let backend = MockBackend::new();
+        let counts = backend.tab_counts().await.unwrap();
+        assert_eq!(counts[&PrTab::Assigned], 3);
+        assert_eq!(counts[&PrTab::Created], 2);
+        assert_eq!(counts[&PrTab::All], 5);
+        assert_eq!(counts[&PrTab::Reviewed], 2);
+    }
+
+    #[tokio::test]
+    async fn cancel_first_time_review_reverts_to_ready_with_error() {
+        let backend = MockBackend::new();
+        let assigned = backend.list_prs(PrTab::Assigned).await.unwrap();
+        let pr139 = assigned
+            .into_iter()
+            .find(|p| p.metadata.id == "139")
+            .unwrap();
+        assert_eq!(pr139.state, PrReviewState::Ready);
+
+        backend
+            .enqueue_review(
+                pr139.metadata.clone(),
+                ReviewJobConfig {
+                    repo_path: PathBuf::from("/tmp/my-repo"),
+                    enabled_phase_ids: vec!["010-definition-of-done.md".into()],
+                    model_override: "auto".into(),
+                    persona_name: "None".into(),
+                    per_pr_parallelism: 1,
+                    critic_enabled: false,
+                    custom_instructions: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+
+        backend.cancel_review(&pr139.key).await.unwrap();
+        let after = backend
+            .list_prs(PrTab::Assigned)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.key == pr139.key)
+            .unwrap();
+        assert_eq!(after.state, PrReviewState::Ready);
+        assert!(after.last_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn rereview_failure_reverts_to_reviewed_and_preserves_prior_review() {
+        let backend = MockBackend::new();
+        let reviewed = backend.list_prs(PrTab::Reviewed).await.unwrap();
+        let pr131 = reviewed
+            .into_iter()
+            .find(|p| p.metadata.id == "131")
+            .unwrap();
+        let original = backend.get_review_result(&pr131.key).await.unwrap().unwrap();
+
+        backend
+            .enqueue_review(
+                pr131.metadata.clone(),
+                ReviewJobConfig {
+                    repo_path: PathBuf::from("/tmp/api-core"),
+                    enabled_phase_ids: vec!["010-definition-of-done.md".into()],
+                    model_override: "auto".into(),
+                    persona_name: "None".into(),
+                    per_pr_parallelism: 1,
+                    critic_enabled: false,
+                    custom_instructions: "trigger dirty repo failure".into(),
+                },
+            )
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        let after = backend
+            .list_prs(PrTab::Reviewed)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.key == pr131.key)
+            .unwrap();
+        assert_eq!(after.state, PrReviewState::Reviewed);
+        assert!(after.last_error.as_ref().is_some_and(|e| e.is_dirty_repo));
+
+        let preserved = backend.get_review_result(&pr131.key).await.unwrap().unwrap();
+        assert_eq!(preserved.commit_sha, original.commit_sha);
+        assert_eq!(
+            preserved.critiqued_comments.len(),
+            original.critiqued_comments.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn post_and_dismiss_comment_update_persisted_review() {
+        let backend = MockBackend::new();
+        let pr131 = backend
+            .list_prs(PrTab::Reviewed)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.metadata.id == "131")
+            .unwrap();
+
+        let res = backend
+            .post_comment(&pr131.key, "critic-1", Some("Edited text".into()))
+            .await
+            .unwrap();
+        let c1 = res
+            .critiqued_comments
+            .iter()
+            .find(|c| c.id == "critic-1")
+            .unwrap();
+        assert!(c1.posted);
+        assert_eq!(c1.comment, "Edited text");
+
+        let res2 = backend
+            .set_comment_dismissed(&pr131.key, "critic-2", true)
+            .await
+            .unwrap();
+        assert!(res2.dismissed_ids.contains("critic-2"));
+    }
+
+    #[tokio::test]
+    async fn resolve_pr_url_adds_pr() {
+        let backend = MockBackend::new();
+        let item = backend
+            .resolve_pr_url("https://github.com/acme/widget/pull/999")
+            .await
+            .unwrap();
+        assert_eq!(item.metadata.id, "999");
+        assert_eq!(item.metadata.host_type, PrHostType::GitHub);
+        assert_eq!(item.state, PrReviewState::Ready);
+    }
+
+    #[tokio::test]
+    async fn enqueue_full_review_completes_and_persists_code_lines() {
+        let backend = MockBackend::new();
+        let pr139 = backend
+            .list_prs(PrTab::Assigned)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.metadata.id == "139")
+            .unwrap();
+
+        backend
+            .enqueue_review(
+                pr139.metadata.clone(),
+                ReviewJobConfig {
+                    repo_path: PathBuf::from("/tmp/my-repo"),
+                    enabled_phase_ids: vec!["010-definition-of-done.md".into()],
+                    model_override: "claude-sonnet-4".into(),
+                    persona_name: "Mentor".into(),
+                    per_pr_parallelism: 1,
+                    critic_enabled: true,
+                    custom_instructions: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+
+        let after = backend
+            .list_prs(PrTab::Reviewed)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.key == pr139.key)
+            .unwrap();
+        assert_eq!(after.state, PrReviewState::Reviewed);
+
+        let review = backend.get_review_result(&pr139.key).await.unwrap().unwrap();
+        let line_comment = review
+            .critiqued_comments
+            .iter()
+            .find(|c| c.comment_type == ReviewCommentType::Line)
+            .unwrap();
+        assert!(line_comment.code_lines.as_ref().is_some_and(|l| !l.is_empty()));
+        assert!(line_comment.target_line_length().is_some());
+    }
+}

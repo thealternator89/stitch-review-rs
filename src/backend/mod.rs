@@ -1,0 +1,107 @@
+pub mod mock;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use tokio::sync::broadcast;
+
+use crate::domain::{
+    AppSettings, CopilotAuthStatus, CopilotModelInfo, GitHubLoginState, PersistedPrReview,
+    PrErrorInfo, PrKey, PrListItem, PrMetadata, PrTab, ReviewJobConfig, ReviewPhase,
+    ReviewProgressSnapshot, SecretUpdates, WorktreeCheckResult, WorktreeCleanResult,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectorKind {
+    AzureDevOps,
+    GitHub,
+    Confluence,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WorkerPoolStatus {
+    pub active_sessions: usize,
+    pub max_sessions: usize,
+    pub active_jobs: usize,
+    pub queued_jobs: usize,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code, clippy::large_enum_variant)]
+pub enum BackendEvent {
+    PrListChanged,
+    ReviewProgressUpdated(ReviewProgressSnapshot),
+    ReviewCompleted(PrKey),
+    ReviewError {
+        pr_key: PrKey,
+        error: PrErrorInfo,
+    },
+    ReviewResultUpdated(PrKey),
+    WorkerPoolChanged(WorkerPoolStatus),
+    AuthStatusChanged(CopilotAuthStatus),
+    GitHubLoginUpdated(GitHubLoginState),
+    SettingsChanged(AppSettings),
+}
+
+#[async_trait]
+pub trait ReviewBackend: Send + Sync {
+    fn subscribe(&self) -> broadcast::Receiver<BackendEvent>;
+
+    async fn list_prs(&self, tab: PrTab) -> anyhow::Result<Vec<PrListItem>>;
+    async fn tab_counts(&self) -> anyhow::Result<HashMap<PrTab, usize>>;
+    async fn refresh_prs(&self) -> anyhow::Result<()>;
+    async fn resolve_pr_url(&self, url: &str) -> anyhow::Result<PrListItem>;
+
+    async fn enqueue_review(&self, pr: PrMetadata, config: ReviewJobConfig) -> anyhow::Result<()>;
+    async fn cancel_review(&self, pr_key: &PrKey) -> anyhow::Result<()>;
+    async fn dismiss_error(&self, pr_key: &PrKey) -> anyhow::Result<()>;
+    async fn get_review_progress(
+        &self,
+        pr_key: &PrKey,
+    ) -> anyhow::Result<Option<ReviewProgressSnapshot>>;
+
+    async fn get_review_result(
+        &self,
+        pr_key: &PrKey,
+    ) -> anyhow::Result<Option<PersistedPrReview>>;
+    async fn post_comment(
+        &self,
+        pr_key: &PrKey,
+        comment_id: &str,
+        edited_text: Option<String>,
+    ) -> anyhow::Result<PersistedPrReview>;
+    async fn set_comment_dismissed(
+        &self,
+        pr_key: &PrKey,
+        comment_id: &str,
+        dismissed: bool,
+    ) -> anyhow::Result<PersistedPrReview>;
+
+    async fn load_phases(&self) -> anyhow::Result<Vec<ReviewPhase>>;
+    async fn list_models(&self) -> anyhow::Result<Vec<CopilotModelInfo>>;
+    async fn get_auth_status(&self) -> anyhow::Result<CopilotAuthStatus>;
+    async fn get_worker_status(&self) -> anyhow::Result<WorkerPoolStatus>;
+
+    async fn get_settings(&self) -> anyhow::Result<AppSettings>;
+    async fn save_settings(
+        &self,
+        settings: AppSettings,
+        secrets: SecretUpdates,
+    ) -> anyhow::Result<()>;
+    #[allow(dead_code)]
+    async fn remember_repo_path(&self, repo_name: &str, path: PathBuf) -> anyhow::Result<()>;
+    async fn remember_author_persona(
+        &self,
+        author_key: &str,
+        persona_name: &str,
+    ) -> anyhow::Result<()>;
+    async fn import_from_stitch(&self) -> anyhow::Result<String>;
+
+    async fn start_github_oauth(&self) -> anyhow::Result<()>;
+    async fn sign_out_github(&self) -> anyhow::Result<()>;
+    async fn test_connection(&self, connector: ConnectorKind) -> anyhow::Result<String>;
+
+    async fn check_orphan_worktrees(&self) -> anyhow::Result<WorktreeCheckResult>;
+    async fn clean_orphan_worktrees(&self) -> anyhow::Result<WorktreeCleanResult>;
+}

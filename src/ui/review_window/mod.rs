@@ -1,0 +1,752 @@
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, TitleBar, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render,
+    Styled as _, Window, div, px,
+};
+
+use crate::backend::{BackendEvent, ReviewBackend};
+use crate::domain::{
+    PersistedPrReview, PrKey, PrReviewState, ReviewComment, ReviewCommentStatus, ReviewJobConfig,
+    default_parallelism, lookup_remembered_author_persona, lookup_remembered_repo_path,
+    pr_author_key, resolve_effective_parallelism, system_cpu_count,
+};
+use crate::infrastructure::runtime::spawn_tokio;
+use crate::ui::components::comment_card::{
+    CommentCardCallbacks, render_changed_files_panel, render_comment_card,
+    render_rejected_comments_section,
+};
+use crate::ui::components::dialogs::open_edit_comment_dialog;
+use crate::ui::theme::{color_amber, color_amber_surface, color_blue, color_blue_surface};
+use crate::ui::window_manager::WindowManager;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommentsMode {
+    Critiqued,
+    Unvalidated,
+}
+
+pub struct ReviewResultsWindow {
+    pr_key: PrKey,
+    backend: Arc<dyn ReviewBackend>,
+    review: Option<PersistedPrReview>,
+    live_state: PrReviewState,
+    live_snippet: Option<String>,
+    mode: CommentsMode,
+    collapsed_comments: HashSet<String>,
+    expanded_rejected: HashSet<String>,
+    posting_comment_ids: HashSet<String>,
+    comment_revisions: HashMap<String, u64>,
+    changed_files_expanded: bool,
+    load_gen: u64,
+}
+
+impl ReviewResultsWindow {
+    pub fn new(
+        pr_key: PrKey,
+        backend: Arc<dyn ReviewBackend>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self {
+            pr_key,
+            backend,
+            review: None,
+            live_state: PrReviewState::Reviewed,
+            live_snippet: None,
+            mode: CommentsMode::Critiqued,
+            collapsed_comments: HashSet::new(),
+            expanded_rejected: HashSet::new(),
+            posting_comment_ids: HashSet::new(),
+            comment_revisions: HashMap::new(),
+            changed_files_expanded: false,
+            load_gen: 0,
+        };
+        view.reload_review(window, cx);
+        view.listen_to_events(window, cx);
+        view
+    }
+
+    fn listen_to_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut rx = self.backend.subscribe();
+        let entity = cx.entity().clone();
+        window
+            .spawn(cx, async move |cx| {
+                while let Ok(ev) = rx.recv().await {
+                    let ok = cx.update(|window, cx| {
+                        entity.update(cx, |this, cx| match ev {
+                            BackendEvent::ReviewCompleted(ref k)
+                            | BackendEvent::ReviewResultUpdated(ref k)
+                                if *k == this.pr_key =>
+                            {
+                                this.live_state = PrReviewState::Reviewed;
+                                this.live_snippet = None;
+                                this.reload_review(window, cx);
+                            }
+                            BackendEvent::ReviewProgressUpdated(ref snap)
+                                if snap.pr_key == this.pr_key =>
+                            {
+                                this.live_state = PrReviewState::Reviewing;
+                                let running = snap
+                                    .phases
+                                    .iter()
+                                    .find(|p| p.status == crate::domain::PhaseRunStatus::Running)
+                                    .and_then(|p| p.status_text.clone())
+                                    .or_else(|| snap.critic_status_text.clone());
+                                this.live_snippet = running;
+                                cx.notify();
+                            }
+                            BackendEvent::PrListChanged => {
+                                this.refresh_live_status(window, cx);
+                            }
+                            _ => {}
+                        });
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+    }
+
+    fn reload_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_gen = self.load_gen.wrapping_add(1);
+        let req_gen = self.load_gen;
+        let key = self.pr_key.clone();
+        let backend = self.backend.clone();
+        let entity = cx.entity().clone();
+
+        window
+            .spawn(cx, async move |cx| {
+                let res = spawn_tokio(async move { backend.get_review_result(&key).await }).await;
+                let _ = cx.update(|_, cx| {
+                    entity.update(cx, |this, cx| {
+                        if this.load_gen != req_gen {
+                            return;
+                        }
+                        if let Ok(Some(rev)) = res {
+                            if !rev.critic_ran {
+                                this.mode = CommentsMode::Unvalidated;
+                            }
+                            for id in &rev.dismissed_ids {
+                                this.collapsed_comments.insert(id.clone());
+                            }
+                            this.review = Some(rev);
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+    }
+
+    fn refresh_live_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.pr_key.clone();
+        let backend = self.backend.clone();
+        let entity = cx.entity().clone();
+        window
+            .spawn(cx, async move |cx| {
+                let list =
+                    spawn_tokio(async move { backend.list_prs(crate::domain::PrTab::All).await })
+                        .await;
+                let _ = cx.update(|_, cx| {
+                    entity.update(cx, |this, cx| {
+                        if let Ok(items) = list
+                            && let Some(item) = items.into_iter().find(|i| i.key == key)
+                        {
+                            this.live_state = item.state;
+                            this.live_snippet = item.active_status_snippet;
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+    }
+
+    fn trigger_rereview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ref rev) = self.review else {
+            return;
+        };
+        let pr = rev.metadata.clone();
+        let backend = self.backend.clone();
+        let backend_enqueue = self.backend.clone();
+        window
+            .spawn(cx, async move |cx| {
+                let (settings, phases, models) = spawn_tokio(async move {
+                    tokio::join!(
+                        backend.get_settings(),
+                        backend.load_phases(),
+                        backend.list_models(),
+                    )
+                })
+                .await;
+
+                if let (Ok(settings), Ok(phases), Ok(models)) = (settings, phases, models)
+                    && let Some(repo_path) =
+                        lookup_remembered_repo_path(&settings, &pr.repository_name)
+                {
+                    let enabled_phase_ids: Vec<String> = phases
+                        .into_iter()
+                        .filter(|p| {
+                            p.template_error.is_none()
+                                && !crate::domain::is_phase_model_missing(p, &models, false)
+                        })
+                        .map(|p| p.id)
+                        .collect();
+                    let cpu = system_cpu_count();
+                    let g = settings
+                        .global_parallelism
+                        .unwrap_or_else(|| default_parallelism(cpu))
+                        .max(1);
+                    let p = resolve_effective_parallelism(
+                        settings.per_pr_parallelism,
+                        settings.max_parallelism,
+                        cpu,
+                    )
+                    .min(g)
+                    .max(1);
+                    let config = ReviewJobConfig {
+                        repo_path,
+                        enabled_phase_ids,
+                        model_override: settings.copilot_model.clone(),
+                        persona_name: lookup_remembered_author_persona(
+                            &settings,
+                            &pr_author_key(&pr),
+                        ),
+                        per_pr_parallelism: p,
+                        critic_enabled: settings.pr_reviewer.critic_enabled,
+                        custom_instructions: String::new(),
+                    };
+                    let _ = spawn_tokio(async move { backend_enqueue.enqueue_review(pr, config).await })
+                        .await;
+                    return;
+                }
+
+                let _ = cx.update(|_, cx| {
+                    WindowManager::open_configure_in_popup(pr, true, cx);
+                });
+            })
+            .detach();
+    }
+
+    fn post_comment(
+        &mut self,
+        comment_id: String,
+        edited_text: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.posting_comment_ids.insert(comment_id.clone());
+        if edited_text.is_some() {
+            let entry = self.comment_revisions.entry(comment_id.clone()).or_insert(0);
+            *entry += 1;
+        }
+        cx.notify();
+
+        let key = self.pr_key.clone();
+        let backend = self.backend.clone();
+        let entity = cx.entity().clone();
+        window
+            .spawn(cx, async move |cx| {
+                let res = spawn_tokio(async move {
+                    backend.post_comment(&key, &comment_id, edited_text).await
+                })
+                .await;
+                let _ = cx.update(|_, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.posting_comment_ids.clear();
+                        if let Ok(updated) = res {
+                            for c in updated
+                                .critiqued_comments
+                                .iter()
+                                .chain(updated.raw_comments.iter())
+                            {
+                                if c.posted {
+                                    this.collapsed_comments.insert(c.id.clone());
+                                }
+                            }
+                            this.review = Some(updated);
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+    }
+
+    fn set_dismissed(
+        &mut self,
+        comment_id: String,
+        dismissed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if dismissed {
+            self.collapsed_comments.insert(comment_id.clone());
+        } else {
+            self.collapsed_comments.remove(&comment_id);
+        }
+        cx.notify();
+
+        let key = self.pr_key.clone();
+        let backend = self.backend.clone();
+        let entity = cx.entity().clone();
+        window
+            .spawn(cx, async move |cx| {
+                let res = spawn_tokio(async move {
+                    backend
+                        .set_comment_dismissed(&key, &comment_id, dismissed)
+                        .await
+                })
+                .await;
+                let _ = cx.update(|_, cx| {
+                    entity.update(cx, |this, cx| {
+                        if let Ok(updated) = res {
+                            this.review = Some(updated);
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+    }
+}
+
+impl Render for ReviewResultsWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let entity = cx.entity().clone();
+
+        let title_text = match self.review {
+            Some(ref r) => format!("PR #{} — {}", r.metadata.id, r.metadata.title),
+            None => format!("PR #{}", self.pr_key.pr_id),
+        };
+
+        let mut root = v_flex()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(
+                TitleBar::new().child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .pr_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .truncate()
+                                .child(title_text),
+                        ),
+                ),
+            );
+
+        let Some(ref review) = self.review else {
+            return root
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("Loading review results..."),
+                )
+                .into_any_element();
+        };
+
+        let pr = &review.metadata;
+        let short_sha: String = review.commit_sha.chars().take(8).collect();
+        let reviewed_ts = review.reviewed_at.format("%Y-%m-%d %H:%M UTC").to_string();
+
+        // Re-review banner when Pending or Reviewing
+        if matches!(
+            self.live_state,
+            PrReviewState::Pending | PrReviewState::Reviewing
+        ) {
+            let is_pending = self.live_state == PrReviewState::Pending;
+            let key_cancel = self.pr_key.clone();
+            let ent_cancel = entity.clone();
+            root = root.child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .bg(if is_pending {
+                        color_amber_surface()
+                    } else {
+                        color_blue_surface()
+                    })
+                    .border_b_1()
+                    .border_color(if is_pending {
+                        color_amber()
+                    } else {
+                        color_blue()
+                    })
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Spinner::new().small().color(if is_pending {
+                                color_amber()
+                            } else {
+                                color_blue()
+                            }))
+                            .child(
+                                div().text_xs().font_semibold().child(
+                                    self.live_snippet
+                                        .clone()
+                                        .unwrap_or_else(|| "Re-review in progress...".to_string()),
+                                ),
+                            ),
+                    )
+                    .child(
+                        Button::new("rw-cancel-rereview")
+                            .danger()
+                            .xsmall()
+                            .label("Cancel")
+                            .on_click(move |_, window, cx| {
+                                let k = key_cancel.clone();
+                                ent_cancel.update(cx, |this, cx| {
+                                    let backend = this.backend.clone();
+                                    window
+                                        .spawn(cx, async move |_| {
+                                            let _ = spawn_tokio(async move {
+                                                backend.cancel_review(&k).await
+                                            })
+                                            .await;
+                                        })
+                                        .detach();
+                                });
+                            }),
+                    ),
+            );
+        }
+
+        // Header Bar
+        let pr_url = pr.url.clone();
+        let pr_for_cfg = pr.clone();
+        root = root.child(
+            h_flex()
+                .w_full()
+                .px_5()
+                .py_3()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.sidebar)
+                .items_start()
+                .justify_between()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(theme.primary)
+                                        .child(format!("PR #{}", pr.id)),
+                                )
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(4.))
+                                        .bg(theme.secondary)
+                                        .text_xs()
+                                        .child(pr.repository_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!(
+                                            "{} -> {}",
+                                            pr.source_branch, pr.target_branch
+                                        )),
+                                ),
+                        )
+                        .child(div().text_base().font_semibold().child(pr.title.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!(
+                                    "By {} · Reviewed {reviewed_ts} · Commit {short_sha}",
+                                    pr.author
+                                )),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .items_end()
+                        .gap_2()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(999.))
+                                .bg(theme.secondary)
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!(
+                                    "{} in / {} out tok · ${:.3}",
+                                    review.usage.input_tokens,
+                                    review.usage.output_tokens,
+                                    review.usage.cost
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .when_some(pr_url, |el, url| {
+                                    el.child(
+                                        div()
+                                            .occlude()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .child(
+                                                Button::new("rw-open-browser")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(
+                                                        Icon::new(LucideIcon::ExternalLink)
+                                                            .xsmall(),
+                                                    )
+                                                    .label("Open in Browser")
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.open_url(&url);
+                                                    }),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    Button::new("rw-cfg-rereview")
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::SlidersHorizontal).xsmall())
+                                        .label("Configure")
+                                        .on_click(move |_, _, cx| {
+                                            WindowManager::open_configure_in_popup(
+                                                pr_for_cfg.clone(),
+                                                true,
+                                                cx,
+                                            );
+                                        }),
+                                )
+                                .child(
+                                    Button::new("rw-rereview")
+                                        .primary()
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::RotateCcw).xsmall())
+                                        .label("Re-review")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.trigger_rereview(window, cx);
+                                        })),
+                                ),
+                        ),
+                ),
+        );
+
+        let active_critiqued: Vec<&ReviewComment> = review
+            .critiqued_comments
+            .iter()
+            .filter(|c| c.status != Some(ReviewCommentStatus::Rejected))
+            .collect();
+        let rejected_comments: Vec<&ReviewComment> = review
+            .critiqued_comments
+            .iter()
+            .filter(|c| c.status == Some(ReviewCommentStatus::Rejected))
+            .collect();
+
+        let displayed_comments: Vec<&ReviewComment> = match self.mode {
+            CommentsMode::Critiqued if review.critic_ran => active_critiqued.clone(),
+            _ => review.raw_comments.iter().collect(),
+        };
+
+        let e_dismiss = entity.clone();
+        let e_expand = entity.clone();
+        let e_edit = entity.clone();
+        let e_post = entity.clone();
+
+        let callbacks = CommentCardCallbacks {
+            on_dismiss: Rc::new(move |id, window, cx| {
+                e_dismiss.update(cx, |this, cx| this.set_dismissed(id, true, window, cx));
+            }),
+            on_expand: Rc::new(move |id, window, cx| {
+                e_expand.update(cx, |this, cx| this.set_dismissed(id, false, window, cx));
+            }),
+            on_edit: Rc::new(move |comment, window, cx| {
+                let cid = comment.id.clone();
+                let e_sub = e_edit.clone();
+                open_edit_comment_dialog(
+                    &comment,
+                    Rc::new(move |new_text, window, cx| {
+                        e_sub.update(cx, |this, cx| {
+                            this.post_comment(cid.clone(), Some(new_text), window, cx);
+                        });
+                    }),
+                    window,
+                    cx,
+                );
+            }),
+            on_post: Rc::new(move |comment, window, cx| {
+                e_post.update(cx, |this, cx| {
+                    this.post_comment(comment.id, None, window, cx);
+                });
+            }),
+        };
+
+        let e_rej = entity.clone();
+        let e_files = entity;
+
+        root = root.child(
+            div().flex_1().min_h_0().w_full().overflow_y_scrollbar().child(
+                v_flex()
+                    .w_full()
+                    .p_5()
+                    .gap_4()
+                    // Critiqued vs Unvalidated segmented toggle
+                    .when(review.critic_ran, |el| {
+                        el.child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    h_flex()
+                                        .p_1()
+                                        .gap_1()
+                                        .rounded(theme.radius)
+                                        .bg(theme.secondary)
+                                        .child(
+                                            Button::new("mode-critiqued")
+                                                .small()
+                                                .when(self.mode == CommentsMode::Critiqued, |b| {
+                                                    b.primary()
+                                                })
+                                                .when(self.mode != CommentsMode::Critiqued, |b| {
+                                                    b.ghost()
+                                                })
+                                                .icon(Icon::new(LucideIcon::UserCheck).xsmall())
+                                                .label(format!(
+                                                    "Critiqued ({})",
+                                                    active_critiqued.len()
+                                                ))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.mode = CommentsMode::Critiqued;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("mode-unvalidated")
+                                                .small()
+                                                .when(
+                                                    self.mode == CommentsMode::Unvalidated,
+                                                    |b| b.primary(),
+                                                )
+                                                .when(
+                                                    self.mode != CommentsMode::Unvalidated,
+                                                    |b| b.ghost(),
+                                                )
+                                                .icon(Icon::new(LucideIcon::List).xsmall())
+                                                .label(format!(
+                                                    "Unvalidated ({})",
+                                                    review.raw_comments.len()
+                                                ))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.mode = CommentsMode::Unvalidated;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
+                    // Active Comment Cards
+                    .when(displayed_comments.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .py_8()
+                                .text_center()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("No review comments in this view."),
+                        )
+                    })
+                    .children(displayed_comments.into_iter().map(|comment| {
+                        let rev = self.comment_revisions.get(&comment.id).copied().unwrap_or(0);
+                        let is_collapsed = self.collapsed_comments.contains(&comment.id);
+                        let is_dismissed = review.dismissed_ids.contains(&comment.id);
+                        let is_posting = self.posting_comment_ids.contains(&comment.id);
+                        render_comment_card(
+                            comment,
+                            rev,
+                            is_collapsed,
+                            is_dismissed,
+                            is_posting,
+                            &callbacks,
+                            window,
+                            cx,
+                        )
+                    }))
+                    // Rejected Comments section
+                    .when(
+                        self.mode == CommentsMode::Critiqued && !rejected_comments.is_empty(),
+                        |el| {
+                            el.child(render_rejected_comments_section(
+                                &rejected_comments,
+                                &self.expanded_rejected,
+                                Rc::new(move |id, _, cx| {
+                                    e_rej.update(cx, |this, cx| {
+                                        if !this.expanded_rejected.remove(&id) {
+                                            this.expanded_rejected.insert(id);
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                                cx,
+                            ))
+                        },
+                    )
+                    // Collapsible Changed Files panel
+                    .child(render_changed_files_panel(
+                        &review.diff_files,
+                        self.changed_files_expanded,
+                        Rc::new(move |_, cx| {
+                            e_files.update(cx, |this, cx| {
+                                this.changed_files_expanded = !this.changed_files_expanded;
+                                cx.notify();
+                            });
+                        }),
+                        cx,
+                    )),
+            ),
+        );
+
+        root.into_any_element()
+    }
+}

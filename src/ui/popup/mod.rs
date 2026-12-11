@@ -1,0 +1,1046 @@
+pub mod configure_subview;
+pub mod pr_row;
+pub mod progress_subview;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
+use gpui_kit::component::slider::{SliderEvent, SliderState};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription, Window, div, px,
+};
+
+use crate::backend::{BackendEvent, ReviewBackend, WorkerPoolStatus};
+use crate::domain::{
+    AppSettings, CopilotAuthStatus, CopilotModelInfo, PrKey, PrListItem, PrMetadata, PrReviewState,
+    PrTab, ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot, default_parallelism,
+    is_phase_model_missing, lookup_remembered_author_persona, lookup_remembered_repo_path,
+    parse_any_pr_url, pr_author_key, resolve_effective_parallelism, system_cpu_count,
+};
+use crate::infrastructure::runtime::spawn_tokio;
+use crate::ui::components::dialogs::open_dirty_repo_dialog;
+use crate::ui::components::model_dropdown::build_model_select_state;
+use crate::ui::popup::configure_subview::{
+    ConfigureCallbacks, ConfigureDraftState, PersonaOption, render_configure_subview,
+};
+use crate::ui::popup::pr_row::{PrRowCallbacks, render_pr_row};
+use crate::ui::popup::progress_subview::{ProgressCallbacks, render_progress_subview};
+use crate::ui::theme::{color_blue, color_blue_surface, color_green, color_red};
+use crate::ui::window_manager::WindowManager;
+
+enum PopupScreen {
+    List,
+    Configure(Box<ConfigureDraftState>),
+    Progress { pr_key: PrKey },
+}
+
+pub struct ToolboxPopupView {
+    backend: Arc<dyn ReviewBackend>,
+    active_tab: PrTab,
+    items: Vec<PrListItem>,
+    tab_counts: HashMap<PrTab, usize>,
+    phases: Vec<ReviewPhase>,
+    models: Vec<CopilotModelInfo>,
+    settings: AppSettings,
+    auth_status: CopilotAuthStatus,
+    worker_status: WorkerPoolStatus,
+    active_progress: Option<ReviewProgressSnapshot>,
+    search_input: Entity<InputState>,
+    search_query: String,
+    refreshing: bool,
+    screen: PopupScreen,
+    list_gen: u64,
+    progress_gen: u64,
+    _subscriptions: Vec<Subscription>,
+    _draft_subscriptions: Vec<Subscription>,
+}
+
+impl ToolboxPopupView {
+    pub fn new(backend: Arc<dyn ReviewBackend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search PRs or paste PR URL...")
+        });
+
+        let search_sub = cx.subscribe(&search_input, |this, input, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.search_query = input.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+
+        // Blur-to-dismiss guarded by active_modal_count
+        let activation_sub = cx.observe_window_activation(window, |_, window, cx| {
+            if !window.is_window_active() && !WindowManager::is_modal_active(cx) {
+                WindowManager::close_popup(cx);
+            }
+        });
+
+        let mut view = Self {
+            backend: backend.clone(),
+            active_tab: PrTab::Assigned,
+            items: Vec::new(),
+            tab_counts: HashMap::new(),
+            phases: Vec::new(),
+            models: Vec::new(),
+            settings: AppSettings::default(),
+            auth_status: CopilotAuthStatus::Checking,
+            worker_status: WorkerPoolStatus::default(),
+            active_progress: None,
+            search_input,
+            search_query: String::new(),
+            refreshing: false,
+            screen: PopupScreen::List,
+            list_gen: 0,
+            progress_gen: 0,
+            _subscriptions: vec![search_sub, activation_sub],
+            _draft_subscriptions: Vec::new(),
+        };
+
+        view.reload_all(window, cx);
+        view.listen_to_backend_events(window, cx);
+        view
+    }
+
+    fn listen_to_backend_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut rx = self.backend.subscribe();
+        let entity = cx.entity().clone();
+        window
+            .spawn(cx, async move |cx| {
+                while let Ok(ev) = rx.recv().await {
+                    let ok = cx.update(|window, cx| {
+                        entity.update(cx, |this, cx| match ev {
+                            BackendEvent::PrListChanged | BackendEvent::ReviewCompleted(_) => {
+                                this.reload_prs(window, cx);
+                            }
+                            BackendEvent::ReviewProgressUpdated(snap) => {
+                                if let PopupScreen::Progress { ref pr_key } = this.screen
+                                    && *pr_key == snap.pr_key
+                                {
+                                    this.active_progress = Some(snap);
+                                    cx.notify();
+                                }
+                            }
+                            BackendEvent::WorkerPoolChanged(ws) => {
+                                this.worker_status = ws;
+                                cx.notify();
+                            }
+                            BackendEvent::AuthStatusChanged(auth) => {
+                                this.auth_status = auth;
+                                cx.notify();
+                            }
+                            BackendEvent::SettingsChanged(settings) => {
+                                this.settings = settings;
+                                cx.notify();
+                            }
+                            BackendEvent::ReviewError { .. } => {
+                                this.reload_prs(window, cx);
+                            }
+                            _ => {}
+                        });
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+    }
+
+    fn reload_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_prs(window, cx);
+        let backend = self.backend.clone();
+        let entity = cx.entity().clone();
+        window
+            .spawn(cx, async move |cx| {
+                let (phases, models, settings, auth, ws) = spawn_tokio(async move {
+                    tokio::join!(
+                        backend.load_phases(),
+                        backend.list_models(),
+                        backend.get_settings(),
+                        backend.get_auth_status(),
+                        backend.get_worker_status(),
+                    )
+                })
+                .await;
+
+                let _ = cx.update(|_, cx| {
+                    entity.update(cx, |this, cx| {
+                        if let Ok(p) = phases {
+                            this.phases = p;
+                        }
+                        if let Ok(m) = models {
+                            this.models = m;
+                        }
+                        if let Ok(s) = settings {
+                            this.settings = s;
+                        }
+                        if let Ok(a) = auth {
+                            this.auth_status = a;
+                        }
+                        if let Ok(w) = ws {
+                            this.worker_status = w;
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+    }
+
+    fn reload_prs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.list_gen = self.list_gen.wrapping_add(1);
+        let req_gen = self.list_gen;
+        let tab = self.active_tab;
+        let backend = self.backend.clone();
+        let entity = cx.entity().clone();
+
+        window
+            .spawn(cx, async move |cx| {
+                let (items, counts) =
+                    spawn_tokio(async move { tokio::join!(backend.list_prs(tab), backend.tab_counts()) })
+                        .await;
+                let _ = cx.update(|_, cx| {
+                    entity.update(cx, |this, cx| {
+                        if this.list_gen != req_gen {
+                            return;
+                        }
+                        if let Ok(list) = items {
+                            this.items = list;
+                        }
+                        if let Ok(c) = counts {
+                            this.tab_counts = c;
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+    }
+
+    fn handle_quick_review(&mut self, pr: PrMetadata, window: &mut Window, cx: &mut Context<Self>) {
+        let is_rereview = self
+            .items
+            .iter()
+            .any(|i| i.key == PrKey::from_metadata(&pr) && i.state == PrReviewState::Reviewed);
+
+        if let Some(repo_path) = lookup_remembered_repo_path(&self.settings, &pr.repository_name) {
+            let enabled_phase_ids: Vec<String> = self
+                .phases
+                .iter()
+                .filter(|p| {
+                    p.template_error.is_none() && !is_phase_model_missing(p, &self.models, false)
+                })
+                .map(|p| p.id.clone())
+                .collect();
+
+            if enabled_phase_ids.is_empty() {
+                self.open_configure_for_pr(pr, is_rereview, false, window, cx);
+                return;
+            }
+
+            let cpu = system_cpu_count();
+            let global_g = self
+                .settings
+                .global_parallelism
+                .unwrap_or_else(|| default_parallelism(cpu))
+                .max(1);
+            let per_pr = resolve_effective_parallelism(
+                self.settings.per_pr_parallelism,
+                self.settings.max_parallelism,
+                cpu,
+            )
+            .min(global_g)
+            .max(1);
+            let persona =
+                lookup_remembered_author_persona(&self.settings, &pr_author_key(&pr));
+
+            let config = ReviewJobConfig {
+                repo_path,
+                enabled_phase_ids,
+                model_override: self.settings.copilot_model.clone(),
+                persona_name: persona,
+                per_pr_parallelism: per_pr,
+                critic_enabled: self.settings.pr_reviewer.critic_enabled,
+                custom_instructions: String::new(),
+            };
+
+            let backend = self.backend.clone();
+            let entity = cx.entity().clone();
+            window
+                .spawn(cx, async move |cx| {
+                    let _ = spawn_tokio(async move { backend.enqueue_review(pr, config).await }).await;
+                    let _ = cx.update(|window, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.reload_prs(window, cx);
+                        });
+                    });
+                })
+                .detach();
+        } else {
+            self.open_configure_for_pr(pr, is_rereview, true, window, cx);
+        }
+    }
+
+    pub fn open_configure_for_pr(
+        &mut self,
+        pr: PrMetadata,
+        is_rereview: bool,
+        _focus_repo: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial_repo = lookup_remembered_repo_path(&self.settings, &pr.repository_name)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        let repo_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("/path/to/local/repo");
+            if !initial_repo.is_empty() {
+                st.set_value(initial_repo, window, cx);
+            }
+            st
+        });
+
+        let enabled_phase_ids: HashSet<String> = self
+            .phases
+            .iter()
+            .filter(|p| {
+                p.template_error.is_none() && !is_phase_model_missing(p, &self.models, false)
+            })
+            .map(|p| p.id.clone())
+            .collect();
+
+        let model_select = build_model_select_state(
+            &self.models,
+            &self.settings.copilot_model,
+            window,
+            cx,
+        );
+
+        let mut persona_options = vec![PersonaOption {
+            name: "None".to_string(),
+        }];
+        for p in &self.settings.pr_reviewer.personas {
+            persona_options.push(PersonaOption {
+                name: p.name.clone(),
+            });
+        }
+        let remembered_persona =
+            lookup_remembered_author_persona(&self.settings, &pr_author_key(&pr));
+        let persona_row = persona_options
+            .iter()
+            .position(|o| o.name.eq_ignore_ascii_case(&remembered_persona))
+            .unwrap_or(0);
+        let persona_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(persona_options),
+                Some(gpui_kit::component::IndexPath::default().row(persona_row)),
+                window,
+                cx,
+            )
+        });
+
+        let cpu = system_cpu_count();
+        let max_g = self
+            .settings
+            .global_parallelism
+            .unwrap_or_else(|| default_parallelism(cpu))
+            .max(1);
+        let initial_p = self
+            .settings
+            .per_pr_parallelism
+            .unwrap_or(2)
+            .clamp(1, max_g);
+
+        let per_pr_slider = cx.new(|_| {
+            SliderState::new()
+                .min(1.0)
+                .max(max_g as f32)
+                .step(1.0)
+                .default_value(initial_p as f32)
+        });
+
+        let slider_sub = cx.subscribe(&per_pr_slider, |this, _, event, cx| {
+            let val = match event {
+                SliderEvent::Change(v) | SliderEvent::Release(v) => v.start().round() as usize,
+            };
+            if let PopupScreen::Configure(ref mut draft) = this.screen {
+                draft.per_pr_parallelism = val.clamp(1, draft.max_global_parallelism);
+                cx.notify();
+            }
+        });
+
+        let persona_sub = cx.subscribe(&persona_select, |this, _, event, cx| {
+            if let SelectEvent::Confirm(Some(persona_name)) = event
+                && let PopupScreen::Configure(ref draft) = this.screen
+            {
+                let author_key = pr_author_key(&draft.pr);
+                let backend = this.backend.clone();
+                let pname = persona_name.clone();
+                crate::infrastructure::runtime::runtime().spawn(async move {
+                    let _ = backend.remember_author_persona(&author_key, &pname).await;
+                });
+                cx.notify();
+            }
+        });
+
+        let instructions_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Optional instructions (tip: include 'dirty' or 'fail' to test error handling)...")
+        });
+
+        self._draft_subscriptions = vec![slider_sub, persona_sub];
+        self.screen = PopupScreen::Configure(Box::new(ConfigureDraftState {
+            pr,
+            is_rereview,
+            repo_input,
+            enabled_phase_ids,
+            model_select,
+            persona_select,
+            per_pr_slider,
+            per_pr_parallelism: initial_p,
+            max_global_parallelism: max_g,
+            critic_enabled: self.settings.pr_reviewer.critic_enabled,
+            instructions_input,
+        }));
+        cx.notify();
+    }
+
+    fn open_progress_for_pr(
+        &mut self,
+        pr_key: PrKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.screen = PopupScreen::Progress {
+            pr_key: pr_key.clone(),
+        };
+        self.active_progress = None;
+        self.progress_gen = self.progress_gen.wrapping_add(1);
+        let req_gen = self.progress_gen;
+        let backend = self.backend.clone();
+        let entity = cx.entity().clone();
+
+        window
+            .spawn(cx, async move |cx| {
+                let snap =
+                    spawn_tokio(async move { backend.get_review_progress(&pr_key).await }).await;
+                let _ = cx.update(|_, cx| {
+                    entity.update(cx, |this, cx| {
+                        if this.progress_gen != req_gen {
+                            return;
+                        }
+                        if let Ok(s) = snap {
+                            this.active_progress = s;
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn browse_repo_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        WindowManager::begin_modal(cx);
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select Local Repository Folder".into()),
+        });
+        let entity = cx.entity().clone();
+        window
+            .spawn(cx, async move |cx| {
+                let result = rx.await;
+                let _ = cx.update(|window, cx| {
+                    WindowManager::end_modal(cx);
+                    if let Ok(Ok(Some(paths))) = result
+                        && let Some(path) = paths.into_iter().next()
+                    {
+                        entity.update(cx, |this, cx| {
+                            if let PopupScreen::Configure(ref draft) = this.screen {
+                                draft.repo_input.update(cx, |input, cx| {
+                                    input.set_value(path.to_string_lossy().to_string(), window, cx);
+                                });
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+            })
+            .detach();
+    }
+
+    fn start_configured_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let PopupScreen::Configure(ref draft) = self.screen else {
+            return;
+        };
+        let repo_str = draft.repo_input.read(cx).value().trim().to_string();
+        if repo_str.is_empty() || draft.enabled_phase_ids.is_empty() {
+            return;
+        }
+        let pr = draft.pr.clone();
+        let pr_key = PrKey::from_metadata(&pr);
+        let enabled_phase_ids: Vec<String> = self
+            .phases
+            .iter()
+            .filter(|p| draft.enabled_phase_ids.contains(&p.id))
+            .map(|p| p.id.clone())
+            .collect();
+        let model_override = draft
+            .model_select
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .unwrap_or_else(|| self.settings.copilot_model.clone());
+        let persona_name = draft
+            .persona_select
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .unwrap_or_else(|| "None".to_string());
+        let config = ReviewJobConfig {
+            repo_path: PathBuf::from(repo_str),
+            enabled_phase_ids,
+            model_override,
+            persona_name,
+            per_pr_parallelism: draft.per_pr_parallelism,
+            critic_enabled: draft.critic_enabled,
+            custom_instructions: draft.instructions_input.read(cx).value().to_string(),
+        };
+
+        let backend = self.backend.clone();
+        let entity = cx.entity().clone();
+        window
+            .spawn(cx, async move |cx| {
+                let res = spawn_tokio(async move { backend.enqueue_review(pr, config).await }).await;
+                let _ = cx.update(|window, cx| {
+                    entity.update(cx, |this, cx| {
+                        if res.is_ok() {
+                            this.open_progress_for_pr(pr_key, window, cx);
+                        }
+                        this.reload_prs(window, cx);
+                    });
+                });
+            })
+            .detach();
+    }
+}
+
+impl Render for ToolboxPopupView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let entity = cx.entity().clone();
+
+        match self.screen {
+            PopupScreen::Configure(ref draft) => {
+                let e1 = entity.clone();
+                let e2 = entity.clone();
+                let e3 = entity.clone();
+                let e4 = entity.clone();
+                let e5 = entity.clone();
+                let e6 = entity;
+                let callbacks = ConfigureCallbacks {
+                    on_back: Rc::new(move |_, cx| {
+                        e1.update(cx, |this, cx| {
+                            this.screen = PopupScreen::List;
+                            this._draft_subscriptions.clear();
+                            cx.notify();
+                        });
+                    }),
+                    on_browse_repo: Rc::new(move |window, cx| {
+                        e2.update(cx, |this, cx| this.browse_repo_path(window, cx));
+                    }),
+                    on_toggle_group: Rc::new(move |ids, checked, _, cx| {
+                        e3.update(cx, |this, cx| {
+                            if let PopupScreen::Configure(ref mut d) = this.screen {
+                                for id in ids {
+                                    if checked {
+                                        d.enabled_phase_ids.insert(id);
+                                    } else {
+                                        d.enabled_phase_ids.remove(&id);
+                                    }
+                                }
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_toggle_phase: Rc::new(move |id, checked, _, cx| {
+                        e4.update(cx, |this, cx| {
+                            if let PopupScreen::Configure(ref mut d) = this.screen {
+                                if checked {
+                                    d.enabled_phase_ids.insert(id);
+                                } else {
+                                    d.enabled_phase_ids.remove(&id);
+                                }
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_toggle_critic: Rc::new(move |checked, _, cx| {
+                        e5.update(cx, |this, cx| {
+                            if let PopupScreen::Configure(ref mut d) = this.screen {
+                                d.critic_enabled = checked;
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_start_review: Rc::new(move |window, cx| {
+                        e6.update(cx, |this, cx| this.start_configured_review(window, cx));
+                    }),
+                };
+
+                return div()
+                    .size_full()
+                    .bg(theme.background)
+                    .text_color(theme.foreground)
+                    .child(render_configure_subview(
+                        draft,
+                        &self.phases,
+                        &self.models,
+                        &callbacks,
+                        window,
+                        cx,
+                    ))
+                    .into_any_element();
+            }
+            PopupScreen::Progress { ref pr_key } => {
+                let pr_state = self
+                    .items
+                    .iter()
+                    .find(|i| i.key == *pr_key)
+                    .map(|i| i.state)
+                    .unwrap_or(PrReviewState::Reviewing);
+                let e1 = entity.clone();
+                let e2 = entity;
+                let callbacks = ProgressCallbacks {
+                    on_back: Rc::new(move |_, cx| {
+                        e1.update(cx, |this, cx| {
+                            this.screen = PopupScreen::List;
+                            this.active_progress = None;
+                            cx.notify();
+                        });
+                    }),
+                    on_cancel_review: Rc::new(move |key, window, cx| {
+                        e2.update(cx, |this, cx| {
+                            let backend = this.backend.clone();
+                            let ent = cx.entity().clone();
+                            window
+                                .spawn(cx, async move |cx| {
+                                    let _ =
+                                        spawn_tokio(async move { backend.cancel_review(&key).await })
+                                            .await;
+                                    let _ = cx.update(|window, cx| {
+                                        ent.update(cx, |this, cx| {
+                                            this.screen = PopupScreen::List;
+                                            this.active_progress = None;
+                                            this.reload_prs(window, cx);
+                                        });
+                                    });
+                                })
+                                .detach();
+                        });
+                    }),
+                    on_open_results: Rc::new(|key, _, cx| {
+                        WindowManager::open_review_window(key, cx);
+                    }),
+                };
+
+                return div()
+                    .size_full()
+                    .bg(theme.background)
+                    .text_color(theme.foreground)
+                    .child(render_progress_subview(
+                        pr_key,
+                        pr_state,
+                        self.active_progress.as_ref(),
+                        &callbacks,
+                        window,
+                        cx,
+                    ))
+                    .into_any_element();
+            }
+            PopupScreen::List => {}
+        }
+
+        // Main List Screen
+        let query_lower = self.search_query.trim().to_ascii_lowercase();
+        let parsed_url = parse_any_pr_url(&self.search_query);
+        let filtered_items: Vec<&PrListItem> = self
+            .items
+            .iter()
+            .filter(|item| {
+                if query_lower.is_empty() || parsed_url.is_some() {
+                    return true;
+                }
+                item.metadata.title.to_ascii_lowercase().contains(&query_lower)
+                    || item.metadata.id.to_ascii_lowercase().contains(&query_lower)
+                    || item
+                        .metadata
+                        .repository_name
+                        .to_ascii_lowercase()
+                        .contains(&query_lower)
+                    || item.metadata.author.to_ascii_lowercase().contains(&query_lower)
+            })
+            .collect();
+
+        let e_quick = entity.clone();
+        let e_cfg = entity.clone();
+        let e_cancel = entity.clone();
+        let e_prog = entity.clone();
+        let e_err = entity.clone();
+        let row_callbacks = PrRowCallbacks {
+            on_quick_review: Rc::new(move |pr, window, cx| {
+                e_quick.update(cx, |this, cx| this.handle_quick_review(pr, window, cx));
+            }),
+            on_configure: Rc::new(move |pr, is_re, window, cx| {
+                e_cfg.update(cx, |this, cx| {
+                    this.open_configure_for_pr(pr, is_re, false, window, cx);
+                });
+            }),
+            on_cancel: Rc::new(move |key, window, cx| {
+                e_cancel.update(cx, |this, cx| {
+                    let backend = this.backend.clone();
+                    let ent = cx.entity().clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            let _ =
+                                spawn_tokio(async move { backend.cancel_review(&key).await }).await;
+                            let _ = cx.update(|window, cx| {
+                                ent.update(cx, |this, cx| this.reload_prs(window, cx));
+                            });
+                        })
+                        .detach();
+                });
+            }),
+            on_view_progress: Rc::new(move |key, window, cx| {
+                e_prog.update(cx, |this, cx| this.open_progress_for_pr(key, window, cx));
+            }),
+            on_open_results: Rc::new(|key, _, cx| {
+                WindowManager::open_review_window(key, cx);
+            }),
+            on_dismiss_error: Rc::new(move |key, window, cx| {
+                e_err.update(cx, |this, cx| {
+                    let backend = this.backend.clone();
+                    let ent = cx.entity().clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            let _ =
+                                spawn_tokio(async move { backend.dismiss_error(&key).await }).await;
+                            let _ = cx.update(|window, cx| {
+                                ent.update(cx, |this, cx| this.reload_prs(window, cx));
+                            });
+                        })
+                        .detach();
+                });
+            }),
+            on_show_dirty_dialog: Rc::new(|raw_err, window, cx| {
+                WindowManager::begin_modal(cx);
+                open_dirty_repo_dialog(raw_err, window, cx);
+                WindowManager::end_modal(cx);
+            }),
+        };
+
+        let copilot_connected = matches!(self.auth_status, CopilotAuthStatus::Connected(_));
+
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            // Top bar
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2p5()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Icon::new(LucideIcon::GitPullRequest)
+                                    .small()
+                                    .text_color(theme.primary),
+                            )
+                            .child(div().text_sm().font_semibold().child("Stitch Review")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                div()
+                                    .occlude()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        Button::new("popup-refresh")
+                                            .ghost()
+                                            .xsmall()
+                                            .loading(self.refreshing)
+                                            .icon(Icon::new(LucideIcon::RefreshCw).xsmall())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.refreshing = true;
+                                                cx.notify();
+                                                let backend = this.backend.clone();
+                                                let ent = cx.entity().clone();
+                                                window
+                                                    .spawn(cx, async move |cx| {
+                                                        let _ = spawn_tokio(async move {
+                                                            backend.refresh_prs().await
+                                                        })
+                                                        .await;
+                                                        let _ = cx.update(|window, cx| {
+                                                            ent.update(cx, |this, cx| {
+                                                                this.refreshing = false;
+                                                                this.reload_prs(window, cx);
+                                                            });
+                                                        });
+                                                    })
+                                                    .detach();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .occlude()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        Button::new("popup-settings")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::new(LucideIcon::Settings).xsmall())
+                                            .on_click(|_, _, cx| {
+                                                WindowManager::open_settings_window(cx);
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .occlude()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        Button::new("popup-close")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::new(LucideIcon::X).xsmall())
+                                            .on_click(|_, _, cx| {
+                                                WindowManager::close_popup(cx);
+                                            }),
+                                    ),
+                            ),
+                    ),
+            )
+            // Search / PR URL bar
+            .child(
+                v_flex()
+                    .w_full()
+                    .px_3()
+                    .pt_2p5()
+                    .pb_2()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_1()
+                            .items_center()
+                            .child(div().flex_1().child(Input::new(&self.search_input)))
+                            .when(!self.search_query.is_empty(), |el| {
+                                el.child(
+                                    Button::new("popup-clear-search")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(LucideIcon::X).xsmall())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.search_query.clear();
+                                            this.search_input.update(cx, |inp, cx| {
+                                                inp.set_value("", window, cx);
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                    .when_some(parsed_url, |el, (host, parsed)| {
+                        let url_text = self.search_query.clone();
+                        el.child(
+                            h_flex()
+                                .w_full()
+                                .p_2()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .rounded(theme.radius)
+                                .bg(color_blue_surface())
+                                .border_1()
+                                .border_color(color_blue())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(color_blue())
+                                        .truncate()
+                                        .child(format!(
+                                            "{} PR #{} ({})",
+                                            host.label(),
+                                            parsed.pr_number,
+                                            parsed.repo_name
+                                        )),
+                                )
+                                .child(
+                                    Button::new("load-pr-url-btn")
+                                        .primary()
+                                        .xsmall()
+                                        .label(format!("Load PR #{}", parsed.pr_number))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let backend = this.backend.clone();
+                                            let u = url_text.clone();
+                                            let ent = cx.entity().clone();
+                                            window
+                                                .spawn(cx, async move |cx| {
+                                                    let res = spawn_tokio(async move {
+                                                        backend.resolve_pr_url(&u).await
+                                                    })
+                                                    .await;
+                                                    let _ = cx.update(|window, cx| {
+                                                        ent.update(cx, |this, cx| {
+                                                            if res.is_ok() {
+                                                                this.active_tab = PrTab::All;
+                                                                this.search_query.clear();
+                                                                this.search_input.update(
+                                                                    cx,
+                                                                    |inp, cx| {
+                                                                        inp.set_value(
+                                                                            "", window, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                                this.reload_prs(window, cx);
+                                                            }
+                                                        });
+                                                    });
+                                                })
+                                                .detach();
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+            // 4 Tabs
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .pb_2()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .children(PrTab::ALL.into_iter().map(|tab| {
+                        let count = self.tab_counts.get(&tab).copied().unwrap_or(0);
+                        let active = self.active_tab == tab;
+                        Button::new(gpui_kit::ElementId::Name(
+                            format!("tab-{}", tab.label()).into(),
+                        ))
+                        .small()
+                        .when(active, |b| b.primary())
+                        .when(!active, |b| b.ghost())
+                        .label(format!("{} ({count})", tab.label()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.active_tab != tab {
+                                this.active_tab = tab;
+                                this.reload_prs(window, cx);
+                            }
+                        }))
+                    })),
+            )
+            // PR List
+            .child(
+                div().flex_1().min_h_0().w_full().overflow_y_scrollbar().child(
+                    v_flex()
+                        .w_full()
+                        .p_3()
+                        .gap_2()
+                        .when(filtered_items.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .py_8()
+                                    .text_center()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("No pull requests match this view."),
+                            )
+                        })
+                        .children(
+                            filtered_items
+                                .into_iter()
+                                .map(|item| render_pr_row(item, &row_callbacks, window, cx)),
+                        ),
+                ),
+            )
+            // Bottom status bar
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .bg(theme.sidebar)
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!(
+                        "Workers: {}/{} active{}",
+                        self.worker_status.active_sessions,
+                        self.worker_status.max_sessions,
+                        if self.worker_status.queued_jobs > 0 {
+                            format!(" ({} queued)", self.worker_status.queued_jobs)
+                        } else {
+                            String::new()
+                        }
+                    ))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                div()
+                                    .size(px(7.))
+                                    .rounded(px(999.))
+                                    .bg(if copilot_connected {
+                                        color_green()
+                                    } else {
+                                        color_red()
+                                    }),
+                            )
+                            .child(if copilot_connected {
+                                "Copilot: Connected"
+                            } else {
+                                "Copilot: Disconnected"
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+}
