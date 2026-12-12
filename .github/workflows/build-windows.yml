@@ -1,0 +1,189 @@
+name: Build Windows Executable
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v[0-9]*.*.*'
+      - '[0-9]*.*.*'
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x86_64
+    runs-on: windows-latest
+
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      AWS_LC_SYS_PREBUILT_NASM: 1
+      COPILOT_CLI_EXTRACT_DIR: ${{ github.workspace }}\target\copilot-runtime
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enable Git longpaths
+        run: git config --system core.longpaths true
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup NSIS
+        uses: nsis-dev/setup-nsis@v1
+
+      - name: Cache Copilot runtime
+        uses: actions/cache@v4
+        with:
+          path: target\copilot-runtime
+          key: copilot-runtime-windows-x86_64-${{ hashFiles('Cargo.lock') }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86_64
+
+      - name: Resolve build version
+        id: version
+        shell: pwsh
+        run: |
+          $cargoTomlMatch = Get-Content Cargo.toml | Select-String '^version = "([^"]+)"' | Select-Object -First 1
+          $version = $cargoTomlMatch.Matches[0].Groups[1].Value
+          $isVersionTag = 'false'
+          $isPrerelease = 'false'
+
+          $semverPattern = '^v?((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$'
+
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -cmatch $semverPattern) {
+              $version = $Matches[1]
+              $isVersionTag = 'true'
+              if (-not [string]::IsNullOrEmpty($Matches[5])) {
+                $isPrerelease = 'true'
+              }
+            } else {
+              throw "Invalid release tag '$($env:GITHUB_REF_NAME)': must be valid SemVer without leading zeros (e.g. '2027.1.5', not '2027.01.05')."
+            }
+          }
+
+          $viVersion = '0.1.0.0'
+          if ($version -cmatch $semverPattern) {
+            $viMajor = [Math]::Min([uint64]$Matches[2], [uint64]65535)
+            $viMinor = [Math]::Min([uint64]$Matches[3], [uint64]65535)
+            $viPatch = [Math]::Min([uint64]$Matches[4], [uint64]65535)
+            $viVersion = "$viMajor.$viMinor.$viPatch.0"
+          }
+
+          Write-Host "Resolved version=$version vi_version=$viVersion is_version_tag=$isVersionTag is_prerelease=$isPrerelease"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "vi_version=$viVersion"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "is_version_tag=$isVersionTag"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "is_prerelease=$isPrerelease"
+
+      - name: Build release executable
+        shell: pwsh
+        env:
+          IS_VERSION_TAG: ${{ steps.version.outputs.is_version_tag }}
+          STITCH_APP_VERSION: ${{ steps.version.outputs.version }}
+          STITCH_GITHUB_CLIENT_ID: ${{ vars.STITCH_GITHUB_CLIENT_ID }}
+        run: |
+          if ($env:IS_VERSION_TAG -eq 'true') {
+            Write-Host "Version tag detected: enabling fat LTO and single codegen unit"
+            $env:CARGO_PROFILE_RELEASE_LTO = 'true'
+            $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+          }
+          cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Build Windows installer
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          APP_VI_VERSION: ${{ steps.version.outputs.vi_version }}
+        run: |
+          $exePath = (Resolve-Path "target\x86_64-pc-windows-msvc\release\stitch-review-rs.exe").Path
+          $runtimeDir = (Resolve-Path $env:COPILOT_CLI_EXTRACT_DIR).Path
+          foreach ($required in @("copilot-runtime.exe", "runtime.node")) {
+              if (-not (Test-Path (Join-Path $runtimeDir $required) -PathType Leaf)) {
+                  throw "Expected packaged Copilot runtime file '$required' in '$runtimeDir'"
+              }
+          }
+          $outPath = Join-Path (Get-Location) "target\x86_64-pc-windows-msvc\release\Stitch-Review-Setup.exe"
+          $iconPath = (Resolve-Path "assets\icon.ico").Path
+          makensis /NOCD "/DVERSION=$env:APP_VERSION" "/DVI_VERSION=$env:APP_VI_VERSION" "/DEXE_PATH=$exePath" "/DRUNTIME_DIR=$runtimeDir" "/DICON_PATH=$iconPath" "/DOUTPUT_FILE=$outPath" packaging\windows\installer.nsi
+          if ($LASTEXITCODE -ne 0) {
+              throw "makensis failed with exit code $LASTEXITCODE"
+          }
+          foreach ($artifact in @($exePath, $outPath)) {
+              $item = Get-Item $artifact
+              $sizeMb = [math]::Round($item.Length / 1MB, 2)
+              Write-Host "$($item.Name): $sizeMb MB ($($item.Length) bytes)"
+          }
+
+      - name: Generate update manifest
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          IS_VERSION_TAG: ${{ steps.version.outputs.is_version_tag }}
+        run: |
+          $outPath = Join-Path (Get-Location) "target\x86_64-pc-windows-msvc\release\Stitch-Review-Setup.exe"
+          $manifestPath = Join-Path (Get-Location) "target\x86_64-pc-windows-msvc\release\update-manifest.json"
+          $setupItem = Get-Item $outPath
+          $sha256 = (Get-FileHash -Algorithm SHA256 $outPath).Hash.ToLowerInvariant()
+          $tag = if ($env:IS_VERSION_TAG -eq 'true') { $env:GITHUB_REF_NAME } else { $env:APP_VERSION }
+          $repoUrl = "https://github.com/$($env:GITHUB_REPOSITORY)"
+          $manifest = [ordered]@{
+            schemaVersion = 1
+            version = $env:APP_VERSION
+            tag = $tag
+            publishedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            releaseUrl = "$repoUrl/releases/tag/$tag"
+            platforms = [ordered]@{
+              "windows-x86_64" = [ordered]@{
+                asset = "Stitch-Review-Setup.exe"
+                url = "$repoUrl/releases/download/$tag/Stitch-Review-Setup.exe"
+                sha256 = $sha256
+                size = [int64]$setupItem.Length
+              }
+            }
+          }
+          $json = $manifest | ConvertTo-Json -Depth 5
+          [System.IO.File]::WriteAllText($manifestPath, $json, [System.Text.UTF8Encoding]::new($false))
+          Write-Host "Generated update-manifest.json (sha256=$sha256, size=$($setupItem.Length))"
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: stitch-review-rs-windows-x86_64
+          path: |
+            target/x86_64-pc-windows-msvc/release/Stitch-Review-Setup.exe
+            target/x86_64-pc-windows-msvc/release/update-manifest.json
+          if-no-files-found: error
+
+      - name: Publish Release Asset
+        if: steps.version.outputs.is_version_tag == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
+          files: |
+            target/x86_64-pc-windows-msvc/release/Stitch-Review-Setup.exe
+            target/x86_64-pc-windows-msvc/release/update-manifest.json

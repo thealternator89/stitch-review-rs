@@ -179,7 +179,7 @@ pub fn build_client_options(token: Option<&str>) -> ClientOptions {
     let mut opts = ClientOptions::new().with_client_info(
         ClientInfo::new()
             .with_application_name("stitch-review-rs")
-            .with_application_version(env!("CARGO_PKG_VERSION")),
+            .with_application_version(crate::infrastructure::constants::APP_VERSION),
     );
 
     let has_env_cli_path = std::env::var("COPILOT_CLI_PATH")

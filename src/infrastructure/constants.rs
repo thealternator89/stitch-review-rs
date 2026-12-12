@@ -1,3 +1,5 @@
+pub const APP_VERSION: &str = env!("STITCH_APP_VERSION");
+
 pub const KEYCHAIN_SERVICE: &str = "stitch-review-rs";
 pub const STITCH_KEYCHAIN_SERVICE: &str = "stitch-rs";
 

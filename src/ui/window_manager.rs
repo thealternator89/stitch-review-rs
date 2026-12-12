@@ -618,7 +618,7 @@ fn windows_scale_for_point(x: i32, y: i32) -> f32 {
 
     unsafe {
         let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
-        if monitor != 0 {
+        if !monitor.is_null() {
             let mut dpi_x: u32 = 0;
             let mut dpi_y: u32 = 0;
             if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0
