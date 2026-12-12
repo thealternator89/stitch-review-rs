@@ -61,6 +61,7 @@ fn main() {
             let (tray_tx, mut tray_rx) = mpsc::unbounded_channel();
             match TrayController::new(tray_tx) {
                 Ok(tray) => {
+                    cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
                     WindowManager::set_tray(tray, cx);
                 }
                 Err(err) => {

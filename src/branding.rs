@@ -102,6 +102,7 @@ pub fn render_app_icon_rgba(size: usize, state: TrayVisualState) -> Vec<u8> {
 }
 
 /// Generates a crisp 32x32 RGBA tray icon with an optional active/attention indicator dot.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn build_tray_icon(state: TrayVisualState) -> anyhow::Result<tray_icon::Icon> {
     const SIZE: usize = 32;
     let rgba = render_app_icon_rgba(SIZE, state);

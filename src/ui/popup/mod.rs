@@ -107,7 +107,7 @@ impl ToolboxPopupView {
             if !this.has_been_active && WindowManager::popup_age(cx) < BLUR_TOGGLE_DEBOUNCE {
                 return;
             }
-            WindowManager::dismiss_popup_on_blur(cx);
+            WindowManager::dismiss_popup_on_blur(window, cx);
         });
 
         let appearance_sub = window.observe_window_appearance(|window, cx| {
@@ -985,8 +985,8 @@ impl Render for ToolboxPopupView {
                                     .ghost()
                                     .xsmall()
                                     .icon(Icon::new(LucideIcon::X).xsmall())
-                                    .on_click(|_, _, cx| {
-                                        WindowManager::close_popup(cx);
+                                    .on_click(|_, window, cx| {
+                                        WindowManager::close_popup_window(window, cx);
                                     }),
                             )),
                     ),

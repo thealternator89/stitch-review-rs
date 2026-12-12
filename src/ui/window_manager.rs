@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, DisplayId, Entity, Global, Pixels, Size,
-    TitlebarOptions, WindowBounds, WindowKind, WindowOptions, point, px, size,
+    TitlebarOptions, Window, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 
 use crate::backend::ReviewBackend;
@@ -104,11 +104,11 @@ impl WindowManager {
             .is_some_and(|wm| wm.active_modal_count.load(Ordering::Acquire) > 0)
     }
 
-    pub fn dismiss_popup_on_blur(cx: &mut App) {
+    pub fn dismiss_popup_on_blur(window: &mut Window, cx: &mut App) {
         if cx.has_global::<Self>() {
             cx.global_mut::<Self>().last_blur_dismiss_at = Some(Instant::now());
         }
-        Self::close_popup(cx);
+        Self::close_popup_window(window, cx);
     }
 
     pub fn unregister_popup(handle: AnyWindowHandle, cx: &mut App) {
@@ -225,6 +225,7 @@ impl WindowManager {
                 WindowKind::Normal
             },
             is_movable: !has_tray,
+            app_owns_titlebar_drag: has_tray,
             is_resizable: false,
             is_minimizable: false,
             display_id,
@@ -232,6 +233,9 @@ impl WindowManager {
             show: true,
             ..Default::default()
         };
+
+        #[cfg(target_os = "macos")]
+        cx.activate(true);
 
         if let Ok((handle, view)) =
             gpui_kit::open_window(options, cx, |window, cx| {
@@ -245,14 +249,16 @@ impl WindowManager {
             })
             && cx.has_global::<Self>()
         {
-            #[cfg(target_os = "macos")]
-            cx.activate(true);
-
             let wm = cx.global_mut::<Self>();
             wm.popup_opened_at = Some(Instant::now());
             wm.last_blur_dismiss_at = None;
             wm.tray_popup = Some((handle, view));
         }
+    }
+
+    pub fn close_popup_window(window: &mut Window, cx: &mut App) {
+        Self::unregister_popup(window.window_handle(), cx);
+        window.remove_window();
     }
 
     pub fn close_popup(cx: &mut App) {
@@ -263,10 +269,19 @@ impl WindowManager {
         } else {
             None
         };
-        if let Some(handle) = handle {
-            let _ = handle.update(cx, |_, window, _| {
-                window.remove_window();
-            });
+        if let Some(handle) = handle
+            && handle
+                .update(cx, |_, window, _| {
+                    window.remove_window();
+                })
+                .is_err()
+        {
+            cx.spawn(async move |cx| {
+                let _ = cx.update_window(handle, |_, window, _| {
+                    window.remove_window();
+                });
+            })
+            .detach();
         }
     }
 
@@ -294,13 +309,17 @@ impl WindowManager {
         if let Some((handle, _)) = cx
             .try_global::<Self>()
             .and_then(|wm| wm.review_windows.get(&pr_key).cloned())
-            && handle
+        {
+            #[cfg(target_os = "macos")]
+            cx.activate(true);
+            if handle
                 .update(cx, |_, window, _| {
                     window.activate_window();
                 })
                 .is_ok()
-        {
-            return;
+            {
+                return;
+            }
         }
 
         let Some(backend) = cx.try_global::<Self>().map(|wm| wm.backend.clone()) else {
@@ -317,6 +336,9 @@ impl WindowManager {
             title: Some(format!("PR #{} — Stitch Review", pr_key.pr_id).into()),
             ..TitleBar::title_bar_options()
         });
+
+        #[cfg(target_os = "macos")]
+        cx.activate(true);
 
         let key_for_build = pr_key.clone();
         let key_for_close = pr_key.clone();
@@ -340,13 +362,17 @@ impl WindowManager {
         if let Some((handle, _)) = cx
             .try_global::<Self>()
             .and_then(|wm| wm.settings_window.clone())
-            && handle
+        {
+            #[cfg(target_os = "macos")]
+            cx.activate(true);
+            if handle
                 .update(cx, |_, window, _| {
                     window.activate_window();
                 })
                 .is_ok()
-        {
-            return;
+            {
+                return;
+            }
         }
 
         let Some(backend) = cx.try_global::<Self>().map(|wm| wm.backend.clone()) else {
@@ -363,6 +389,9 @@ impl WindowManager {
             title: Some("Stitch Review — Settings".into()),
             ..TitleBar::title_bar_options()
         });
+
+        #[cfg(target_os = "macos")]
+        cx.activate(true);
 
         if let Ok((handle, view)) = gpui_kit::open_window(options, cx, move |window, cx| {
             let theme = Self::current_theme(cx);
