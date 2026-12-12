@@ -132,10 +132,6 @@ pub fn render_comment_card(
         .border_color(theme.border)
         .bg(theme.sidebar);
 
-    if is_line {
-        card = card.border_l(px(4.)).border_color(theme.primary);
-    }
-
     // Header
     let header = h_flex()
         .w_full()
