@@ -3,6 +3,7 @@ pub mod tools;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Write as _;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -27,7 +28,7 @@ use crate::infrastructure::copilot::tools::{
     format_tool_complete, format_tool_start, parse_resilient_jsonl,
 };
 use crate::infrastructure::github_oauth::{GitHubAuthService, RefreshError};
-use crate::infrastructure::settings::SettingsStore;
+use crate::infrastructure::settings::{SettingsStore, default_data_local_dir};
 
 const DEFAULT_INACTIVITY_TIMEOUT_MS: u64 = 180_000;
 
@@ -175,7 +176,7 @@ pub fn resolve_packaged_runtime(exe_dir: &Path) -> Option<PathBuf> {
     }
 }
 
-pub fn build_client_options(token: Option<&str>) -> ClientOptions {
+pub fn build_client_options(token: Option<&str>, isolated_home: Option<&Path>) -> ClientOptions {
     let mut opts = ClientOptions::new().with_client_info(
         ClientInfo::new()
             .with_application_name("stitch-review-rs")
@@ -197,9 +198,115 @@ pub fn build_client_options(token: Option<&str>) -> ClientOptions {
         opts = opts
             .with_github_token(tok.to_string())
             .with_use_logged_in_user(false);
+        if let Some(home) = isolated_home {
+            let _ = std::fs::create_dir_all(home);
+            opts = opts.with_base_directory(home.to_path_buf());
+        }
     }
 
     opts
+}
+
+#[allow(dead_code)]
+pub struct ManagedSession {
+    session: Session,
+    config_dir: Option<PathBuf>,
+}
+
+impl ManagedSession {
+    #[allow(dead_code)]
+    pub async fn close(mut self) {
+        let _ = self.session.disconnect().await;
+        if let Some(dir) = self.config_dir.take() {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+}
+
+impl Deref for ManagedSession {
+    type Target = Session;
+
+    fn deref(&self) -> &Self::Target {
+        &self.session
+    }
+}
+
+impl Drop for ManagedSession {
+    fn drop(&mut self) {
+        if let Some(dir) = self.config_dir.take() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+fn resolve_data_dir(settings_store: &SettingsStore) -> PathBuf {
+    settings_store
+        .settings_path()
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_data_local_dir)
+}
+
+fn allocate_session_config_dir(sessions_root: &Path, seq: u64) -> PathBuf {
+    sessions_root.join(format!("session-{}-{seq}", std::process::id()))
+}
+
+fn cleanup_stale_session_dirs(sessions_root: &Path, current_pid: u32) {
+    let Ok(entries) = std::fs::read_dir(sessions_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("session-") else {
+            continue;
+        };
+        let pid = rest
+            .split('-')
+            .next()
+            .and_then(|s| s.parse::<u32>().ok());
+        if pid != Some(current_pid) {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn build_session_config(opts: SessionOptions, config_dir: PathBuf) -> SessionConfig {
+    let model = opts
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_string();
+
+    let mut config = SessionConfig::default()
+        .with_streaming(opts.streaming)
+        .with_model(model)
+        .with_config_directory(config_dir)
+        .with_enable_session_store(false)
+        .approve_all_permissions();
+
+    if let Some(dir) = opts.working_directory {
+        config = config
+            .with_working_directory(dir)
+            .with_trust_working_directory(WorkingDirectoryTrust::Session);
+    }
+    if !opts.tools.is_empty() {
+        config = config.with_tools(opts.tools);
+    }
+    if let Some(avail) = opts.available_tools {
+        config = config.with_available_tools(avail);
+    }
+
+    config
 }
 
 struct ManagedClient {
@@ -220,15 +327,25 @@ pub struct CopilotService {
     github_auth: Arc<GitHubAuthService>,
     client: Mutex<Option<ManagedClient>>,
     auth_mode: RwLock<ResolvedAuthMode>,
+    isolated_home_dir: PathBuf,
+    sessions_root_dir: PathBuf,
+    session_dir_seq: AtomicU64,
 }
 
 impl CopilotService {
     pub fn new(settings_store: Arc<SettingsStore>, github_auth: Arc<GitHubAuthService>) -> Self {
+        let data_dir = resolve_data_dir(&settings_store);
+        let isolated_home_dir = data_dir.join("copilot-home");
+        let sessions_root_dir = data_dir.join("copilot-sessions");
+        cleanup_stale_session_dirs(&sessions_root_dir, std::process::id());
         Self {
             settings_store,
             github_auth,
             client: Mutex::new(None),
             auth_mode: RwLock::new(ResolvedAuthMode::Unresolved),
+            isolated_home_dir,
+            sessions_root_dir,
+            session_dir_seq: AtomicU64::new(0),
         }
     }
 
@@ -257,7 +374,7 @@ impl CopilotService {
             let _ = tokio::time::timeout(Duration::from_secs(12), old.client.stop()).await;
         }
 
-        let opts = build_client_options(normalized_token.as_deref());
+        let opts = build_client_options(normalized_token.as_deref(), Some(&self.isolated_home_dir));
         let client = Arc::new(
             Client::start(opts)
                 .await
@@ -517,39 +634,33 @@ impl CopilotService {
     }
 
     #[allow(dead_code)]
-    pub async fn create_session(&self, opts: SessionOptions) -> anyhow::Result<Session> {
+    pub async fn create_session(&self, opts: SessionOptions) -> anyhow::Result<ManagedSession> {
         let token = self.resolve_active_token_for_call().await;
         let client = self.ensure_client(token).await?;
 
-        let model = opts
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("auto")
-            .to_string();
-
-        let mut config = SessionConfig::default()
-            .with_streaming(opts.streaming)
-            .with_model(model)
-            .approve_all_permissions();
-
-        if let Some(dir) = opts.working_directory {
-            config = config
-                .with_working_directory(dir)
-                .with_trust_working_directory(WorkingDirectoryTrust::Session);
-        }
-        if !opts.tools.is_empty() {
-            config = config.with_tools(opts.tools);
-        }
-        if let Some(avail) = opts.available_tools {
-            config = config.with_available_tools(avail);
-        }
-
-        client
-            .create_session(config)
+        let seq = self.session_dir_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let session_config_dir = allocate_session_config_dir(&self.sessions_root_dir, seq);
+        tokio::fs::create_dir_all(&session_config_dir)
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to create Copilot session: {e}"))
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to create isolated Copilot session directory {}: {e}",
+                    session_config_dir.display()
+                )
+            })?;
+
+        let config = build_session_config(opts, session_config_dir.clone());
+
+        match client.create_session(config).await {
+            Ok(session) => Ok(ManagedSession {
+                session,
+                config_dir: Some(session_config_dir),
+            }),
+            Err(e) => {
+                let _ = tokio::fs::remove_dir_all(&session_config_dir).await;
+                Err(anyhow::anyhow!("Failed to create Copilot session: {e}"))
+            }
+        }
     }
 }
 
@@ -971,5 +1082,77 @@ mod tests {
             "Claude Sonnet 4"
         );
         assert_eq!(resolve_model_display_name(&models, "custom-id"), "custom-id");
+    }
+
+    #[test]
+    fn build_client_options_isolates_home_only_with_explicit_token() {
+        let home = std::env::temp_dir().join(format!(
+            "stitch_review_isolated_home_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+
+        let with_tok = build_client_options(Some("gho_test_token"), Some(&home));
+        assert_eq!(with_tok.base_directory.as_deref(), Some(home.as_path()));
+        assert!(home.is_dir());
+
+        let without_tok = build_client_options(None, Some(&home));
+        assert_eq!(without_tok.base_directory, None);
+
+        let blank_tok = build_client_options(Some("   "), Some(&home));
+        assert_eq!(blank_tok.base_directory, None);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn build_session_config_isolates_config_dir_and_disables_session_store() {
+        let config_dir = PathBuf::from("/tmp/stitch-session-config-test");
+        let work_dir = PathBuf::from("/tmp/stitch-worktree-test");
+
+        let cfg = build_session_config(
+            SessionOptions {
+                model: Some("   ".to_string()),
+                streaming: true,
+                working_directory: Some(work_dir.clone()),
+                tools: Vec::new(),
+                available_tools: None,
+            },
+            config_dir.clone(),
+        );
+
+        assert_eq!(cfg.config_directory, Some(config_dir));
+        assert_eq!(cfg.enable_session_store, Some(false));
+        assert_eq!(cfg.model.as_deref(), Some("auto"));
+        assert_eq!(cfg.working_directory, Some(work_dir));
+        assert_eq!(
+            cfg.trust_working_directory,
+            Some(WorkingDirectoryTrust::Session)
+        );
+    }
+
+    #[test]
+    fn cleanup_stale_session_dirs_removes_only_other_pid_sessions() {
+        let root = std::env::temp_dir().join(format!(
+            "stitch_review_stale_sessions_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let other_pid = root.join("session-100-1");
+        let current_pid = root.join("session-200-1");
+        let malformed = root.join("session-bad");
+        let unrelated = root.join("keep-me");
+
+        std::fs::create_dir_all(&other_pid).unwrap();
+        std::fs::create_dir_all(&current_pid).unwrap();
+        std::fs::create_dir_all(&malformed).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+
+        cleanup_stale_session_dirs(&root, 200);
+
+        assert!(!other_pid.exists());
+        assert!(!malformed.exists());
+        assert!(current_pid.is_dir());
+        assert!(unrelated.is_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

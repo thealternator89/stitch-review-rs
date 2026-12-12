@@ -945,7 +945,7 @@ impl ReviewJobExecutor for PipelineExecutor {
                         )
                         .await;
 
-                        let _ = session.disconnect().await;
+                        session.close().await;
                         drop(permit);
 
                         match turn_res {
@@ -1110,7 +1110,7 @@ impl ReviewJobExecutor for PipelineExecutor {
                 )
                 .await;
 
-                let _ = session.disconnect().await;
+                session.close().await;
                 drop(permit);
 
                 match critic_res {
