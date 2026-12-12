@@ -40,7 +40,6 @@ use crate::infrastructure::providers::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckoutError {
-    DirtyRepo(String),
     Cancelled,
     Other(String),
 }
@@ -50,10 +49,6 @@ pub enum CheckoutCleanup {
     Worktree {
         repo_root: PathBuf,
         worktree_path: PathBuf,
-    },
-    LocalRef {
-        repo_root: PathBuf,
-        original_ref: String,
     },
 }
 
@@ -309,17 +304,6 @@ pub async fn cleanup_checkout(git: &GitService, cleanup: &CheckoutCleanup) {
                 );
             }
         }
-        CheckoutCleanup::LocalRef {
-            repo_root,
-            original_ref,
-        } => {
-            if let Err(err) = git.restore_ref(repo_root, original_ref).await {
-                eprintln!(
-                    "Warning: failed to restore local ref '{original_ref}' in {}: {err}",
-                    repo_root.display()
-                );
-            }
-        }
     }
 }
 
@@ -371,129 +355,71 @@ pub async fn checkout_pr_with_progress(
         pr.target_branch.trim()
     };
 
-    if settings.git_worktree_enabled
-        && let Some(ref base_dir) = settings.git_worktree_base_dir
-    {
-        tokio::fs::create_dir_all(base_dir)
-            .await
-            .map_err(|e| CheckoutError::Other(format!("Failed to create worktree dir: {e}")))?;
+    let Some(ref base_dir) = settings.git_worktree_base_dir else {
+        return Err(CheckoutError::Other(
+            "Git Worktree Base Directory is required. Configure it in Settings -> Concurrency & Git."
+                .to_string(),
+        ));
+    };
 
-        check_cancelled(cancel_rx)?;
-        emit_snippet(progress_tx, format!("Fetching PR #{pr_number} from origin..."));
-        let fetched = git
-            .fetch_pr_commit(&repo_root, pr_number)
-            .await
-            .map_err(|e| CheckoutError::Other(e.to_string()))?;
+    tokio::fs::create_dir_all(base_dir)
+        .await
+        .map_err(|e| CheckoutError::Other(format!("Failed to create worktree dir: {e}")))?;
 
-        check_cancelled(cancel_rx)?;
-        let repo_slug = if !pr.repository_name.trim().is_empty() {
-            GitService::sanitize_name(&pr.repository_name, "repo")
-        } else {
-            GitService::sanitize_repo_name(&repo_root)
-        };
-        let worktree_path =
-            GitService::build_worktree_path(base_dir, &repo_slug, pr_number, job_id);
+    check_cancelled(cancel_rx)?;
+    emit_snippet(progress_tx, format!("Fetching PR #{pr_number} from origin..."));
+    let fetched = git
+        .fetch_pr_commit(&repo_root, pr_number)
+        .await
+        .map_err(|e| CheckoutError::Other(e.to_string()))?;
 
-        emit_snippet(progress_tx, "Creating temporary Git worktree...");
-        git.add_worktree(&repo_root, &worktree_path, &fetched.checkout_sha)
-            .await
-            .map_err(|e| CheckoutError::Other(e.to_string()))?;
-
-        let commit_sha = fetched.head_sha;
-
-        let cleanup = CheckoutCleanup::Worktree {
-            repo_root: repo_root.clone(),
-            worktree_path: worktree_path.clone(),
-        };
-
-        if *cancel_rx.borrow() {
-            cleanup_checkout(git, &cleanup).await;
-            return Err(CheckoutError::Cancelled);
-        }
-
-        emit_snippet(progress_tx, "Computing changed files...");
-        let diff_files = match git.get_diff_files(&worktree_path, target_branch).await {
-            Ok(files) => files,
-            Err(err) => {
-                cleanup_checkout(git, &cleanup).await;
-                return Err(CheckoutError::Other(err.to_string()));
-            }
-        };
-
-        if *cancel_rx.borrow() {
-            cleanup_checkout(git, &cleanup).await;
-            return Err(CheckoutError::Cancelled);
-        }
-
-        Ok(CheckoutResult {
-            effective_repo_path: worktree_path,
-            remote_url,
-            commit_sha,
-            diff_files,
-            cleanup,
-        })
+    check_cancelled(cancel_rx)?;
+    let repo_slug = if !pr.repository_name.trim().is_empty() {
+        GitService::sanitize_name(&pr.repository_name, "repo")
     } else {
-        check_cancelled(cancel_rx)?;
-        emit_snippet(progress_tx, "Checking working tree status...");
-        if git
-            .has_uncommitted_changes(&repo_root)
-            .await
-            .map_err(|e| CheckoutError::Other(e.to_string()))?
-        {
-            return Err(CheckoutError::DirtyRepo(format!(
-                "Local repository '{}' has uncommitted changes. Commit, stash, or enable Git Worktree Mode in Settings.",
-                repo_root.display()
-            )));
-        }
+        GitService::sanitize_repo_name(&repo_root)
+    };
+    let worktree_path =
+        GitService::build_worktree_path(base_dir, &repo_slug, pr_number, job_id);
 
-        let original_ref = git
-            .get_current_ref(&repo_root)
-            .await
-            .map_err(|e| CheckoutError::Other(e.to_string()))?;
+    emit_snippet(progress_tx, "Creating temporary Git worktree...");
+    git.add_worktree(&repo_root, &worktree_path, &fetched.checkout_sha)
+        .await
+        .map_err(|e| CheckoutError::Other(e.to_string()))?;
 
-        check_cancelled(cancel_rx)?;
-        emit_snippet(
-            progress_tx,
-            format!("Fetching & checking out PR #{pr_number}..."),
-        );
-        let fetched = git
-            .fetch_and_checkout_pr_commit(&repo_root, pr_number)
-            .await
-            .map_err(|e| CheckoutError::Other(e.to_string()))?;
-        let commit_sha = fetched.head_sha;
+    let commit_sha = fetched.head_sha;
 
-        let cleanup = CheckoutCleanup::LocalRef {
-            repo_root: repo_root.clone(),
-            original_ref,
-        };
+    let cleanup = CheckoutCleanup::Worktree {
+        repo_root: repo_root.clone(),
+        worktree_path: worktree_path.clone(),
+    };
 
-        if *cancel_rx.borrow() {
-            cleanup_checkout(git, &cleanup).await;
-            return Err(CheckoutError::Cancelled);
-        }
-
-        emit_snippet(progress_tx, "Computing changed files...");
-        let diff_files = match git.get_diff_files(&repo_root, target_branch).await {
-            Ok(files) => files,
-            Err(err) => {
-                cleanup_checkout(git, &cleanup).await;
-                return Err(CheckoutError::Other(err.to_string()));
-            }
-        };
-
-        if *cancel_rx.borrow() {
-            cleanup_checkout(git, &cleanup).await;
-            return Err(CheckoutError::Cancelled);
-        }
-
-        Ok(CheckoutResult {
-            effective_repo_path: repo_root,
-            remote_url,
-            commit_sha,
-            diff_files,
-            cleanup,
-        })
+    if *cancel_rx.borrow() {
+        cleanup_checkout(git, &cleanup).await;
+        return Err(CheckoutError::Cancelled);
     }
+
+    emit_snippet(progress_tx, "Computing changed files...");
+    let diff_files = match git.get_diff_files(&worktree_path, target_branch).await {
+        Ok(files) => files,
+        Err(err) => {
+            cleanup_checkout(git, &cleanup).await;
+            return Err(CheckoutError::Other(err.to_string()));
+        }
+    };
+
+    if *cancel_rx.borrow() {
+        cleanup_checkout(git, &cleanup).await;
+        return Err(CheckoutError::Cancelled);
+    }
+
+    Ok(CheckoutResult {
+        effective_repo_path: worktree_path,
+        remote_url,
+        commit_sha,
+        diff_files,
+        cleanup,
+    })
 }
 
 pub struct PipelineExecutor {
@@ -599,7 +525,7 @@ impl ReviewJobExecutor for PipelineExecutor {
             String::new()
         };
 
-        // 4. Checkout PR (worktree or direct checkout)
+        // 4. Checkout PR in an isolated Git worktree
         let checkout = match checkout_pr_with_progress(
             &self.git,
             &ctx.config.repo_path,
@@ -613,7 +539,6 @@ impl ReviewJobExecutor for PipelineExecutor {
         .await
         {
             Ok(c) => c,
-            Err(CheckoutError::DirtyRepo(msg)) => return Self::failed(msg, true),
             Err(CheckoutError::Cancelled) => {
                 return JobExecutionOutcome::Cancelled {
                     message: "Review cancelled by user.".to_string(),
@@ -1470,7 +1395,6 @@ mod tests {
             ..Default::default()
         };
         let settings_wt = AppSettings {
-            git_worktree_enabled: true,
             git_worktree_base_dir: Some(wt_base.clone()),
             ..Default::default()
         };
@@ -1495,26 +1419,29 @@ mod tests {
         cleanup_checkout(&git, &res.cleanup).await;
         assert!(!res.effective_repo_path.exists());
 
-        // Direct checkout mode detects dirty repo
-        std::fs::write(clone_dir.join("dirty.txt"), "uncommitted").unwrap();
-        let settings_direct = AppSettings {
-            git_worktree_enabled: false,
+        // Missing worktree base directory is rejected
+        let settings_missing = AppSettings {
             git_worktree_base_dir: None,
             ..Default::default()
         };
-        let dirty_err = checkout_pr_with_progress(
+        let missing_err = checkout_pr_with_progress(
             &git,
             &clone_dir,
             &pr,
             "job-8",
-            &settings_direct,
+            &settings_missing,
             None,
             &cancel_rx,
             &prog_tx,
         )
         .await
         .unwrap_err();
-        assert!(matches!(dirty_err, CheckoutError::DirtyRepo(_)));
+        match missing_err {
+            CheckoutError::Other(msg) => {
+                assert!(msg.contains("Git Worktree Base Directory is required"));
+            }
+            other => panic!("expected CheckoutError::Other, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

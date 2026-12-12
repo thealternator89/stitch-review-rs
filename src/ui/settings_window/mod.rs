@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
@@ -1596,16 +1595,34 @@ impl SettingsWindow {
                     .bg(theme.sidebar)
                     .child(div().text_sm().font_semibold().child("Git & Worktrees"))
                     .child(
-                        Checkbox::new("settings-worktree-cb")
-                            .small()
-                            .checked(self.settings.git_worktree_enabled)
-                            .label("Use isolated Git Worktrees (recommended for concurrent PR reviews)")
-                            .on_click(cx.listener(|this, next, _, cx| {
-                                this.settings.git_worktree_enabled = *next;
-                                this.persist_settings_only(cx);
-                                cx.notify();
-                            })),
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .child("Git Worktree Base Directory (Required)"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("All PR reviews run in isolated temporary Git worktrees inside this folder so your active local checkouts remain untouched."),
+                            ),
                     )
+                    .when(self.settings.git_worktree_base_dir.is_none(), |el| {
+                        el.child(
+                            div()
+                                .p_2()
+                                .rounded(theme.radius)
+                                .bg(color_amber_surface())
+                                .border_1()
+                                .border_color(color_amber())
+                                .text_xs()
+                                .text_color(color_amber())
+                                .child("Required: select a base directory before starting reviews."),
+                        )
+                    })
                     .child(
                         h_flex()
                             .gap_2()
@@ -1917,6 +1934,49 @@ impl SettingsWindow {
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child("Local review history and LLM token telemetry are retained for 30 days in stitch-review.db."),
+                    ),
+            )
+            // Setup Wizard
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_2p5()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.sidebar)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_3()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(div().text_sm().font_semibold().child("Setup Wizard"))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Re-run the guided setup for Stitch import, Copilot, code hosts, Confluence, and starter phases."),
+                                    ),
+                            )
+                            .child(
+                                Button::new("open-setup-wizard-btn")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(LucideIcon::Sparkles).xsmall())
+                                    .label("Run Setup Wizard")
+                                    .on_click(|_, _, cx| {
+                                        WindowManager::open_onboarding_window(false, cx);
+                                    }),
+                            ),
                     ),
             )
             .into_any_element()

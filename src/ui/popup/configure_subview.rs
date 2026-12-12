@@ -17,7 +17,7 @@ use gpui_kit::{
 use crate::domain::{CopilotModelInfo, PrMetadata, ReviewPhase};
 use crate::ui::components::model_dropdown::ModelOption;
 use crate::ui::components::phase_checklist::{PhaseChecklistCallbacks, render_phase_checklist};
-use crate::ui::theme::color_red;
+use crate::ui::theme::{color_amber, color_amber_surface, color_red};
 
 #[derive(Debug, Clone)]
 pub struct PersonaOption {
@@ -54,17 +54,20 @@ pub struct ConfigureDraftState {
 pub struct ConfigureCallbacks {
     pub on_back: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_browse_repo: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_open_worktree_settings: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_toggle_group: Rc<dyn Fn(Vec<String>, bool, &mut Window, &mut App)>,
     pub on_toggle_phase: Rc<dyn Fn(String, bool, &mut Window, &mut App)>,
     pub on_toggle_critic: Rc<dyn Fn(bool, &mut Window, &mut App)>,
     pub on_start_review: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_configure_subview(
     draft: &ConfigureDraftState,
     phases: &[ReviewPhase],
     models: &[CopilotModelInfo],
     models_loading: bool,
+    worktree_base_dir_configured: bool,
     callbacks: &ConfigureCallbacks,
     window: &mut Window,
     cx: &mut App,
@@ -76,11 +79,13 @@ pub fn render_configure_subview(
     let has_template_error = phases
         .iter()
         .any(|p| draft.enabled_phase_ids.contains(&p.id) && p.template_error.is_some());
-    let can_start = repo_valid && has_enabled_phases && !has_template_error;
+    let can_start =
+        worktree_base_dir_configured && repo_valid && has_enabled_phases && !has_template_error;
 
     let on_back = callbacks.on_back.clone();
     let on_cancel = callbacks.on_back.clone();
     let on_browse = callbacks.on_browse_repo.clone();
+    let on_open_wt_settings = callbacks.on_open_worktree_settings.clone();
     let on_start = callbacks.on_start_review.clone();
 
     let checklist_callbacks = PhaseChecklistCallbacks {
@@ -160,6 +165,38 @@ pub fn render_configure_subview(
                                     )),
                             ),
                     )
+                    .when(!worktree_base_dir_configured, |el| {
+                        el.child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .p_2p5()
+                                .gap_2()
+                                .justify_between()
+                                .items_center()
+                                .rounded(theme.radius)
+                                .bg(color_amber_surface())
+                                .border_1()
+                                .border_color(color_amber())
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(color_amber())
+                                        .child("Git Worktree Base Directory is required before starting a review."),
+                                )
+                                .child(
+                                    Button::new("cfg-open-wt-settings")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Open Settings")
+                                        .on_click(move |_, window, cx| {
+                                            on_open_wt_settings(window, cx);
+                                        }),
+                                ),
+                        )
+                    })
                     // Repository Path
                     .child(
                         v_flex()

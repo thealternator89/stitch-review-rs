@@ -33,6 +33,7 @@ use crate::infrastructure::git::resolve_repo_path;
 use crate::infrastructure::runtime::spawn_tokio;
 use crate::ui::components::dialogs::{open_dirty_repo_dialog, open_stale_review_dialog};
 use crate::ui::components::model_dropdown::build_model_select_state;
+use crate::ui::settings_window::SettingsTab;
 use crate::ui::components::titlebar_button_slot;
 use crate::ui::popup::configure_subview::{
     ConfigureCallbacks, ConfigureDraftState, PersonaOption, render_configure_subview,
@@ -716,6 +717,9 @@ impl Render for ToolboxPopupView {
                     on_browse_repo: Rc::new(move |window, cx| {
                         e2.update(cx, |this, cx| this.browse_repo_path(window, cx));
                     }),
+                    on_open_worktree_settings: Rc::new(move |_, cx| {
+                        WindowManager::open_settings_window_to_tab(SettingsTab::Concurrency, cx);
+                    }),
                     on_toggle_group: Rc::new(move |ids, checked, _, cx| {
                         e3.update(cx, |this, cx| {
                             if let PopupScreen::Configure(ref mut d) = this.screen {
@@ -764,6 +768,7 @@ impl Render for ToolboxPopupView {
                         &self.phases,
                         &self.models,
                         self.models_loading,
+                        self.settings.git_worktree_base_dir.is_some(),
                         &callbacks,
                         window,
                         cx,

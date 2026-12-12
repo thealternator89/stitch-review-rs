@@ -109,4 +109,7 @@ pub trait ReviewBackend: Send + Sync {
     async fn clean_orphan_worktrees(&self) -> anyhow::Result<WorktreeCleanResult>;
     async fn open_phases_folder(&self) -> anyhow::Result<PathBuf>;
     async fn get_usage_summary(&self) -> anyhow::Result<UsageTelemetrySummary>;
+
+    async fn has_stitch_config(&self) -> bool;
+    async fn create_starter_phases(&self) -> anyhow::Result<Vec<String>>;
 }

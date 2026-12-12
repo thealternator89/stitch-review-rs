@@ -119,6 +119,10 @@ impl Default for PrReviewerSettingsConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
@@ -126,7 +130,6 @@ pub struct AppSettings {
     pub sources: SourcesConfig,
     pub copilot_model: String,
     pub theme: ThemeMode,
-    pub git_worktree_enabled: bool,
     pub git_worktree_base_dir: Option<PathBuf>,
     pub max_parallelism: Option<usize>,
     pub global_parallelism: Option<usize>,
@@ -136,6 +139,8 @@ pub struct AppSettings {
     pub pr_reviewer: PrReviewerSettingsConfig,
     pub repo_paths: HashMap<String, PathBuf>,
     pub author_personas: HashMap<String, String>,
+    #[serde(default = "default_true")]
+    pub onboarding_completed: bool,
 }
 
 impl Default for AppSettings {
@@ -149,7 +154,6 @@ impl Default for AppSettings {
             },
             copilot_model: "auto".to_string(),
             theme: ThemeMode::Auto,
-            git_worktree_enabled: true,
             git_worktree_base_dir: None,
             max_parallelism: None,
             global_parallelism: None,
@@ -159,6 +163,7 @@ impl Default for AppSettings {
             pr_reviewer: PrReviewerSettingsConfig::default(),
             repo_paths: HashMap::new(),
             author_personas: HashMap::new(),
+            onboarding_completed: false,
         }
     }
 }
@@ -312,5 +317,21 @@ mod tests {
         .unwrap();
         assert_eq!(valid[0].name, "Mentor");
         assert_eq!(valid[0].guidelines, "Explain why clearly");
+    }
+
+    #[test]
+    fn onboarding_completed_defaults_false_for_new_and_true_for_legacy_json() {
+        assert!(!AppSettings::default().onboarding_completed);
+
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.onboarding_completed);
+
+        let explicit_false: AppSettings =
+            serde_json::from_str(r#"{"onboardingCompleted": false}"#).unwrap();
+        assert!(!explicit_false.onboarding_completed);
+
+        let explicit_true: AppSettings =
+            serde_json::from_str(r#"{"onboardingCompleted": true}"#).unwrap();
+        assert!(explicit_true.onboarding_completed);
     }
 }

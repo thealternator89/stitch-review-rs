@@ -48,6 +48,11 @@ pub fn default_stitch_rs_settings_path() -> Option<PathBuf> {
     None
 }
 
+/// Checks whether a `stitch-rs` `settings.json` exists on disk without reading its contents or keychain.
+pub fn has_stitch_config() -> bool {
+    default_stitch_rs_settings_path().is_some()
+}
+
 pub trait SecretBackend: Send + Sync {
     fn get_secret(&self, service: &str, key: &str) -> anyhow::Result<Option<String>>;
     fn set_secret(&self, service: &str, key: &str, value: &str) -> anyhow::Result<()>;
@@ -763,6 +768,26 @@ mod tests {
                 .as_deref(),
             Some("stitch-pat-xyz")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn onboarding_completed_false_when_missing_and_true_for_legacy_file() {
+        let dir = temp_dir("onboarding_flag");
+        let settings_path = dir.join("settings.json");
+        let store = SettingsStore::with_backend(
+            settings_path.clone(),
+            "stitch-review-test",
+            Arc::new(MemorySecretBackend::new()),
+        );
+
+        let fresh = store.load().unwrap();
+        assert!(!fresh.onboarding_completed);
+
+        std::fs::write(&settings_path, r#"{"copilotModel": "gpt-4.1"}"#).unwrap();
+        let legacy = store.load().unwrap();
+        assert!(legacy.onboarding_completed);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

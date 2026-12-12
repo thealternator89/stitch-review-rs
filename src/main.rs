@@ -26,32 +26,41 @@ fn main() {
     let mock_enabled = std::env::var("STITCH_REVIEW_MOCK")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let wizard_env_forced = std::env::var("STITCH_REVIEW_WIZARD")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
 
-    let (backend, initial_theme): (Arc<dyn ReviewBackend>, ThemeMode) = if mock_enabled {
-        let mock_backend = Arc::new(MockBackend::new());
-        mock_backend.start_initial_demo();
-        (mock_backend, ThemeMode::Auto)
-    } else {
-        match LiveBackend::new() {
-            Ok(live) => {
-                let live = Arc::new(live);
-                let theme = runtime()
-                    .block_on(live.get_settings())
-                    .map(|s| s.theme)
-                    .unwrap_or(ThemeMode::Auto);
-                live.start_background_tasks();
-                (live, theme)
+    let (backend, initial_theme, should_show_wizard): (Arc<dyn ReviewBackend>, ThemeMode, bool) =
+        if mock_enabled {
+            let mock_backend = Arc::new(MockBackend::new());
+            mock_backend.start_initial_demo();
+            (mock_backend, ThemeMode::Auto, wizard_env_forced)
+        } else {
+            match LiveBackend::new() {
+                Ok(live) => {
+                    let live = Arc::new(live);
+                    let initial_settings = runtime().block_on(live.get_settings()).ok();
+                    let theme = initial_settings
+                        .as_ref()
+                        .map(|s| s.theme)
+                        .unwrap_or(ThemeMode::Auto);
+                    let show_wizard = wizard_env_forced
+                        || initial_settings
+                            .as_ref()
+                            .is_some_and(|s| !s.onboarding_completed);
+                    live.start_background_tasks();
+                    (live, theme, show_wizard)
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Error: failed to initialize LiveBackend ({err}); falling back to MockBackend."
+                    );
+                    let mock_backend = Arc::new(MockBackend::new());
+                    mock_backend.start_initial_demo();
+                    (mock_backend, ThemeMode::Auto, wizard_env_forced)
+                }
             }
-            Err(err) => {
-                eprintln!(
-                    "Error: failed to initialize LiveBackend ({err}); falling back to MockBackend."
-                );
-                let mock_backend = Arc::new(MockBackend::new());
-                mock_backend.start_initial_demo();
-                (mock_backend, ThemeMode::Auto)
-            }
-        }
-    };
+        };
 
     gpui_kit::application()
         .with_assets(branding::AppAssets)
@@ -79,6 +88,7 @@ fn main() {
                         TrayAction::TogglePopup(anchor) => WindowManager::toggle_popup(anchor, cx),
                         TrayAction::OpenPopup => WindowManager::open_popup(None, cx),
                         TrayAction::OpenSettings => WindowManager::open_settings_window(cx),
+                        TrayAction::OpenWizard => WindowManager::open_onboarding_window(false, cx),
                         TrayAction::Quit => cx.quit(),
                     });
                 }
@@ -120,8 +130,12 @@ fn main() {
             })
             .detach();
 
-            // Open the Toolbox popup immediately on launch (also serves as tray fallback).
-            WindowManager::open_popup(None, cx);
+            if should_show_wizard {
+                WindowManager::open_onboarding_window(true, cx);
+            } else {
+                // Open the Toolbox popup immediately on launch (also serves as tray fallback).
+                WindowManager::open_popup(None, cx);
+            }
         });
 
     drop(presence_guard);

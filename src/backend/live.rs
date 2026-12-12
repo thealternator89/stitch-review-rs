@@ -853,6 +853,11 @@ impl ReviewBackend for LiveBackend {
         }
 
         let settings = self.cached_settings.read().await.clone();
+        if settings.git_worktree_base_dir.is_none() {
+            anyhow::bail!(
+                "Git Worktree Base Directory is required. Configure it in Settings -> Concurrency & Git."
+            );
+        }
         self.scheduler
             .enqueue(pr, config, settings, initial_phases)
             .await
@@ -1256,6 +1261,20 @@ impl ReviewBackend for LiveBackend {
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || db.get_usage_summary()).await?
     }
+
+    async fn has_stitch_config(&self) -> bool {
+        tokio::task::spawn_blocking(crate::infrastructure::settings::has_stitch_config)
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn create_starter_phases(&self) -> anyhow::Result<Vec<String>> {
+        let dir = self.phases_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::infrastructure::phase_loader::create_starter_phases_in_dir(&dir)
+        })
+        .await?
+    }
 }
 
 #[cfg(test)]
@@ -1582,6 +1601,25 @@ mod tests {
             critic_enabled: true,
             custom_instructions: String::new(),
         };
+
+        // Enqueue fails cleanly when git_worktree_base_dir is unset
+        let missing_err = backend
+            .enqueue_review(original.metadata.clone(), config.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            missing_err
+                .to_string()
+                .contains("Git Worktree Base Directory is required")
+        );
+
+        let mut settings = backend.get_settings().await.unwrap();
+        settings.git_worktree_base_dir = Some(dir.join("worktrees"));
+        backend
+            .save_settings(settings, SecretUpdates::default())
+            .await
+            .unwrap();
+
         backend
             .enqueue_review(original.metadata.clone(), config)
             .await
@@ -1824,6 +1862,12 @@ mod tests {
             Arc::new(SlowExecutor { gate: gate.clone() }),
         )
         .unwrap();
+        let mut settings = backend.get_settings().await.unwrap();
+        settings.git_worktree_base_dir = Some(dir.join("worktrees"));
+        backend
+            .save_settings(settings, SecretUpdates::default())
+            .await
+            .unwrap();
 
         // Initially only the unviewed review is in Active
         let counts = backend.tab_counts().await.unwrap();

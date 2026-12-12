@@ -686,6 +686,62 @@ impl ReviewBackend for MockBackend {
         }
         Ok(summary)
     }
+
+    async fn has_stitch_config(&self) -> bool {
+        true
+    }
+
+    async fn create_starter_phases(&self) -> anyhow::Result<Vec<String>> {
+        let mut guard = self.state.write().await;
+        if !guard.phases.is_empty() {
+            return Ok(Vec::new());
+        }
+        guard.phases = vec![
+            ReviewPhase {
+                id: "010-correctness.md".into(),
+                title: "Correctness & Bugs".into(),
+                group: "Core".into(),
+                include: Vec::new(),
+                exclude: Vec::new(),
+                attach: vec!["description".into(), "story".into()],
+                body: "Check changed lines for logic errors, edge cases, and regressions.".into(),
+                template: Some("standard-phase.md".into()),
+                template_error: None,
+                model: None,
+            },
+            ReviewPhase {
+                id: "020-security.md".into(),
+                title: "Security & Data Safety".into(),
+                group: "Security".into(),
+                include: Vec::new(),
+                exclude: vec!["**/*.md".into(), "**/*.txt".into()],
+                attach: Vec::new(),
+                body: "Check for injection vulnerabilities, auth gaps, and secret leaks.".into(),
+                template: Some("standard-phase.md".into()),
+                template_error: None,
+                model: None,
+            },
+            ReviewPhase {
+                id: "030-maintainability.md".into(),
+                title: "Code Quality & Maintainability".into(),
+                group: "Quality".into(),
+                include: Vec::new(),
+                exclude: vec!["**/*.lock".into(), "**/*.min.js".into()],
+                attach: Vec::new(),
+                body: "Check for complex control flow, duplication, and missing tests.".into(),
+                template: Some("standard-phase.md".into()),
+                template_error: None,
+                model: None,
+            },
+        ];
+        Ok(vec![
+            "config.json".into(),
+            "templates/standard-phase.md".into(),
+            "phases/010-correctness.md".into(),
+            "phases/020-security.md".into(),
+            "phases/030-maintainability.md".into(),
+        ])
+    }
 }
 
 async fn run_mock_pipeline(
@@ -1233,6 +1289,7 @@ fn build_initial_mock_state() -> MockState {
     settings.connectors.atlassian.username = "reviewer@acme.dev".into();
     settings.global_parallelism = Some(4);
     settings.per_pr_parallelism = Some(2);
+    settings.git_worktree_base_dir = Some(PathBuf::from("/tmp/stitch-worktrees"));
     settings.pr_reviewer = PrReviewerSettingsConfig {
         personas: vec![
             ReviewPersona {

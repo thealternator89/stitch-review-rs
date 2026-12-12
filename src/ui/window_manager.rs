@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::TitleBar;
@@ -10,7 +10,8 @@ use gpui_kit::{
 };
 
 use crate::backend::ReviewBackend;
-use crate::domain::{PrKey, PrMetadata, ThemeMode};
+use crate::domain::{PrKey, PrMetadata, SecretUpdates, ThemeMode};
+use crate::ui::onboarding_wizard::OnboardingWizardWindow;
 use crate::ui::popup::ToolboxPopupView;
 use crate::ui::review_window::ReviewResultsWindow;
 use crate::ui::settings_window::{SettingsTab, SettingsWindow};
@@ -45,6 +46,7 @@ pub struct WindowManager {
     pub tray_popup: Option<(AnyWindowHandle, Entity<ToolboxPopupView>)>,
     pub review_windows: HashMap<PrKey, (AnyWindowHandle, Entity<ReviewResultsWindow>)>,
     pub settings_window: Option<(AnyWindowHandle, Entity<SettingsWindow>)>,
+    pub onboarding_window: Option<(AnyWindowHandle, Entity<OnboardingWizardWindow>)>,
     pub active_modal_count: Arc<AtomicUsize>,
     pub current_theme: ThemeMode,
     pub last_blur_dismiss_at: Option<Instant>,
@@ -61,6 +63,7 @@ impl WindowManager {
             tray_popup: None,
             review_windows: HashMap::new(),
             settings_window: None,
+            onboarding_window: None,
             active_modal_count: Arc::new(AtomicUsize::new(0)),
             current_theme: theme,
             last_blur_dismiss_at: None,
@@ -143,6 +146,19 @@ impl WindowManager {
                 .is_some_and(|(h, _)| *h == handle)
             {
                 wm.settings_window = None;
+            }
+        }
+    }
+
+    pub fn unregister_onboarding_window(handle: AnyWindowHandle, cx: &mut App) {
+        if cx.has_global::<Self>() {
+            let wm = cx.global_mut::<Self>();
+            if wm
+                .onboarding_window
+                .as_ref()
+                .is_some_and(|(h, _)| *h == handle)
+            {
+                wm.onboarding_window = None;
             }
         }
     }
@@ -434,6 +450,88 @@ impl WindowManager {
         }
     }
 
+    pub fn open_onboarding_window(open_popup_on_finish: bool, cx: &mut App) {
+        if let Some((handle, _)) = cx
+            .try_global::<Self>()
+            .and_then(|wm| wm.onboarding_window.clone())
+        {
+            #[cfg(target_os = "macos")]
+            cx.activate(true);
+            if handle
+                .update(cx, |_, window, _| {
+                    window.activate_window();
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+
+        let Some(backend) = cx.try_global::<Self>().map(|wm| wm.backend.clone()) else {
+            return;
+        };
+
+        let bounds = Bounds::centered(None, size(px(740.), px(640.)), cx);
+        let mut options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(620.), px(520.))),
+            ..TitleBar::window_options()
+        };
+        options.titlebar = Some(TitlebarOptions {
+            title: Some("Stitch Review — Setup Wizard".into()),
+            ..TitleBar::title_bar_options()
+        });
+
+        #[cfg(target_os = "macos")]
+        cx.activate(true);
+
+        let completed_flag = Arc::new(AtomicBool::new(false));
+        let flag_for_close = completed_flag.clone();
+        let backend_for_close = backend.clone();
+
+        if let Ok((handle, view)) = gpui_kit::open_window(options, cx, move |window, cx| {
+            let theme = Self::current_theme(cx);
+            apply_theme_mode(theme, Some(window), cx);
+            window.on_window_should_close(cx, move |window, cx| {
+                WindowManager::unregister_onboarding_window(window.window_handle(), cx);
+                if !flag_for_close.swap(true, Ordering::AcqRel) {
+                    let b = backend_for_close.clone();
+                    crate::infrastructure::runtime::runtime().spawn(async move {
+                        if let Ok(mut s) = b.get_settings().await
+                            && !s.onboarding_completed
+                        {
+                            s.onboarding_completed = true;
+                            let _ = b.save_settings(s, SecretUpdates::default()).await;
+                        }
+                    });
+                    if open_popup_on_finish {
+                        cx.defer(|cx| {
+                            WindowManager::open_popup(None, cx);
+                        });
+                    }
+                }
+                true
+            });
+            cx.new(|cx| {
+                OnboardingWizardWindow::new(
+                    backend.clone(),
+                    open_popup_on_finish,
+                    completed_flag,
+                    window,
+                    cx,
+                )
+            })
+        }) && cx.has_global::<Self>()
+        {
+            cx.global_mut::<Self>().onboarding_window = Some((handle, view));
+        }
+    }
+
+    pub fn close_onboarding_window(window: &mut Window, cx: &mut App) {
+        Self::unregister_onboarding_window(window.window_handle(), cx);
+        window.remove_window();
+    }
+
     pub fn apply_theme(mode: ThemeMode, cx: &mut App) {
         if cx.has_global::<Self>() {
             cx.global_mut::<Self>().current_theme = mode;
@@ -446,6 +544,9 @@ impl WindowManager {
                 handles.push(h);
             }
             if let Some((h, _)) = wm.settings_window {
+                handles.push(h);
+            }
+            if let Some((h, _)) = wm.onboarding_window {
                 handles.push(h);
             }
             for (h, _) in wm.review_windows.values() {

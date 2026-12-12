@@ -52,6 +52,114 @@ pub fn open_directory_in_os(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Creates a starter `config.json`, `templates/standard-phase.md`, and 3 review phases
+/// if `phases/` has no existing `.md` files. Never overwrites existing files.
+pub fn create_starter_phases_in_dir(root_dir: &Path) -> anyhow::Result<Vec<String>> {
+    ensure_pr_reviewer_dirs(root_dir)?;
+    let phases_dir = root_dir.join("phases");
+    let has_existing_md = std::fs::read_dir(&phases_dir)
+        .with_context(|| format!("failed to read phases directory {}", phases_dir.display()))?
+        .filter_map(Result::ok)
+        .any(|entry| {
+            let path = entry.path();
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        });
+
+    if has_existing_md {
+        return Ok(Vec::new());
+    }
+
+    let starter_files: [(&str, &str); 5] = [
+        (
+            "config.json",
+            r#"{
+  "groups": ["Core", "Security", "Quality"],
+  "criticInstruction": "Keep actionable correctness, security, and maintainability findings. Reject stylistic nitpicks, speculative edge cases with no real impact, and comments already raised in existing PR threads."
+}
+"#,
+        ),
+        (
+            "templates/standard-phase.md",
+            r#"Focus strictly on the changed code in this pull request. For each genuine issue you find:
+- Explain the concrete impact or failure mode.
+- Keep your feedback concise, specific, and actionable.
+- Suggest a minimal fix when helpful.
+
+<%content%>
+"#,
+        ),
+        (
+            "phases/010-correctness.md",
+            r#"---
+title: "Correctness & Bugs"
+group: Core
+attach: ["description", "story"]
+template: standard-phase.md
+---
+
+Check the changed lines for:
+- Logic errors, off-by-one bugs, inverted conditions, or wrong operator precedence
+- Unhandled edge cases, null/empty/error paths, or swallowed errors
+- Concurrency, race conditions, or state consistency bugs
+- Regressions or mismatches against the PR description or linked story/ticket
+"#,
+        ),
+        (
+            "phases/020-security.md",
+            r#"---
+title: "Security & Data Safety"
+group: Security
+exclude: ["**/*.md", "**/*.txt"]
+template: standard-phase.md
+---
+
+Check the changed lines for:
+- Injection vulnerabilities (SQL, command, template, path traversal, XSS)
+- Missing authentication, authorization, or tenant/permission checks
+- Hardcoded secrets, tokens, credentials, or accidental secret logging
+- Unsafe deserialization, unbounded input handling, or sensitive data exposure in errors/logs
+"#,
+        ),
+        (
+            "phases/030-maintainability.md",
+            r#"---
+title: "Code Quality & Maintainability"
+group: Quality
+exclude: ["**/*.lock", "**/*.min.js"]
+template: standard-phase.md
+---
+
+Check the changed lines for:
+- Overly complex control flow or duplicated logic that hurts clarity or correctness
+- Unclear abstractions, misleading naming, or mismatched public contracts
+- Missing resource cleanup (handles, locks, subscriptions, temp files)
+- Missing or brittle tests for key behavior changes introduced in this PR
+"#,
+        ),
+    ];
+
+    let mut created = Vec::new();
+    for (rel_path, contents) in starter_files {
+        let target = root_dir.join(rel_path);
+        if target.exists() {
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        std::fs::write(&target, contents)
+            .with_context(|| format!("failed to write {}", target.display()))?;
+        created.push(rel_path.to_string());
+    }
+
+    Ok(created)
+}
+
 pub fn load_config_from_dir(root_dir: &Path) -> PrReviewerDiskConfig {
     let config_path = root_dir.join("config.json");
     if !config_path.is_file() {
@@ -612,5 +720,35 @@ Review body here.\r\n";
                 ".github/workflows/ci.yml",
             ]
         );
+    }
+
+    #[test]
+    fn creates_starter_phases_when_empty_and_preserves_existing() {
+        let dir = temp_dir("starter");
+        let created = create_starter_phases_in_dir(&dir).unwrap();
+        assert_eq!(created.len(), 5);
+        assert!(dir.join("config.json").is_file());
+        assert!(dir.join("templates/standard-phase.md").is_file());
+        assert!(dir.join("phases/010-correctness.md").is_file());
+        assert!(dir.join("phases/020-security.md").is_file());
+        assert!(dir.join("phases/030-maintainability.md").is_file());
+
+        let loaded = load_phases_from_dir(&dir).unwrap();
+        let ids: Vec<&str> = loaded.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "010-correctness.md",
+                "020-security.md",
+                "030-maintainability.md",
+            ]
+        );
+        assert!(loaded.iter().all(|p| p.template_error.is_none()));
+
+        // Calling again when phases exist is a no-op
+        let second = create_starter_phases_in_dir(&dir).unwrap();
+        assert!(second.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

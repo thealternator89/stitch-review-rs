@@ -1,5 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -109,8 +108,6 @@ struct QueuedJob {
     pr: PrMetadata,
     config: ReviewJobConfig,
     settings: AppSettings,
-    use_worktree: bool,
-    repo_lock_key: PathBuf,
     cancel_tx: watch::Sender<bool>,
     cancel_rx: watch::Receiver<bool>,
     snapshot: ReviewProgressSnapshot,
@@ -118,8 +115,6 @@ struct QueuedJob {
 
 struct ActiveJob {
     pr: PrMetadata,
-    use_worktree: bool,
-    repo_lock_key: PathBuf,
     cancel_tx: watch::Sender<bool>,
     status_snippet: Option<String>,
     snapshot: ReviewProgressSnapshot,
@@ -129,7 +124,6 @@ struct ActiveJob {
 struct SchedulerState {
     pending_queue: VecDeque<QueuedJob>,
     active_jobs: HashMap<PrKey, ActiveJob>,
-    locked_repos: HashSet<PathBuf>,
     errors: HashMap<PrKey, PrErrorInfo>,
     completed_snapshots: HashMap<PrKey, ReviewProgressSnapshot>,
     next_job_seq: u64,
@@ -269,9 +263,6 @@ impl SchedulerInner {
             let Some(mut active) = state.active_jobs.remove(&pr_key) else {
                 return;
             };
-            if !active.use_worktree {
-                state.locked_repos.remove(&active.repo_lock_key);
-            }
 
             match outcome {
                 JobExecutionOutcome::Completed {
@@ -342,24 +333,13 @@ impl SchedulerInner {
             while state.active_jobs.is_empty()
                 || (state.active_jobs.len() < capacity && in_use < capacity)
             {
-                let next_idx = state.pending_queue.iter().position(|job| {
-                    job.use_worktree || !state.locked_repos.contains(&job.repo_lock_key)
-                });
-                let Some(idx) = next_idx else {
+                let Some(job) = state.pending_queue.pop_front() else {
                     break;
                 };
-                let Some(job) = state.pending_queue.remove(idx) else {
-                    break;
-                };
-                if !job.use_worktree {
-                    state.locked_repos.insert(job.repo_lock_key.clone());
-                }
 
                 let effective_p = job.config.per_pr_parallelism.clamp(1, capacity);
                 let active_job = ActiveJob {
                     pr: job.pr.clone(),
-                    use_worktree: job.use_worktree,
-                    repo_lock_key: job.repo_lock_key.clone(),
                     cancel_tx: job.cancel_tx.clone(),
                     status_snippet: Some("Preparing repository...".to_string()),
                     snapshot: job.snapshot.clone(),
@@ -501,10 +481,6 @@ impl ReviewQueueScheduler {
             anyhow::bail!("Select at least one review phase.");
         }
         let pr_key = PrKey::from_metadata(&pr);
-        let use_worktree =
-            settings.git_worktree_enabled && settings.git_worktree_base_dir.is_some();
-        let repo_lock_key = std::fs::canonicalize(&config.repo_path)
-            .unwrap_or_else(|_| config.repo_path.clone());
         let (cancel_tx, cancel_rx) = watch::channel(false);
 
         {
@@ -536,8 +512,6 @@ impl ReviewQueueScheduler {
                 pr,
                 config,
                 settings,
-                use_worktree,
-                repo_lock_key,
                 cancel_tx,
                 cancel_rx,
                 snapshot,
@@ -638,11 +612,7 @@ impl ReviewQueueScheduler {
             .enumerate()
             .map(|(idx, q)| {
                 let pos = idx + 1;
-                let snippet = if !q.use_worktree && state.locked_repos.contains(&q.repo_lock_key) {
-                    "Waiting for local repository lock...".to_string()
-                } else {
-                    format!("Queued (position #{pos})")
-                };
+                let snippet = format!("Queued (position #{pos})");
                 (q.pr_key.clone(), (pos, snippet))
             })
             .collect();
@@ -676,11 +646,7 @@ impl ReviewQueueScheduler {
             .enumerate()
             .map(|(idx, q)| {
                 let pos = idx + 1;
-                let snippet = if !q.use_worktree && state.locked_repos.contains(&q.repo_lock_key) {
-                    "Waiting for local repository lock...".to_string()
-                } else {
-                    format!("Queued (position #{pos})")
-                };
+                let snippet = format!("Queued (position #{pos})");
                 (
                     q.pr_key.clone(),
                     PendingOverlayItem {
@@ -707,6 +673,7 @@ impl ReviewQueueScheduler {
 mod tests {
     use super::*;
     use crate::domain::PrHostType;
+    use std::path::PathBuf;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
     use tokio::task::JoinSet;
@@ -876,7 +843,6 @@ mod tests {
         );
 
         let settings = AppSettings {
-            git_worktree_enabled: true,
             git_worktree_base_dir: Some(PathBuf::from("/tmp/wt")),
             ..Default::default()
         };
@@ -914,7 +880,8 @@ mod tests {
             assert!(*max_p <= 2);
         }
         let job_ids = executor.job_ids_seen.lock().await;
-        let unique_ids: HashSet<&str> = job_ids.iter().map(|(_, id)| id.as_str()).collect();
+        let unique_ids: std::collections::HashSet<&str> =
+            job_ids.iter().map(|(_, id)| id.as_str()).collect();
         assert_eq!(unique_ids.len(), 3);
     }
 
@@ -932,7 +899,6 @@ mod tests {
         );
 
         let settings = AppSettings {
-            git_worktree_enabled: true,
             git_worktree_base_dir: Some(PathBuf::from("/tmp/wt")),
             ..Default::default()
         };
@@ -1003,7 +969,6 @@ mod tests {
         );
 
         let settings = AppSettings {
-            git_worktree_enabled: true,
             git_worktree_base_dir: Some(PathBuf::from("/tmp/wt")),
             ..Default::default()
         };
@@ -1056,7 +1021,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scheduler_enforces_repo_lock_without_worktrees() {
+    async fn scheduler_allows_concurrent_worktrees_on_same_repo() {
         let executor = Arc::new(FakePhaseExecutor::new(1, Duration::from_millis(90)));
         let (tx, _rx) = broadcast::channel(128);
         let scheduler = ReviewQueueScheduler::new(
@@ -1069,8 +1034,7 @@ mod tests {
         );
 
         let settings = AppSettings {
-            git_worktree_enabled: false,
-            git_worktree_base_dir: None,
+            git_worktree_base_dir: Some(PathBuf::from("/tmp/wt")),
             ..Default::default()
         };
 
@@ -1109,11 +1073,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         let overlay = scheduler.snapshot_overlays().await;
         assert!(overlay.active.contains_key(&k_a));
+        assert!(overlay.active.contains_key(&k_b));
         assert!(overlay.active.contains_key(&k_c));
-        assert_eq!(
-            overlay.pending.get(&k_b).map(|(_, s)| s.as_str()),
-            Some("Waiting for local repository lock...")
-        );
 
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {

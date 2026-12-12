@@ -1,4 +1,5 @@
 pub mod components;
+pub mod onboarding_wizard;
 pub mod popup;
 pub mod review_window;
 pub mod settings_window;

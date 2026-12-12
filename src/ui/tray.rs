@@ -36,6 +36,7 @@ pub enum TrayAction {
     TogglePopup(Option<TrayAnchor>),
     OpenPopup,
     OpenSettings,
+    OpenWizard,
     Quit,
 }
 
@@ -309,15 +310,18 @@ impl TrayController {
         let menu = Menu::new();
         let open_id = MenuId::new("open_stitch_review");
         let settings_id = MenuId::new("open_settings");
+        let wizard_id = MenuId::new("open_wizard");
         let quit_id = MenuId::new("quit_app");
 
         let open_item = MenuItem::with_id(open_id.clone(), "Open Stitch Review", true, None);
         let settings_item = MenuItem::with_id(settings_id.clone(), "Settings...", true, None);
+        let wizard_item = MenuItem::with_id(wizard_id.clone(), "Setup Wizard...", true, None);
         let sep = PredefinedMenuItem::separator();
         let quit_item = MenuItem::with_id(quit_id.clone(), "Quit", true, None);
 
         menu.append(&open_item)?;
         menu.append(&settings_item)?;
+        menu.append(&wizard_item)?;
         menu.append(&sep)?;
         menu.append(&quit_item)?;
 
@@ -329,6 +333,8 @@ impl TrayController {
                 let _ = tx_menu.send(TrayAction::OpenPopup);
             } else if event.id == settings_id {
                 let _ = tx_menu.send(TrayAction::OpenSettings);
+            } else if event.id == wizard_id {
+                let _ = tx_menu.send(TrayAction::OpenWizard);
             } else if event.id == quit_id {
                 let _ = tx_menu.send(TrayAction::Quit);
             }
