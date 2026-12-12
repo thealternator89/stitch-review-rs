@@ -1,10 +1,12 @@
-# stitch-review-rs
+# Stitch Review
 
-A standalone Rust (`edition = "2024"`) and `gpui-kit` v0.7 desktop application that runs in the system tray (JetBrains Toolbox–style popup) and manages a queued, multi-PR AI code review pipeline powered by the GitHub Copilot SDK.
+A desktop system-tray app for Windows and macOS that runs AI-powered code reviews on your pull requests in the background—without interrupting your active work. Connect to Azure DevOps or GitHub, queue one or more PRs from the tray popup, and let Stitch Review apply your custom review checklists, filter out noisy findings, and organize actionable feedback you can edit and post directly to your PRs.
 
-Built with a Windows-first focus (taskbar/tray anchoring, `CREATE_NO_WINDOW` for child processes, and native titlebar handling) and full macOS support for local development and daily use.
+Stitch Review is based on the PR Reviewer feature of [Stitch](https://github.com/thealternator89/stitch-rs), shares its review phase and template configuration, and supports one-click **Import from Stitch** in Settings.
 
-`stitch-review-rs` originates from the PR Reviewer workflow in `stitch-rs` / `stitch`, shares the `~/.stitch/pr-reviewer/` phase and template directory, and supports optional one-click **Import from Stitch** in Settings.
+This was extracted to provide a better workflow with the ability to kick of multiple reviews simultaneously, and come back to the results later when you're ready.
+
+Note that Stitch Review can be slower than Stitch at reviewing a single PR if you have many phases configured. Because Stitch Review is designed to run in the background it isn't allowed to consume as many resources as we allowed you to configure in Stitch. This is so that you can continue to use your computer while reviews are happening with limited interruption.
 
 ---
 
