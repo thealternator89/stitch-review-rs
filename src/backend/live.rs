@@ -9,16 +9,20 @@ use tokio::sync::{RwLock, broadcast, watch};
 
 use crate::backend::{BackendEvent, ConnectorKind, ReviewBackend, WorkerPoolStatus};
 use crate::domain::{
-    AppSettings, CopilotAuthStatus, CopilotModelInfo, GitHubLoginState, PersistedPrReview, PrKey,
-    PrListItem, PrMetadata, PrReviewState, PrSearchType, PrTab, ReviewCommentStatus,
+    AppSettings, CopilotAuthStatus, CopilotModelInfo, GitHubLoginState, PersistedPrReview,
+    PhaseProgress, PhaseRunStatus, PostPrCommentRequest, PrKey, PrListItem, PrMetadata,
+    PrReviewState, PrSearchType, PrTab, ReviewComment, ReviewCommentStatus, ReviewCommentType,
     ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot, SecretUpdates, UsageTelemetrySummary,
     WorktreeCheckResult, WorktreeCleanResult, default_parallelism, max_parallelism_limit,
     parse_any_pr_url, system_cpu_count,
 };
+use crate::engine::pipeline::{PipelineExecutor, pr_lookup_identifier};
+use crate::engine::scheduler::{ReviewJobExecutor, ReviewQueueScheduler, SchedulerOverlay};
 use crate::infrastructure::copilot::CopilotService;
 use crate::infrastructure::database::Database;
-use crate::infrastructure::git::GitService;
+use crate::infrastructure::git::{GitService, extract_file_line_length, resolve_repo_path};
 use crate::infrastructure::github_oauth::{DevicePollResult, GitHubAuthService};
+use crate::infrastructure::notifications::NotificationService;
 use crate::infrastructure::phase_loader::{
     default_pr_reviewer_dir, ensure_pr_reviewer_dirs, load_phases_from_dir, open_directory_in_os,
 };
@@ -26,10 +30,11 @@ use crate::infrastructure::providers::azure_devops::AzureDevOpsClient;
 use crate::infrastructure::providers::confluence::ConfluenceClient;
 use crate::infrastructure::providers::github::GitHubClient;
 use crate::infrastructure::providers::{
-    create_code_review_provider, create_code_review_provider_for_host,
+    CodeReviewProvider, create_code_review_provider, create_code_review_provider_for_host,
 };
 use crate::infrastructure::runtime::runtime;
 use crate::infrastructure::settings::SettingsStore;
+use crate::infrastructure::sleep_guard::SleepGuardManager;
 
 #[derive(Debug, Default)]
 struct RemotePrCache {
@@ -47,6 +52,7 @@ pub struct LiveBackend {
     github_auth: Arc<GitHubAuthService>,
     git: Arc<GitService>,
     copilot: Arc<CopilotService>,
+    scheduler: Arc<ReviewQueueScheduler>,
     remote_prs: Arc<RwLock<RemotePrCache>>,
     oauth_cancel_tx: Arc<tokio::sync::Mutex<Option<watch::Sender<bool>>>>,
     auto_poll_tx: watch::Sender<Option<u64>>,
@@ -64,16 +70,60 @@ impl LiveBackend {
                 phases_dir.display()
             );
         }
-        Self::with_components(settings_store, db, phases_dir)
+        Self::with_components_and_options(
+            settings_store,
+            db,
+            phases_dir,
+            SleepGuardManager::new(),
+            NotificationService::enabled(),
+            None,
+        )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_components(
         settings_store: Arc<SettingsStore>,
         db: Arc<Database>,
         phases_dir: PathBuf,
     ) -> anyhow::Result<Self> {
+        Self::with_components_and_options(
+            settings_store,
+            db,
+            phases_dir,
+            SleepGuardManager::noop(),
+            NotificationService::disabled(),
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_executor(
+        settings_store: Arc<SettingsStore>,
+        db: Arc<Database>,
+        phases_dir: PathBuf,
+        executor: Arc<dyn ReviewJobExecutor>,
+    ) -> anyhow::Result<Self> {
+        Self::with_components_and_options(
+            settings_store,
+            db,
+            phases_dir,
+            SleepGuardManager::noop(),
+            NotificationService::disabled(),
+            Some(executor),
+        )
+    }
+
+    fn with_components_and_options(
+        settings_store: Arc<SettingsStore>,
+        db: Arc<Database>,
+        phases_dir: PathBuf,
+        sleep_guard: SleepGuardManager,
+        notifications: NotificationService,
+        custom_executor: Option<Arc<dyn ReviewJobExecutor>>,
+    ) -> anyhow::Result<Self> {
         let initial_settings = settings_store.load()?;
         let initial_poll = initial_settings.auto_poll_interval_secs;
+        let initial_g = Self::clamped_global_parallelism(&initial_settings);
         let github_auth = Arc::new(GitHubAuthService::new(settings_store.clone())?);
         let git = Arc::new(GitService::new());
         let copilot = Arc::new(CopilotService::new(
@@ -82,6 +132,24 @@ impl LiveBackend {
         ));
         let (events_tx, _) = broadcast::channel(256);
         let (auto_poll_tx, _) = watch::channel(initial_poll);
+        let rt_handle =
+            tokio::runtime::Handle::try_current().unwrap_or_else(|_| runtime().handle().clone());
+        let executor: Arc<dyn ReviewJobExecutor> = custom_executor.unwrap_or_else(|| {
+            Arc::new(PipelineExecutor::new(
+                db.clone(),
+                phases_dir.clone(),
+                git.clone(),
+                copilot.clone(),
+            ))
+        });
+        let scheduler = Arc::new(ReviewQueueScheduler::new(
+            initial_g,
+            sleep_guard,
+            notifications,
+            executor,
+            events_tx.clone(),
+            rt_handle,
+        ));
         Ok(Self {
             settings_store,
             db,
@@ -90,6 +158,7 @@ impl LiveBackend {
             github_auth,
             git,
             copilot,
+            scheduler,
             remote_prs: Arc::new(RwLock::new(RemotePrCache::default())),
             oauth_cancel_tx: Arc::new(tokio::sync::Mutex::new(None)),
             auto_poll_tx,
@@ -150,19 +219,13 @@ impl LiveBackend {
         let _ = self.events_tx.send(event);
     }
 
-    fn compute_worker_status(settings: &AppSettings) -> WorkerPoolStatus {
+    fn clamped_global_parallelism(settings: &AppSettings) -> usize {
         let cpu = system_cpu_count();
         let max_g = max_parallelism_limit(cpu).max(1);
-        let g = settings
+        settings
             .global_parallelism
             .unwrap_or_else(|| default_parallelism(cpu))
-            .clamp(1, max_g);
-        WorkerPoolStatus {
-            active_sessions: 0,
-            max_sessions: g,
-            active_jobs: 0,
-            queued_jobs: 0,
-        }
+            .clamp(1, max_g)
     }
 
     async fn load_reviewed_map(&self) -> anyhow::Result<(Vec<PersistedPrReview>, HashMap<PrKey, PersistedPrReview>)> {
@@ -240,6 +303,108 @@ fn merge_all_with_url_resolved<'a>(
     merged
 }
 
+fn apply_overlay(item: &mut PrListItem, overlay: &SchedulerOverlay) {
+    if let Some(snippet) = overlay.active.get(&item.key) {
+        item.state = PrReviewState::Reviewing;
+        item.queue_position = None;
+        item.active_status_snippet = snippet.clone();
+        item.last_error = None;
+    } else if let Some((pos, snippet)) = overlay.pending.get(&item.key) {
+        item.state = PrReviewState::Pending;
+        item.queue_position = Some(*pos);
+        item.active_status_snippet = Some(snippet.clone());
+        item.last_error = None;
+    } else {
+        item.last_error = overlay.errors.get(&item.key).cloned();
+    }
+}
+
+fn find_review_comment<'a>(
+    review: &'a PersistedPrReview,
+    comment_id: &str,
+) -> Option<&'a ReviewComment> {
+    review
+        .critiqued_comments
+        .iter()
+        .chain(review.raw_comments.iter())
+        .find(|c| c.id == comment_id)
+}
+
+async fn post_comment_with_provider(
+    db: &Arc<Database>,
+    settings: &AppSettings,
+    git: &GitService,
+    provider: &dyn CodeReviewProvider,
+    pr_key: &PrKey,
+    comment_id: &str,
+    edited_text: Option<String>,
+) -> anyhow::Result<PersistedPrReview> {
+    let db_get = db.clone();
+    let key_get = pr_key.clone();
+    let review = tokio::task::spawn_blocking(move || db_get.get_pr_review(&key_get))
+        .await??
+        .ok_or_else(|| anyhow::anyhow!("No persisted review found for PR #{}", pr_key.pr_id))?;
+
+    let comment = find_review_comment(&review, comment_id)
+        .ok_or_else(|| anyhow::anyhow!("Comment '{comment_id}' not found in review."))?
+        .clone();
+
+    let (final_text, edited) = match edited_text {
+        Some(text) => {
+            let trimmed = text.trim().to_string();
+            if trimmed.is_empty() {
+                anyhow::bail!("Comment text cannot be empty.");
+            }
+            let changed = trimmed != comment.comment.trim();
+            (trimmed, changed)
+        }
+        None => (comment.comment.clone(), false),
+    };
+
+    let mut line_length = comment.target_line_length();
+    let local_repo = resolve_repo_path(settings, &review.metadata.repository_name);
+    if comment.comment_type == ReviewCommentType::Line
+        && comment.thread_id.is_none()
+        && line_length.is_none()
+        && let (Some(repo_path), Some(file), Some(line)) = (
+            local_repo.as_deref(),
+            comment.file.as_deref(),
+            comment.line,
+        )
+    {
+        line_length = extract_file_line_length(repo_path, file, line);
+    }
+
+    let remote_url = match local_repo {
+        Some(ref repo_path) => git.get_remote_url(repo_path).await.ok(),
+        None => None,
+    };
+
+    let pr_ref = pr_lookup_identifier(provider, &review.metadata);
+    let request = PostPrCommentRequest {
+        comment_type: comment.comment_type,
+        file: comment.file.clone(),
+        line: comment.line,
+        line_length,
+        comment: final_text.clone(),
+        edited,
+        thread_id: comment.thread_id,
+    };
+
+    provider
+        .post_pr_comment(&pr_ref, &request, remote_url.as_deref())
+        .await?;
+
+    let db_mark = db.clone();
+    let key_mark = pr_key.clone();
+    let cid = comment_id.to_string();
+    let edited_override = edited.then_some(final_text);
+    tokio::task::spawn_blocking(move || {
+        db_mark.mark_comment_posted(&key_mark, &cid, edited_override.as_deref())
+    })
+    .await?
+}
+
 #[async_trait]
 impl ReviewBackend for LiveBackend {
     fn subscribe(&self) -> broadcast::Receiver<BackendEvent> {
@@ -247,33 +412,41 @@ impl ReviewBackend for LiveBackend {
     }
 
     async fn list_prs(&self, tab: PrTab) -> anyhow::Result<Vec<PrListItem>> {
-        let (reviews, reviewed_map) = self.load_reviewed_map().await?;
-        match tab {
-            PrTab::Reviewed => Ok(reviews.iter().map(review_to_list_item).collect()),
+        let (reviews_res, overlay) =
+            tokio::join!(self.load_reviewed_map(), self.scheduler.snapshot_overlays());
+        let (reviews, reviewed_map) = reviews_res?;
+
+        let mut items: Vec<PrListItem> = match tab {
+            PrTab::Reviewed => reviews.iter().map(review_to_list_item).collect(),
             PrTab::Assigned => {
                 let cache = self.remote_prs.read().await;
-                Ok(cache
+                cache
                     .assigned
                     .iter()
                     .map(|pr| remote_pr_to_list_item(pr, &reviewed_map))
-                    .collect())
+                    .collect()
             }
             PrTab::Created => {
                 let cache = self.remote_prs.read().await;
-                Ok(cache
+                cache
                     .created
                     .iter()
                     .map(|pr| remote_pr_to_list_item(pr, &reviewed_map))
-                    .collect())
+                    .collect()
             }
             PrTab::All => {
                 let cache = self.remote_prs.read().await;
-                Ok(merge_all_with_url_resolved(&cache.url_resolved, &cache.all)
+                merge_all_with_url_resolved(&cache.url_resolved, &cache.all)
                     .into_iter()
                     .map(|pr| remote_pr_to_list_item(pr, &reviewed_map))
-                    .collect())
+                    .collect()
             }
+        };
+
+        for item in &mut items {
+            apply_overlay(item, &overlay);
         }
+        Ok(items)
     }
 
     async fn tab_counts(&self) -> anyhow::Result<HashMap<PrTab, usize>> {
@@ -359,31 +532,86 @@ impl ReviewBackend for LiveBackend {
             cache.url_resolved.insert(0, pr.clone());
         }
 
-        let (_, reviewed_map) = self.load_reviewed_map().await?;
-        let item = remote_pr_to_list_item(&pr, &reviewed_map);
+        let (reviews_res, overlay) =
+            tokio::join!(self.load_reviewed_map(), self.scheduler.snapshot_overlays());
+        let (_, reviewed_map) = reviews_res?;
+        let mut item = remote_pr_to_list_item(&pr, &reviewed_map);
+        apply_overlay(&mut item, &overlay);
         self.emit(BackendEvent::PrListChanged);
         Ok(item)
     }
 
-    async fn enqueue_review(&self, _pr: PrMetadata, _config: ReviewJobConfig) -> anyhow::Result<()> {
-        anyhow::bail!(
-            "Live review execution will be wired in Milestone 5 (Queue Scheduler & Pipeline)."
-        )
+    async fn enqueue_review(&self, pr: PrMetadata, config: ReviewJobConfig) -> anyhow::Result<()> {
+        if !config.repo_path.as_os_str().is_empty() {
+            let _ = self
+                .remember_repo_path(&pr.repository_name, config.repo_path.clone())
+                .await;
+        }
+
+        let dir = self.phases_dir.clone();
+        let all_phases = tokio::task::spawn_blocking(move || load_phases_from_dir(&dir)).await??;
+        let enabled_set: HashSet<&str> = config
+            .enabled_phase_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let initial_phases: Vec<PhaseProgress> = all_phases
+            .into_iter()
+            .filter(|p| enabled_set.contains(p.id.as_str()))
+            .map(|p| {
+                if let Some(ref err) = p.template_error {
+                    anyhow::bail!("Phase '{}' has a template error: {err}", p.title);
+                }
+                Ok(PhaseProgress {
+                    id: p.id,
+                    title: p.title,
+                    group: p.group,
+                    status: PhaseRunStatus::Pending,
+                    status_text: None,
+                    reason: None,
+                    comment_count: 0,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        if initial_phases.is_empty() {
+            anyhow::bail!("Select at least one review phase.");
+        }
+
+        let key = PrKey::from_metadata(&pr);
+        {
+            let mut cache = self.remote_prs.write().await;
+            let in_remote = cache
+                .assigned
+                .iter()
+                .chain(cache.created.iter())
+                .chain(cache.all.iter())
+                .chain(cache.url_resolved.iter())
+                .any(|existing| PrKey::from_metadata(existing) == key);
+            if !in_remote {
+                cache.url_resolved.insert(0, pr.clone());
+            }
+        }
+
+        let settings = self.cached_settings.read().await.clone();
+        self.scheduler
+            .enqueue(pr, config, settings, initial_phases)
+            .await
     }
 
-    async fn cancel_review(&self, _pr_key: &PrKey) -> anyhow::Result<()> {
-        Ok(())
+    async fn cancel_review(&self, pr_key: &PrKey) -> anyhow::Result<()> {
+        self.scheduler.cancel(pr_key).await
     }
 
-    async fn dismiss_error(&self, _pr_key: &PrKey) -> anyhow::Result<()> {
-        Ok(())
+    async fn dismiss_error(&self, pr_key: &PrKey) -> anyhow::Result<()> {
+        self.scheduler.dismiss_error(pr_key).await
     }
 
     async fn get_review_progress(
         &self,
-        _pr_key: &PrKey,
+        pr_key: &PrKey,
     ) -> anyhow::Result<Option<ReviewProgressSnapshot>> {
-        Ok(None)
+        Ok(self.scheduler.get_progress(pr_key).await)
     }
 
     async fn get_review_result(
@@ -397,11 +625,33 @@ impl ReviewBackend for LiveBackend {
 
     async fn post_comment(
         &self,
-        _pr_key: &PrKey,
-        _comment_id: &str,
-        _edited_text: Option<String>,
+        pr_key: &PrKey,
+        comment_id: &str,
+        edited_text: Option<String>,
     ) -> anyhow::Result<PersistedPrReview> {
-        anyhow::bail!("Posting comments to remote PRs will be wired in Milestone 5.")
+        let settings = self.cached_settings.read().await.clone();
+        let Some(provider) = create_code_review_provider_for_host(&settings, pr_key.host_type)?
+        else {
+            anyhow::bail!(
+                "{} connector is not configured. Open Settings -> Connectors & Auth to add credentials.",
+                pr_key.host_type.label()
+            );
+        };
+
+        let updated = post_comment_with_provider(
+            &self.db,
+            &settings,
+            &self.git,
+            provider.as_ref(),
+            pr_key,
+            comment_id,
+            edited_text,
+        )
+        .await?;
+
+        self.emit(BackendEvent::ReviewResultUpdated(pr_key.clone()));
+        self.emit(BackendEvent::PrListChanged);
+        Ok(updated)
     }
 
     async fn set_comment_dismissed(
@@ -440,8 +690,7 @@ impl ReviewBackend for LiveBackend {
     }
 
     async fn get_worker_status(&self) -> anyhow::Result<WorkerPoolStatus> {
-        let guard = self.cached_settings.read().await;
-        Ok(Self::compute_worker_status(&guard))
+        Ok(self.scheduler.worker_status().await)
     }
 
     async fn get_settings(&self) -> anyhow::Result<AppSettings> {
@@ -457,7 +706,9 @@ impl ReviewBackend for LiveBackend {
         let saved =
             tokio::task::spawn_blocking(move || store.save_with_secrets(settings, secrets))
                 .await??;
-        let ws = Self::compute_worker_status(&saved);
+        let next_g = Self::clamped_global_parallelism(&saved);
+        self.scheduler.set_global_parallelism(next_g);
+        let ws = self.scheduler.worker_status().await;
         let code_changed = {
             let mut guard = self.cached_settings.write().await;
             let changed = guard.sources.code != saved.sources.code
@@ -511,7 +762,9 @@ impl ReviewBackend for LiveBackend {
         let store = self.settings_store.clone();
         let (saved, msg) =
             tokio::task::spawn_blocking(move || store.import_from_stitch()).await??;
-        let ws = Self::compute_worker_status(&saved);
+        let next_g = Self::clamped_global_parallelism(&saved);
+        self.scheduler.set_global_parallelism(next_g);
+        let ws = self.scheduler.worker_status().await;
         *self.cached_settings.write().await = saved.clone();
         let _ = self.auto_poll_tx.send_replace(saved.auto_poll_interval_secs);
 
@@ -991,5 +1244,247 @@ mod tests {
         assert!(!orphan.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_backend_rereview_failure_preserves_prior_reviewed_record() {
+        struct FailingExecutor;
+
+        #[async_trait]
+        impl ReviewJobExecutor for FailingExecutor {
+            async fn execute(&self, _ctx: JobExecutionContext) -> JobExecutionOutcome {
+                JobExecutionOutcome::Failed {
+                    error: crate::domain::PrErrorInfo {
+                        message: "Copilot timed out".into(),
+                        is_dirty_repo: false,
+                        occurred_at: Utc::now(),
+                    },
+                }
+            }
+        }
+
+        use crate::engine::scheduler::{JobExecutionContext, JobExecutionOutcome};
+
+        let dir = temp_dir("rereview_fail");
+        let phases_dir = dir.join("pr-reviewer");
+        ensure_pr_reviewer_dirs(&phases_dir).unwrap();
+        std::fs::write(
+            phases_dir.join("phases").join("010-security.md"),
+            "---\ntitle: Security\n---\nCheck auth.",
+        )
+        .unwrap();
+
+        let store = Arc::new(SettingsStore::with_backend(
+            dir.join("settings.json"),
+            "stitch-review-test",
+            Arc::new(MemorySecretBackend::new()),
+        ));
+        let db = Arc::new(Database::open_in_memory().unwrap());
+
+        let key = PrKey::new(PrHostType::Azure, "api-core", "42");
+        let original = sample_review(key.clone(), "42", "api-core", PrHostType::Azure);
+        db.save_pr_review(&original).unwrap();
+
+        let backend = LiveBackend::with_executor(
+            store,
+            db,
+            phases_dir,
+            Arc::new(FailingExecutor),
+        )
+        .unwrap();
+
+        let config = ReviewJobConfig {
+            repo_path: dir.clone(),
+            enabled_phase_ids: vec!["010-security.md".into()],
+            model_override: "auto".into(),
+            persona_name: "None".into(),
+            per_pr_parallelism: 1,
+            critic_enabled: true,
+            custom_instructions: String::new(),
+        };
+        backend
+            .enqueue_review(original.metadata.clone(), config)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let items = backend.list_prs(PrTab::Reviewed).await.unwrap();
+                if let Some(item) = items.iter().find(|i| i.key == key)
+                    && item.state == PrReviewState::Reviewed
+                    && item.last_error.is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let reviewed_items = backend.list_prs(PrTab::Reviewed).await.unwrap();
+        let item = reviewed_items.iter().find(|i| i.key == key).unwrap();
+        assert_eq!(item.state, PrReviewState::Reviewed);
+        assert_eq!(
+            item.last_error.as_ref().map(|e| e.message.as_str()),
+            Some("Copilot timed out")
+        );
+
+        // Prior review in SQLite remains completely intact.
+        let persisted = backend.get_review_result(&key).await.unwrap().unwrap();
+        assert_eq!(persisted.commit_sha, "abc1234");
+        assert_eq!(persisted.critiqued_comments.len(), 1);
+
+        backend.dismiss_error(&key).await.unwrap();
+        let after_dismiss = backend.list_prs(PrTab::Reviewed).await.unwrap();
+        assert!(
+            after_dismiss
+                .iter()
+                .find(|i| i.key == key)
+                .unwrap()
+                .last_error
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn post_comment_with_provider_sends_utf16_len_edited_flag_and_updates_db() {
+        use crate::domain::{ExistingPrCommentThread, ParsedPrUrl, ParsedRemoteUrl};
+
+        struct RecordingProvider {
+            recorded: Arc<tokio::sync::Mutex<Vec<(String, PostPrCommentRequest)>>>,
+        }
+
+        #[async_trait]
+        impl CodeReviewProvider for RecordingProvider {
+            fn parse_pr_url(&self, _url: &str) -> Option<ParsedPrUrl> {
+                None
+            }
+            fn parse_remote_url(&self, _remote_url: &str) -> Option<ParsedRemoteUrl> {
+                None
+            }
+            async fn get_pr_details(&self, _: &str, _: Option<&str>) -> anyhow::Result<PrMetadata> {
+                unreachable!()
+            }
+            async fn get_project_prs(&self, _: PrSearchType) -> anyhow::Result<Vec<PrMetadata>> {
+                unreachable!()
+            }
+            async fn get_linked_tickets(&self, _: &str, _: Option<&str>) -> anyhow::Result<Vec<String>> {
+                unreachable!()
+            }
+            async fn get_pr_comment_threads(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> anyhow::Result<Vec<ExistingPrCommentThread>> {
+                unreachable!()
+            }
+            async fn post_pr_comment(
+                &self,
+                pr_url_or_id: &str,
+                request: &PostPrCommentRequest,
+                _remote_url: Option<&str>,
+            ) -> anyhow::Result<()> {
+                self.recorded
+                    .lock()
+                    .await
+                    .push((pr_url_or_id.to_string(), request.clone()));
+                Ok(())
+            }
+        }
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let session_id = db
+            .log_review_usage("42", 2, &CopilotUsage::default(), Utc::now().timestamp_millis())
+            .unwrap();
+
+        let key = PrKey::new(PrHostType::Azure, "api-core", "42");
+        let mut review = sample_review(key.clone(), "42", "api-core", PrHostType::Azure);
+        review.usage_session_id = Some(session_id);
+        review.critiqued_comments = vec![
+            ReviewComment {
+                id: "critic-1".into(),
+                comment_type: ReviewCommentType::Line,
+                file: Some("src/auth.rs".into()),
+                line: Some(10),
+                context: Some(0),
+                comment: "Check emoji".into(),
+                phase: Some("Security".into()),
+                phase_id: Some("010-sec.md".into()),
+                code_lines: Some(vec![CodeContextLine {
+                    line: 10,
+                    text: "let ok = \"🚀\";".into(),
+                    is_target: true,
+                }]),
+                posted: false,
+                status: Some(ReviewCommentStatus::Approved),
+                reason: None,
+                thread_id: None,
+                merged_from_indices: None,
+            },
+            ReviewComment {
+                id: "critic-2".into(),
+                comment_type: ReviewCommentType::Line,
+                file: Some("src/auth.rs".into()),
+                line: Some(20),
+                context: Some(0),
+                comment: "Original reply".into(),
+                phase: Some("Security".into()),
+                phase_id: Some("010-sec.md".into()),
+                code_lines: None,
+                posted: false,
+                status: Some(ReviewCommentStatus::Reply),
+                reason: None,
+                thread_id: Some(777),
+                merged_from_indices: None,
+            },
+        ];
+        db.save_pr_review(&review).unwrap();
+
+        let provider = RecordingProvider {
+            recorded: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        };
+        let git = GitService::new();
+        let settings = AppSettings::default();
+
+        // 1. Unedited line comment computes UTF-16 length (14 for `let ok = "🚀";`)
+        let after_first = post_comment_with_provider(
+            &db,
+            &settings,
+            &git,
+            &provider,
+            &key,
+            "critic-1",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(after_first.critiqued_comments[0].posted);
+
+        // 2. Edited reply forwards thread_id and sets edited = true
+        let after_second = post_comment_with_provider(
+            &db,
+            &settings,
+            &git,
+            &provider,
+            &key,
+            "critic-2",
+            Some("Edited reply text".into()),
+        )
+        .await
+        .unwrap();
+        assert!(after_second.critiqued_comments[1].posted);
+        assert_eq!(after_second.critiqued_comments[1].comment, "Edited reply text");
+
+        let calls = provider.recorded.lock().await;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "42");
+        assert_eq!(calls[0].1.line_length, Some(14));
+        assert!(!calls[0].1.edited);
+        assert_eq!(calls[1].1.thread_id, Some(777));
+        assert!(calls[1].1.edited);
+        assert_eq!(calls[1].1.comment, "Edited reply text");
     }
 }

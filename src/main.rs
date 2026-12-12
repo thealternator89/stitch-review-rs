@@ -1,6 +1,7 @@
 mod backend;
 mod branding;
 mod domain;
+mod engine;
 mod infrastructure;
 mod ui;
 

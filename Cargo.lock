@@ -6775,6 +6775,7 @@ dependencies = [
  "gpui-kit",
  "keyring",
  "libsqlite3-sys",
+ "notify-rust",
  "reqwest",
  "serde",
  "serde_json",
