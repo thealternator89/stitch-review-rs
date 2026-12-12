@@ -4,6 +4,9 @@ pub const APP_VERSION: &str = env!("STITCH_APP_VERSION");
 pub const APP_DISPLAY_NAME: &str = "Stitch Review";
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub const WINDOWS_APP_USER_MODEL_ID: &str = "nz.thealternator.StitchReview";
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub const WINDOWS_RUNNING_EVENT_NAME: &str = "Local\\nz.thealternator.StitchReview.Running";
+pub const RUNNING_LOCK_FILE_NAME: &str = "running.lock";
 
 pub const KEYCHAIN_SERVICE: &str = "stitch-review-rs";
 pub const STITCH_KEYCHAIN_SERVICE: &str = "stitch-rs";

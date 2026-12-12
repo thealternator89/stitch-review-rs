@@ -21,6 +21,7 @@ use crate::ui::window_manager::WindowManager;
 
 fn main() {
     crate::infrastructure::notifications::register_platform_app_identity();
+    let presence_guard = crate::infrastructure::presence::PresenceGuard::acquire();
 
     let mock_enabled = std::env::var("STITCH_REVIEW_MOCK")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -122,4 +123,6 @@ fn main() {
             // Open the Toolbox popup immediately on launch (also serves as tray fallback).
             WindowManager::open_popup(None, cx);
         });
+
+    drop(presence_guard);
 }

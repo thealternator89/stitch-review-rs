@@ -5,6 +5,7 @@ pub mod git;
 pub mod github_oauth;
 pub mod notifications;
 pub mod phase_loader;
+pub mod presence;
 pub mod providers;
 pub mod runtime;
 pub mod settings;
