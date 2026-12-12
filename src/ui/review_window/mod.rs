@@ -6,18 +6,20 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, TitleBar, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render,
-    Styled as _, Window, div, px,
+    Styled as _, Subscription, Window, div, px,
 };
 
 use crate::backend::{BackendEvent, ReviewBackend};
 use crate::domain::{
-    PersistedPrReview, PrKey, PrReviewState, ReviewComment, ReviewCommentStatus, ReviewJobConfig,
-    default_parallelism, lookup_remembered_author_persona, pr_author_key,
-    resolve_effective_parallelism, system_cpu_count,
+    PersistedPrReview, PrErrorInfo, PrKey, PrReviewState, ReviewComment, ReviewCommentStatus,
+    ReviewJobConfig, ThemeMode, default_parallelism, lookup_remembered_author_persona,
+    pr_author_key, resolve_effective_parallelism, system_cpu_count,
 };
 use crate::infrastructure::git::resolve_repo_path;
 use crate::infrastructure::runtime::spawn_tokio;
@@ -25,8 +27,12 @@ use crate::ui::components::comment_card::{
     CommentCardCallbacks, render_changed_files_panel, render_comment_card,
     render_rejected_comments_section,
 };
-use crate::ui::components::dialogs::open_edit_comment_dialog;
-use crate::ui::theme::{color_amber, color_amber_surface, color_blue, color_blue_surface};
+use crate::ui::components::dialogs::{open_dirty_repo_dialog, open_edit_comment_dialog};
+use crate::ui::components::titlebar_button_slot;
+use crate::ui::theme::{
+    apply_theme_mode, color_amber, color_amber_surface, color_blue, color_blue_surface, color_red,
+    color_red_surface,
+};
 use crate::ui::window_manager::WindowManager;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +53,9 @@ pub struct ReviewResultsWindow {
     posting_comment_ids: HashSet<String>,
     comment_revisions: HashMap<String, u64>,
     changed_files_expanded: bool,
+    rereview_error: Option<PrErrorInfo>,
     load_gen: u64,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ReviewResultsWindow {
@@ -57,6 +65,12 @@ impl ReviewResultsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let appearance_sub = window.observe_window_appearance(|window, cx| {
+            if WindowManager::current_theme(cx) == ThemeMode::Auto {
+                apply_theme_mode(ThemeMode::Auto, Some(window), cx);
+            }
+        });
+
         let mut view = Self {
             pr_key,
             backend,
@@ -69,7 +83,9 @@ impl ReviewResultsWindow {
             posting_comment_ids: HashSet::new(),
             comment_revisions: HashMap::new(),
             changed_files_expanded: false,
+            rereview_error: None,
             load_gen: 0,
+            _subscriptions: vec![appearance_sub],
         };
         view.reload_review(window, cx);
         view.listen_to_events(window, cx);
@@ -90,12 +106,14 @@ impl ReviewResultsWindow {
                             {
                                 this.live_state = PrReviewState::Reviewed;
                                 this.live_snippet = None;
+                                this.rereview_error = None;
                                 this.reload_review(window, cx);
                             }
                             BackendEvent::ReviewProgressUpdated(ref snap)
                                 if snap.pr_key == this.pr_key =>
                             {
                                 this.live_state = PrReviewState::Reviewing;
+                                this.rereview_error = None;
                                 let running = snap
                                     .phases
                                     .iter()
@@ -103,6 +121,17 @@ impl ReviewResultsWindow {
                                     .and_then(|p| p.status_text.clone())
                                     .or_else(|| snap.critic_status_text.clone());
                                 this.live_snippet = running;
+                                cx.notify();
+                            }
+                            BackendEvent::ReviewError { ref pr_key, ref error }
+                                if *pr_key == this.pr_key =>
+                            {
+                                this.live_state = PrReviewState::Reviewed;
+                                this.live_snippet = None;
+                                this.rereview_error = Some(error.clone());
+                                if error.is_dirty_repo && !window.has_active_dialog(cx) {
+                                    open_dirty_repo_dialog(error.message.clone(), window, cx);
+                                }
                                 cx.notify();
                             }
                             BackendEvent::PrListChanged => {
@@ -129,7 +158,7 @@ impl ReviewResultsWindow {
         window
             .spawn(cx, async move |cx| {
                 let res = spawn_tokio(async move { backend.get_review_result(&key).await }).await;
-                let _ = cx.update(|_, cx| {
+                let _ = cx.update(|window, cx| {
                     entity.update(cx, |this, cx| {
                         if this.load_gen != req_gen {
                             return;
@@ -141,6 +170,10 @@ impl ReviewResultsWindow {
                             for id in &rev.dismissed_ids {
                                 this.collapsed_comments.insert(id.clone());
                             }
+                            window.set_window_title(&format!(
+                                "PR #{} — {} — Stitch Review",
+                                rev.metadata.id, rev.metadata.title
+                            ));
                             this.review = Some(rev);
                             cx.notify();
                         }
@@ -178,6 +211,8 @@ impl ReviewResultsWindow {
         let Some(ref rev) = self.review else {
             return;
         };
+        self.rereview_error = None;
+        cx.notify();
         let pr = rev.metadata.clone();
         let backend = self.backend.clone();
         let backend_enqueue = self.backend.clone();
@@ -343,15 +378,102 @@ impl Render for ReviewResultsWindow {
                         .items_center()
                         .justify_between()
                         .pr_2()
+                        .gap_2()
                         .child(
                             div()
                                 .text_xs()
                                 .font_semibold()
                                 .truncate()
                                 .child(title_text),
-                        ),
+                        )
+                        .child(titlebar_button_slot(
+                            Button::new("rw-titlebar-settings")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(LucideIcon::Settings).xsmall())
+                                .on_click(|_, _, cx| {
+                                    WindowManager::open_settings_window(cx);
+                                }),
+                        )),
                 ),
             );
+
+        if let Some(ref err) = self.rereview_error {
+            let accent = if err.is_dirty_repo {
+                color_amber()
+            } else {
+                color_red()
+            };
+            let surface = if err.is_dirty_repo {
+                color_amber_surface()
+            } else {
+                color_red_surface()
+            };
+            let raw_err = err.message.clone();
+            let is_dirty = err.is_dirty_repo;
+            root = root.child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .bg(surface)
+                    .border_b_1()
+                    .border_color(accent)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Icon::new(LucideIcon::TriangleAlert).small().text_color(accent))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .truncate()
+                                    .child(err.message.clone()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .when(is_dirty, |el| {
+                                el.child(
+                                    Button::new("rw-err-details")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Details")
+                                        .on_click(move |_, window, cx| {
+                                            open_dirty_repo_dialog(raw_err.clone(), window, cx);
+                                        }),
+                                )
+                            })
+                            .child(
+                                Button::new("rw-err-retry")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Retry")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.trigger_rereview(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("rw-err-dismiss")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(LucideIcon::X).xsmall())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.rereview_error = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
 
         let Some(ref review) = self.review else {
             return root

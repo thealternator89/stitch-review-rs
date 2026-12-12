@@ -1,3 +1,5 @@
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+
 mod backend;
 mod branding;
 mod domain;
@@ -52,6 +54,7 @@ fn main() {
         .with_assets(branding::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            branding::install_platform_app_icon();
             WindowManager::init(backend.clone(), initial_theme, cx);
 
             // Create system tray icon on the main thread inside run().
@@ -69,8 +72,8 @@ fn main() {
             cx.spawn(async move |cx| {
                 while let Some(action) = tray_rx.recv().await {
                     cx.update(|cx| match action {
-                        TrayAction::TogglePopup => WindowManager::toggle_popup(cx),
-                        TrayAction::OpenPopup => WindowManager::open_popup(cx),
+                        TrayAction::TogglePopup(anchor) => WindowManager::toggle_popup(anchor, cx),
+                        TrayAction::OpenPopup => WindowManager::open_popup(None, cx),
                         TrayAction::OpenSettings => WindowManager::open_settings_window(cx),
                         TrayAction::Quit => cx.quit(),
                     });
@@ -114,6 +117,6 @@ fn main() {
             .detach();
 
             // Open the Toolbox popup immediately on launch (also serves as tray fallback).
-            WindowManager::open_popup(cx);
+            WindowManager::open_popup(None, cx);
         });
 }

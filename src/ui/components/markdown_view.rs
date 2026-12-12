@@ -1,7 +1,7 @@
 use gpui_kit::component::text::TextView;
 use gpui_kit::{App, ElementId, IntoElement, RenderOnce, SharedString, Window};
 
-/// Wrapper around `TextView::markdown` with a clean seam for Milestone 6 inline Mermaid rendering.
+/// Wrapper around `TextView::markdown`. Inline Mermaid diagram rendering is intentionally left unsupported for now.
 #[derive(IntoElement)]
 pub struct MarkdownView {
     id: ElementId,

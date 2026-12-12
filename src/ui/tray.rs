@@ -4,9 +4,36 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 
 use crate::branding::{TrayVisualState, build_tray_icon};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrayAnchor {
+    pub rect_x: f64,
+    pub rect_y: f64,
+    pub rect_w: f64,
+    pub rect_h: f64,
+    pub click_x: Option<f64>,
+    pub click_y: Option<f64>,
+}
+
+impl TrayAnchor {
+    pub fn from_tray_rect(rect: tray_icon::Rect, click_pos: Option<(f64, f64)>) -> Self {
+        Self {
+            rect_x: rect.position.x,
+            rect_y: rect.position.y,
+            rect_w: rect.size.width as f64,
+            rect_h: rect.size.height as f64,
+            click_x: click_pos.map(|(x, _)| x),
+            click_y: click_pos.map(|(_, y)| y),
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.rect_w > 0.0 && self.rect_h > 0.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrayAction {
-    TogglePopup,
+    TogglePopup(Option<TrayAnchor>),
     OpenPopup,
     OpenSettings,
     Quit,
@@ -49,10 +76,13 @@ impl TrayController {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
+                position,
+                rect,
                 ..
             } = event
             {
-                let _ = tx_click.send(TrayAction::TogglePopup);
+                let anchor = TrayAnchor::from_tray_rect(rect, Some((position.x, position.y)));
+                let _ = tx_click.send(TrayAction::TogglePopup(Some(anchor)));
             }
         }));
 
@@ -98,5 +128,11 @@ impl TrayController {
             "Stitch Review".to_string()
         };
         let _ = self.tray_icon.set_tooltip(Some(tooltip));
+    }
+
+    pub fn rect(&self) -> Option<TrayAnchor> {
+        self.tray_icon
+            .rect()
+            .map(|r| TrayAnchor::from_tray_rect(r, None))
     }
 }

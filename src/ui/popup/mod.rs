@@ -13,17 +13,19 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    AppContext as _, Context, Entity, Focusable as _, IntoElement,
     ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription, Window, div, px,
 };
 
 use crate::backend::{BackendEvent, ReviewBackend, WorkerPoolStatus};
 use crate::domain::{
     AppSettings, CopilotAuthStatus, CopilotModelInfo, PrKey, PrListItem, PrMetadata, PrReviewState,
-    PrTab, ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot, default_parallelism,
+    PrTab, ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot, ThemeMode, default_parallelism,
     is_phase_model_missing, lookup_remembered_author_persona, parse_any_pr_url, pr_author_key,
     resolve_effective_parallelism, system_cpu_count,
 };
@@ -31,15 +33,17 @@ use crate::infrastructure::git::resolve_repo_path;
 use crate::infrastructure::runtime::spawn_tokio;
 use crate::ui::components::dialogs::open_dirty_repo_dialog;
 use crate::ui::components::model_dropdown::build_model_select_state;
+use crate::ui::components::titlebar_button_slot;
 use crate::ui::popup::configure_subview::{
     ConfigureCallbacks, ConfigureDraftState, PersonaOption, render_configure_subview,
 };
 use crate::ui::popup::pr_row::{PrRowCallbacks, render_pr_row};
 use crate::ui::popup::progress_subview::{ProgressCallbacks, render_progress_subview};
 use crate::ui::theme::{
-    color_amber, color_blue, color_blue_surface, color_green, color_red, color_red_surface,
+    apply_theme_mode, color_amber, color_blue, color_blue_surface, color_green, color_red,
+    color_red_surface,
 };
-use crate::ui::window_manager::WindowManager;
+use crate::ui::window_manager::{BLUR_TOGGLE_DEBOUNCE, WindowManager};
 
 enum PopupScreen {
     List,
@@ -67,6 +71,7 @@ pub struct ToolboxPopupView {
     list_gen: u64,
     progress_gen: u64,
     models_gen: u64,
+    has_been_active: bool,
     _subscriptions: Vec<Subscription>,
     _draft_subscriptions: Vec<Subscription>,
 }
@@ -84,10 +89,30 @@ impl ToolboxPopupView {
             }
         });
 
-        // Blur-to-dismiss guarded by active_modal_count
-        let activation_sub = cx.observe_window_activation(window, |_, window, cx| {
-            if !window.is_window_active() && !WindowManager::is_modal_active(cx) {
-                WindowManager::close_popup(cx);
+        // Blur-to-dismiss guarded by active_modal_count, active dialogs/sheets, and initial activation
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.has_been_active = true;
+                return;
+            }
+            if !WindowManager::has_tray(cx) {
+                return;
+            }
+            if WindowManager::is_modal_active(cx)
+                || window.has_active_dialog(cx)
+                || window.has_active_sheet(cx)
+            {
+                return;
+            }
+            if !this.has_been_active && WindowManager::popup_age(cx) < BLUR_TOGGLE_DEBOUNCE {
+                return;
+            }
+            WindowManager::dismiss_popup_on_blur(cx);
+        });
+
+        let appearance_sub = window.observe_window_appearance(|window, cx| {
+            if WindowManager::current_theme(cx) == ThemeMode::Auto {
+                apply_theme_mode(ThemeMode::Auto, Some(window), cx);
             }
         });
 
@@ -111,7 +136,8 @@ impl ToolboxPopupView {
             list_gen: 0,
             progress_gen: 0,
             models_gen: 0,
-            _subscriptions: vec![search_sub, activation_sub],
+            has_been_active: window.is_window_active(),
+            _subscriptions: vec![search_sub, activation_sub, appearance_sub],
             _draft_subscriptions: Vec::new(),
         };
 
@@ -152,7 +178,17 @@ impl ToolboxPopupView {
                                 this.settings = settings;
                                 cx.notify();
                             }
-                            BackendEvent::ReviewError { .. } => {
+                            BackendEvent::ReviewError { pr_key, error } => {
+                                if matches!(
+                                    &this.screen,
+                                    PopupScreen::Progress { pr_key: active } if *active == pr_key
+                                ) {
+                                    this.screen = PopupScreen::List;
+                                    this.active_progress = None;
+                                }
+                                if error.is_dirty_repo && !window.has_active_dialog(cx) {
+                                    open_dirty_repo_dialog(error.message.clone(), window, cx);
+                                }
                                 this.reload_prs(window, cx);
                             }
                             _ => {}
@@ -355,7 +391,7 @@ impl ToolboxPopupView {
         &mut self,
         pr: PrMetadata,
         is_rereview: bool,
-        _focus_repo: bool,
+        focus_repo: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -370,6 +406,9 @@ impl ToolboxPopupView {
             }
             st
         });
+        if focus_repo {
+            repo_input.focus_handle(cx).focus(window, cx);
+        }
 
         let enabled_phase_ids: HashSet<String> = self
             .phases
@@ -457,7 +496,7 @@ impl ToolboxPopupView {
 
         let instructions_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Optional instructions (tip: include 'dirty' or 'fail' to test error handling)...")
+                .placeholder("Optional custom instructions for this review...")
         });
 
         self._draft_subscriptions = vec![slider_sub, persona_sub];
@@ -551,7 +590,7 @@ impl ToolboxPopupView {
     }
 
     fn browse_repo_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        WindowManager::begin_modal(cx);
+        let modal_guard = WindowManager::acquire_modal_guard(cx);
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -561,9 +600,10 @@ impl ToolboxPopupView {
         let entity = cx.entity().clone();
         window
             .spawn(cx, async move |cx| {
+                let _guard = modal_guard;
                 let result = rx.await;
                 let _ = cx.update(|window, cx| {
-                    WindowManager::end_modal(cx);
+                    drop(_guard);
                     if let Ok(Ok(Some(paths))) = result
                         && let Some(path) = paths.into_iter().next()
                     {
@@ -846,9 +886,7 @@ impl Render for ToolboxPopupView {
                 });
             }),
             on_show_dirty_dialog: Rc::new(|raw_err, window, cx| {
-                WindowManager::begin_modal(cx);
                 open_dirty_repo_dialog(raw_err, window, cx);
-                WindowManager::end_modal(cx);
             }),
         };
 
@@ -900,78 +938,57 @@ impl Render for ToolboxPopupView {
                         h_flex()
                             .gap_1()
                             .items_center()
-                            .child(
-                                div()
-                                    .occlude()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .child(
-                                        Button::new("popup-refresh")
-                                            .ghost()
-                                            .xsmall()
-                                            .loading(self.refreshing)
-                                            .icon(Icon::new(LucideIcon::RefreshCw).xsmall())
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.refreshing = true;
-                                                this.popup_error = None;
-                                                cx.notify();
-                                                let backend = this.backend.clone();
-                                                let ent = cx.entity().clone();
-                                                window
-                                                    .spawn(cx, async move |cx| {
-                                                        let res = spawn_tokio(async move {
-                                                            backend.refresh_prs().await
-                                                        })
-                                                        .await;
-                                                        let _ = cx.update(|window, cx| {
-                                                            ent.update(cx, |this, cx| {
-                                                                this.refreshing = false;
-                                                                if let Err(err) = res {
-                                                                    this.popup_error =
-                                                                        Some(err.to_string());
-                                                                }
-                                                                this.refresh_phases(window, cx);
-                                                                this.reload_prs(window, cx);
-                                                            });
-                                                        });
-                                                    })
-                                                    .detach();
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .occlude()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .child(
-                                        Button::new("popup-settings")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(Icon::new(LucideIcon::Settings).xsmall())
-                                            .on_click(|_, _, cx| {
-                                                WindowManager::open_settings_window(cx);
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .occlude()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .child(
-                                        Button::new("popup-close")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(Icon::new(LucideIcon::X).xsmall())
-                                            .on_click(|_, _, cx| {
-                                                WindowManager::close_popup(cx);
-                                            }),
-                                    ),
-                            ),
+                            .child(titlebar_button_slot(
+                                Button::new("popup-refresh")
+                                    .ghost()
+                                    .xsmall()
+                                    .loading(self.refreshing)
+                                    .icon(Icon::new(LucideIcon::RefreshCw).xsmall())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.refreshing = true;
+                                        this.popup_error = None;
+                                        cx.notify();
+                                        let backend = this.backend.clone();
+                                        let ent = cx.entity().clone();
+                                        window
+                                            .spawn(cx, async move |cx| {
+                                                let res = spawn_tokio(async move {
+                                                    backend.refresh_prs().await
+                                                })
+                                                .await;
+                                                let _ = cx.update(|window, cx| {
+                                                    ent.update(cx, |this, cx| {
+                                                        this.refreshing = false;
+                                                        if let Err(err) = res {
+                                                            this.popup_error =
+                                                                Some(err.to_string());
+                                                        }
+                                                        this.refresh_phases(window, cx);
+                                                        this.reload_prs(window, cx);
+                                                    });
+                                                });
+                                            })
+                                            .detach();
+                                    })),
+                            ))
+                            .child(titlebar_button_slot(
+                                Button::new("popup-settings")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(LucideIcon::Settings).xsmall())
+                                    .on_click(|_, _, cx| {
+                                        WindowManager::open_settings_window(cx);
+                                    }),
+                            ))
+                            .child(titlebar_button_slot(
+                                Button::new("popup-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(LucideIcon::X).xsmall())
+                                    .on_click(|_, _, cx| {
+                                        WindowManager::close_popup(cx);
+                                    }),
+                            )),
                     ),
             )
             // Search / PR URL bar

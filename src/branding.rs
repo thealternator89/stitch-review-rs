@@ -25,16 +25,19 @@ pub enum TrayVisualState {
     Attention,
 }
 
-/// Generates a crisp 32x32 RGBA tray icon with an optional active/attention indicator dot.
-pub fn build_tray_icon(state: TrayVisualState) -> anyhow::Result<tray_icon::Icon> {
-    const SIZE: usize = 32;
-    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+/// Generates an RGBA buffer of size `size x size` for the app/tray icon.
+pub fn render_app_icon_rgba(size: usize, state: TrayVisualState) -> Vec<u8> {
+    let mut rgba = vec![0u8; size * size * 4];
+    if size == 0 {
+        return rgba;
+    }
 
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let idx = (y * SIZE + x) * 4;
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
+    let scale = 32.0 / size as f32;
+    for y in 0..size {
+        for x in 0..size {
+            let idx = (y * size + x) * 4;
+            let fx = (x as f32 + 0.5) * scale;
+            let fy = (y as f32 + 0.5) * scale;
 
             // Rounded square background: [3..29] x [3..29], corner radius 6
             let inside_bg = in_rounded_rect(fx, fy, 3.0, 3.0, 29.0, 29.0, 6.0);
@@ -95,7 +98,130 @@ pub fn build_tray_icon(state: TrayVisualState) -> anyhow::Result<tray_icon::Icon
         }
     }
 
+    rgba
+}
+
+/// Generates a crisp 32x32 RGBA tray icon with an optional active/attention indicator dot.
+pub fn build_tray_icon(state: TrayVisualState) -> anyhow::Result<tray_icon::Icon> {
+    const SIZE: usize = 32;
+    let rgba = render_app_icon_rgba(SIZE, state);
     Ok(tray_icon::Icon::from_rgba(rgba, SIZE as u32, SIZE as u32)?)
+}
+
+/// Pure-Rust uncompressed RGBA PNG encoder (zero external image/deflate dependencies).
+pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let row_bytes = width as usize * 4;
+    let expected_len = row_bytes.saturating_mul(height as usize);
+    debug_assert_eq!(rgba.len(), expected_len);
+
+    let mut raw_scanlines = Vec::with_capacity((row_bytes + 1) * height as usize);
+    for y in 0..height as usize {
+        raw_scanlines.push(0); // filter type 0 (None)
+        let start = y * row_bytes;
+        let end = start + row_bytes;
+        if end <= rgba.len() {
+            raw_scanlines.extend_from_slice(&rgba[start..end]);
+        } else {
+            raw_scanlines.resize(raw_scanlines.len() + row_bytes, 0);
+        }
+    }
+
+    // Wrap raw scanlines in zlib container with uncompressed DEFLATE stored blocks (max 65535 bytes each).
+    let mut zlib = Vec::with_capacity(raw_scanlines.len() + 32);
+    zlib.push(0x78); // CMF: deflate, 32K window
+    zlib.push(0x01); // FLG: no dict, fastest compression, FCHECK valid (0x7801 % 31 == 0)
+
+    let mut offset = 0;
+    if raw_scanlines.is_empty() {
+        zlib.push(0x01); // BFINAL=1, BTYPE=00
+        zlib.extend_from_slice(&0u16.to_le_bytes());
+        zlib.extend_from_slice(&(!0u16).to_le_bytes());
+    } else {
+        while offset < raw_scanlines.len() {
+            let chunk_len = (raw_scanlines.len() - offset).min(65535);
+            let is_final = offset + chunk_len >= raw_scanlines.len();
+            zlib.push(if is_final { 0x01 } else { 0x00 });
+            let len_u16 = chunk_len as u16;
+            zlib.extend_from_slice(&len_u16.to_le_bytes());
+            zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+            zlib.extend_from_slice(&raw_scanlines[offset..offset + chunk_len]);
+            offset += chunk_len;
+        }
+    }
+
+    let adler = adler32(&raw_scanlines);
+    zlib.extend_from_slice(&adler.to_be_bytes());
+
+    let mut png = Vec::with_capacity(64 + zlib.len());
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(6); // color type 6 = RGBA
+    ihdr.push(0); // compression method
+    ihdr.push(0); // filter method
+    ihdr.push(0); // interlace method
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &zlib);
+    write_png_chunk(&mut png, b"IEND", &[]);
+
+    png
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in chunk_type.iter().chain(data.iter()) {
+        crc = crc32_step(crc, b);
+    }
+    out.extend_from_slice(&(!crc).to_be_bytes());
+}
+
+fn crc32_step(mut crc: u32, byte: u8) -> u32 {
+    crc ^= byte as u32;
+    for _ in 0..8 {
+        let mask = (crc & 1).wrapping_neg();
+        crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+    }
+    crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65521;
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in data {
+        a = (a + byte as u32) % MOD_ADLER;
+        b = (b + a) % MOD_ADLER;
+    }
+    (b << 16) | a
+}
+
+/// Sets the platform application icon (e.g. macOS Dock icon) on the main thread.
+pub fn install_platform_app_icon() {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::AnyThread;
+        use objc2_app_kit::{NSApplication, NSImage};
+        use objc2_foundation::{MainThreadMarker, NSData};
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let rgba = render_app_icon_rgba(128, TrayVisualState::Idle);
+        let png = encode_rgba_to_png(128, 128, &rgba);
+        let data = NSData::with_bytes(&png);
+        if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+            let app = NSApplication::sharedApplication(mtm);
+            unsafe {
+                app.setApplicationIconImage(Some(&image));
+            }
+        }
+    }
 }
 
 fn dist_sq(x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
@@ -123,4 +249,25 @@ fn in_rounded_rect(x: f32, y: f32, left: f32, top: f32, right: f32, bottom: f32,
         return true;
     };
     dist_sq(x, y, cx, cy) <= r * r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_app_icon_rgba_and_png_encoding_produce_valid_png() {
+        let rgba = render_app_icon_rgba(64, TrayVisualState::Active);
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+
+        let png = encode_rgba_to_png(64, 64, &rgba);
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(&png[12..16], b"IHDR");
+        let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+        let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+        assert_eq!(width, 64);
+        assert_eq!(height, 64);
+        assert!(png.windows(4).any(|w| w == b"IDAT"));
+        assert!(png.ends_with(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]));
+    }
 }

@@ -29,13 +29,13 @@ use crate::domain::{
 use crate::infrastructure::runtime::spawn_tokio;
 use crate::ui::components::model_dropdown::{ModelOption, build_model_select_state};
 use crate::ui::theme::{
-    color_amber, color_amber_surface, color_blue, color_blue_surface, color_green,
-    color_green_surface, color_red, color_red_surface,
+    apply_theme_mode, color_amber, color_amber_surface, color_blue, color_blue_surface,
+    color_green, color_green_surface, color_red, color_red_surface,
 };
 use crate::ui::window_manager::WindowManager;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SettingsTab {
+pub enum SettingsTab {
     Connectors,
     Copilot,
     Personas,
@@ -216,6 +216,12 @@ impl SettingsWindow {
             }
         });
 
+        let appearance_sub = window.observe_window_appearance(|window, cx| {
+            if WindowManager::current_theme(cx) == ThemeMode::Auto {
+                apply_theme_mode(ThemeMode::Auto, Some(window), cx);
+            }
+        });
+
         let mut view = Self {
             backend: backend.clone(),
             active_tab: SettingsTab::Connectors,
@@ -243,7 +249,7 @@ impl SettingsWindow {
             repos_root_input,
             models_gen: 0,
             auth_gen: 0,
-            _subscriptions: vec![wt_sub, root_sub],
+            _subscriptions: vec![wt_sub, root_sub, appearance_sub],
             _slider_subs: vec![g_sub, p_sub],
             _model_sub: None,
             _persona_subs: Vec::new(),
@@ -252,6 +258,12 @@ impl SettingsWindow {
         view.load_initial(window, cx);
         view.listen_events(window, cx);
         view
+    }
+
+    pub fn set_active_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.active_tab = tab;
+        self.status_banner = None;
+        cx.notify();
     }
 
     fn listen_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -680,7 +692,7 @@ impl SettingsWindow {
     }
 
     fn browse_directory(&mut self, is_worktree_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
-        WindowManager::begin_modal(cx);
+        let modal_guard = WindowManager::acquire_modal_guard(cx);
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -694,9 +706,10 @@ impl SettingsWindow {
         let entity = cx.entity().clone();
         window
             .spawn(cx, async move |cx| {
+                let _guard = modal_guard;
                 let res = rx.await;
                 let _ = cx.update(|window, cx| {
-                    WindowManager::end_modal(cx);
+                    drop(_guard);
                     if let Ok(Ok(Some(paths))) = res
                         && let Some(path) = paths.into_iter().next()
                     {

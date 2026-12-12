@@ -6776,12 +6776,16 @@ dependencies = [
  "keyring",
  "libsqlite3-sys",
  "notify-rust",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
  "tray-icon",
  "url",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
