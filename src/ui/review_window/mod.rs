@@ -71,6 +71,20 @@ impl ReviewResultsWindow {
             }
         });
 
+        let activation_sub = cx.observe_window_activation(window, |this, window, _cx| {
+            if window.is_window_active()
+                && let Some(ref mut rev) = this.review
+                && rev.viewed_at.is_none()
+            {
+                rev.viewed_at = Some(chrono::Utc::now());
+                let backend = this.backend.clone();
+                let key = this.pr_key.clone();
+                crate::infrastructure::runtime::runtime().spawn(async move {
+                    let _ = backend.mark_review_viewed(&key).await;
+                });
+            }
+        });
+
         let mut view = Self {
             pr_key,
             backend,
@@ -85,7 +99,7 @@ impl ReviewResultsWindow {
             changed_files_expanded: false,
             rereview_error: None,
             load_gen: 0,
-            _subscriptions: vec![appearance_sub],
+            _subscriptions: vec![appearance_sub, activation_sub],
         };
         view.reload_review(window, cx);
         view.listen_to_events(window, cx);
@@ -163,7 +177,15 @@ impl ReviewResultsWindow {
                         if this.load_gen != req_gen {
                             return;
                         }
-                        if let Ok(Some(rev)) = res {
+                        if let Ok(Some(mut rev)) = res {
+                            if rev.viewed_at.is_none() && window.is_window_active() {
+                                rev.viewed_at = Some(chrono::Utc::now());
+                                let backend = this.backend.clone();
+                                let key = this.pr_key.clone();
+                                crate::infrastructure::runtime::runtime().spawn(async move {
+                                    let _ = backend.mark_review_viewed(&key).await;
+                                });
+                            }
                             if !rev.critic_ran {
                                 this.mode = CommentsMode::Unvalidated;
                             }

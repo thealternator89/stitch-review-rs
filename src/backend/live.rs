@@ -262,6 +262,7 @@ fn review_to_list_item(review: &PersistedPrReview) -> PrListItem {
         comment_count: Some(comment_count),
         posted_count: Some(posted_count),
         reviewed_at: Some(review.reviewed_at),
+        viewed_at: review.viewed_at,
     }
 }
 
@@ -286,6 +287,7 @@ fn remote_pr_to_list_item(
         comment_count: None,
         posted_count: None,
         reviewed_at: None,
+        viewed_at: None,
     }
 }
 
@@ -417,6 +419,26 @@ impl ReviewBackend for LiveBackend {
         let (reviews, reviewed_map) = reviews_res?;
 
         let mut items: Vec<PrListItem> = match tab {
+            PrTab::Active => {
+                let mut seen = HashSet::new();
+                let mut active_items = Vec::new();
+                for (key, job) in &overlay.active_jobs {
+                    if seen.insert(key.clone()) {
+                        active_items.push(remote_pr_to_list_item(&job.pr, &reviewed_map));
+                    }
+                }
+                for (key, job) in &overlay.pending_jobs {
+                    if seen.insert(key.clone()) {
+                        active_items.push(remote_pr_to_list_item(&job.pr, &reviewed_map));
+                    }
+                }
+                for review in reviews.iter().filter(|r| r.viewed_at.is_none()) {
+                    if seen.insert(review.key.clone()) {
+                        active_items.push(review_to_list_item(review));
+                    }
+                }
+                active_items
+            }
             PrTab::Reviewed => reviews.iter().map(review_to_list_item).collect(),
             PrTab::Assigned => {
                 let cache = self.remote_prs.read().await;
@@ -451,10 +473,21 @@ impl ReviewBackend for LiveBackend {
 
     async fn tab_counts(&self) -> anyhow::Result<HashMap<PrTab, usize>> {
         let db = self.db.clone();
-        let reviewed_count = tokio::task::spawn_blocking(move || db.count_pr_reviews()).await??;
+        let (db_counts_res, overlay) = tokio::join!(
+            tokio::task::spawn_blocking(move || -> anyhow::Result<(usize, Vec<PrKey>)> {
+                Ok((db.count_pr_reviews()?, db.list_unviewed_pr_review_keys()?))
+            }),
+            self.scheduler.snapshot_overlays(),
+        );
+        let (reviewed_count, unviewed_keys) = db_counts_res??;
+        let mut active_keys: HashSet<PrKey> = overlay.active.keys().cloned().collect();
+        active_keys.extend(overlay.pending.keys().cloned());
+        active_keys.extend(unviewed_keys);
+
         let cache = self.remote_prs.read().await;
         let all_count = merge_all_with_url_resolved(&cache.url_resolved, &cache.all).len();
         let mut counts = HashMap::new();
+        counts.insert(PrTab::Active, active_keys.len());
         counts.insert(PrTab::Assigned, cache.assigned.len());
         counts.insert(PrTab::Created, cache.created.len());
         counts.insert(PrTab::All, all_count);
@@ -621,6 +654,19 @@ impl ReviewBackend for LiveBackend {
         let db = self.db.clone();
         let key = pr_key.clone();
         tokio::task::spawn_blocking(move || db.get_pr_review(&key)).await?
+    }
+
+    async fn mark_review_viewed(&self, pr_key: &PrKey) -> anyhow::Result<()> {
+        let db = self.db.clone();
+        let key = pr_key.clone();
+        let changed =
+            tokio::task::spawn_blocking(move || db.mark_pr_review_viewed(&key, Utc::now()))
+                .await??;
+        if changed {
+            self.emit(BackendEvent::PrListChanged);
+            self.emit(BackendEvent::ReviewResultUpdated(pr_key.clone()));
+        }
+        Ok(())
     }
 
     async fn post_comment(
@@ -1059,6 +1105,7 @@ mod tests {
             usage_session_id: None,
             critic_ran: true,
             reviewed_at: Utc::now(),
+            viewed_at: None,
         }
     }
 
@@ -1486,5 +1533,110 @@ mod tests {
         assert_eq!(calls[1].1.thread_id, Some(777));
         assert!(calls[1].1.edited);
         assert_eq!(calls[1].1.comment, "Edited reply text");
+    }
+
+    #[tokio::test]
+    async fn active_tab_lists_and_deduplicates_active_pending_and_unviewed_reviews() {
+        use crate::domain::PrErrorInfo;
+        use crate::engine::scheduler::{JobExecutionContext, JobExecutionOutcome};
+
+        struct SlowExecutor {
+            gate: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl ReviewJobExecutor for SlowExecutor {
+            async fn execute(&self, _ctx: JobExecutionContext) -> JobExecutionOutcome {
+                self.gate.notified().await;
+                JobExecutionOutcome::Failed {
+                    error: PrErrorInfo {
+                        message: "stopped".into(),
+                        is_dirty_repo: false,
+                        occurred_at: Utc::now(),
+                    },
+                }
+            }
+        }
+
+        let dir = temp_dir("active-tab");
+        let phases_dir = dir.join("pr-reviewer");
+        ensure_pr_reviewer_dirs(&phases_dir).unwrap();
+        std::fs::write(
+            phases_dir.join("phases").join("010-security.md"),
+            "---\ntitle: Security Audit\ngroup: Security\n---\nCheck auth.",
+        )
+        .unwrap();
+
+        let store = Arc::new(SettingsStore::with_backend(
+            dir.join("settings.json"),
+            "stitch-review-test",
+            Arc::new(MemorySecretBackend::new()),
+        ));
+        let db = Arc::new(Database::open_in_memory().unwrap());
+
+        let unviewed_key = PrKey::new(PrHostType::Azure, "api-core", "42");
+        let unviewed_rev = sample_review(unviewed_key.clone(), "42", "api-core", PrHostType::Azure);
+        db.save_pr_review(&unviewed_rev).unwrap();
+
+        let viewed_key = PrKey::new(PrHostType::Azure, "api-core", "43");
+        let mut viewed_rev = sample_review(viewed_key.clone(), "43", "api-core", PrHostType::Azure);
+        viewed_rev.viewed_at = Some(Utc::now());
+        db.save_pr_review(&viewed_rev).unwrap();
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let backend = LiveBackend::with_executor(
+            store,
+            db,
+            phases_dir,
+            Arc::new(SlowExecutor { gate: gate.clone() }),
+        )
+        .unwrap();
+
+        // Initially only the unviewed review is in Active
+        let counts = backend.tab_counts().await.unwrap();
+        assert_eq!(counts[&PrTab::Active], 1);
+        let items = backend.list_prs(PrTab::Active).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].key, unviewed_key);
+
+        // Enqueue re-review of unviewed PR #42: Active count stays 1 (deduplicated) and state is Reviewing/Pending
+        backend
+            .enqueue_review(
+                unviewed_rev.metadata.clone(),
+                ReviewJobConfig {
+                    repo_path: dir.clone(),
+                    enabled_phase_ids: vec!["010-security.md".into()],
+                    model_override: "auto".into(),
+                    persona_name: "None".into(),
+                    per_pr_parallelism: 1,
+                    critic_enabled: false,
+                    custom_instructions: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let counts_during = backend.tab_counts().await.unwrap();
+        assert_eq!(counts_during[&PrTab::Active], 1);
+        let items_during = backend.list_prs(PrTab::Active).await.unwrap();
+        assert_eq!(items_during.len(), 1);
+        assert_eq!(items_during[0].key, unviewed_key);
+        assert!(matches!(
+            items_during[0].state,
+            PrReviewState::Reviewing | PrReviewState::Pending
+        ));
+
+        // Release executor and wait for job to settle back to Reviewed
+        gate.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Mark unviewed PR #42 as viewed -> Active tab becomes empty
+        backend.mark_review_viewed(&unviewed_key).await.unwrap();
+        let counts_after = backend.tab_counts().await.unwrap();
+        assert_eq!(counts_after[&PrTab::Active], 0);
+        assert!(backend.list_prs(PrTab::Active).await.unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

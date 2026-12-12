@@ -1219,6 +1219,7 @@ impl ReviewJobExecutor for PipelineExecutor {
             usage_session_id,
             critic_ran,
             reviewed_at,
+            viewed_at: None,
         };
 
         let db_save = self.db.clone();

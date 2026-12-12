@@ -78,10 +78,28 @@ pub trait ReviewJobExecutor: Send + Sync {
     async fn execute(&self, ctx: JobExecutionContext) -> JobExecutionOutcome;
 }
 
+#[derive(Debug, Clone)]
+pub struct ActiveOverlayItem {
+    pub pr: PrMetadata,
+    #[allow(dead_code)]
+    pub status_snippet: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingOverlayItem {
+    pub pr: PrMetadata,
+    #[allow(dead_code)]
+    pub queue_position: usize,
+    #[allow(dead_code)]
+    pub status_snippet: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SchedulerOverlay {
     pub active: HashMap<PrKey, Option<String>>,
     pub pending: HashMap<PrKey, (usize, String)>,
+    pub active_jobs: Vec<(PrKey, ActiveOverlayItem)>,
+    pub pending_jobs: Vec<(PrKey, PendingOverlayItem)>,
     pub errors: HashMap<PrKey, PrErrorInfo>,
 }
 
@@ -628,10 +646,58 @@ impl ReviewQueueScheduler {
                 (q.pr_key.clone(), (pos, snippet))
             })
             .collect();
+        let mut active_jobs: Vec<(PrKey, ActiveOverlayItem)> = state
+            .active_jobs
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    ActiveOverlayItem {
+                        pr: v.pr.clone(),
+                        status_snippet: v.status_snippet.clone(),
+                    },
+                )
+            })
+            .collect();
+        active_jobs.sort_by(|a, b| {
+            (
+                a.1.pr.repository_name.to_ascii_lowercase(),
+                a.1.pr.id.as_str(),
+            )
+                .cmp(&(
+                    b.1.pr.repository_name.to_ascii_lowercase(),
+                    b.1.pr.id.as_str(),
+                ))
+        });
+
+        let pending_jobs: Vec<(PrKey, PendingOverlayItem)> = state
+            .pending_queue
+            .iter()
+            .enumerate()
+            .map(|(idx, q)| {
+                let pos = idx + 1;
+                let snippet = if !q.use_worktree && state.locked_repos.contains(&q.repo_lock_key) {
+                    "Waiting for local repository lock...".to_string()
+                } else {
+                    format!("Queued (position #{pos})")
+                };
+                (
+                    q.pr_key.clone(),
+                    PendingOverlayItem {
+                        pr: q.pr.clone(),
+                        queue_position: pos,
+                        status_snippet: snippet,
+                    },
+                )
+            })
+            .collect();
+
         let errors = state.errors.clone();
         SchedulerOverlay {
             active,
             pending,
+            active_jobs,
+            pending_jobs,
             errors,
         }
     }

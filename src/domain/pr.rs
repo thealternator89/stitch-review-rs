@@ -12,10 +12,11 @@ pub enum PrSearchType {
     All,
 }
 
-/// All 4 tabs in the Toolbox Tray Popup.
+/// All tabs in the Toolbox Tray Popup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PrTab {
+    Active,
     Assigned,
     Created,
     All,
@@ -23,10 +24,17 @@ pub enum PrTab {
 }
 
 impl PrTab {
-    pub const ALL: [PrTab; 4] = [PrTab::Assigned, PrTab::Created, PrTab::All, PrTab::Reviewed];
+    pub const ALL: [PrTab; 5] = [
+        PrTab::Active,
+        PrTab::Assigned,
+        PrTab::Created,
+        PrTab::All,
+        PrTab::Reviewed,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
+            PrTab::Active => "Active",
             PrTab::Assigned => "Assigned",
             PrTab::Created => "Created",
             PrTab::All => "All",

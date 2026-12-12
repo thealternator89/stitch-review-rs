@@ -306,6 +306,13 @@ impl WindowManager {
     }
 
     pub fn open_review_window(pr_key: PrKey, cx: &mut App) {
+        if let Some(backend) = cx.try_global::<Self>().map(|wm| wm.backend.clone()) {
+            let key_for_viewed = pr_key.clone();
+            crate::infrastructure::runtime::runtime().spawn(async move {
+                let _ = backend.mark_review_viewed(&key_for_viewed).await;
+            });
+        }
+
         if let Some((handle, _)) = cx
             .try_global::<Self>()
             .and_then(|wm| wm.review_windows.get(&pr_key).cloned())

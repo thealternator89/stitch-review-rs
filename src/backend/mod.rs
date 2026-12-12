@@ -67,6 +67,7 @@ pub trait ReviewBackend: Send + Sync {
         &self,
         pr_key: &PrKey,
     ) -> anyhow::Result<Option<PersistedPrReview>>;
+    async fn mark_review_viewed(&self, pr_key: &PrKey) -> anyhow::Result<()>;
     async fn post_comment(
         &self,
         pr_key: &PrKey,

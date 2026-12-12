@@ -73,6 +73,8 @@ pub struct PrListItem {
     pub comment_count: Option<usize>,
     pub posted_count: Option<usize>,
     pub reviewed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub viewed_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,4 +104,6 @@ pub struct PersistedPrReview {
     pub usage_session_id: Option<i64>,
     pub critic_ran: bool,
     pub reviewed_at: DateTime<Utc>,
+    #[serde(default)]
+    pub viewed_at: Option<DateTime<Utc>>,
 }

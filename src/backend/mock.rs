@@ -116,14 +116,37 @@ impl ReviewBackend for MockBackend {
 
     async fn list_prs(&self, tab: PrTab) -> anyhow::Result<Vec<PrListItem>> {
         let guard = self.state.read().await;
-        let mut items: Vec<PrListItem> = guard
-            .prs
-            .iter()
-            .filter(|rec| rec.tabs.contains(&tab))
-            .map(to_pr_list_item)
-            .collect();
+        let mut items: Vec<PrListItem> = if tab == PrTab::Active {
+            guard
+                .prs
+                .iter()
+                .filter(|rec| is_in_active_tab(rec))
+                .map(to_pr_list_item)
+                .collect()
+        } else {
+            guard
+                .prs
+                .iter()
+                .filter(|rec| rec.tabs.contains(&tab))
+                .map(to_pr_list_item)
+                .collect()
+        };
 
-        if tab == PrTab::Reviewed {
+        if tab == PrTab::Active {
+            items.sort_by_key(|a| {
+                let rank = match a.state {
+                    crate::domain::PrReviewState::Reviewing => 0u8,
+                    crate::domain::PrReviewState::Pending => 1,
+                    crate::domain::PrReviewState::Reviewed => 2,
+                    crate::domain::PrReviewState::Ready => 3,
+                };
+                (
+                    rank,
+                    a.queue_position.unwrap_or(usize::MAX),
+                    std::cmp::Reverse(a.reviewed_at),
+                )
+            });
+        } else if tab == PrTab::Reviewed {
             items.sort_by_key(|a| std::cmp::Reverse(a.reviewed_at));
         }
         Ok(items)
@@ -133,7 +156,11 @@ impl ReviewBackend for MockBackend {
         let guard = self.state.read().await;
         let mut counts = HashMap::new();
         for tab in PrTab::ALL {
-            let count = guard.prs.iter().filter(|r| r.tabs.contains(&tab)).count();
+            let count = if tab == PrTab::Active {
+                guard.prs.iter().filter(|r| is_in_active_tab(r)).count()
+            } else {
+                guard.prs.iter().filter(|r| r.tabs.contains(&tab)).count()
+            };
             counts.insert(tab, count);
         }
         Ok(counts)
@@ -342,6 +369,29 @@ impl ReviewBackend for MockBackend {
             .iter()
             .find(|r| PrKey::from_metadata(&r.metadata) == *pr_key)
             .and_then(|r| r.review.clone()))
+    }
+
+    async fn mark_review_viewed(&self, pr_key: &PrKey) -> anyhow::Result<()> {
+        let changed = {
+            let mut guard = self.state.write().await;
+            if let Some(rec) = guard
+                .prs
+                .iter_mut()
+                .find(|r| PrKey::from_metadata(&r.metadata) == *pr_key)
+                && let Some(ref mut review) = rec.review
+                && review.viewed_at.is_none()
+            {
+                review.viewed_at = Some(Utc::now());
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.emit(BackendEvent::PrListChanged);
+            self.emit(BackendEvent::ReviewResultUpdated(pr_key.clone()));
+        }
+        Ok(())
     }
 
     async fn post_comment(
@@ -878,6 +928,7 @@ async fn run_mock_pipeline(
                 usage_session_id: Some(1),
                 critic_ran: config.critic_enabled,
                 reviewed_at: Utc::now(),
+                viewed_at: None,
             });
             rec.state = crate::domain::PrReviewState::Reviewed;
             rec.tabs.insert(PrTab::Reviewed);
@@ -921,21 +972,35 @@ fn compute_worker_status(state: &MockState) -> WorkerPoolStatus {
     }
 }
 
+fn is_in_active_tab(rec: &MockPrRecord) -> bool {
+    matches!(
+        rec.state,
+        crate::domain::PrReviewState::Reviewing | crate::domain::PrReviewState::Pending
+    ) || (rec.state == crate::domain::PrReviewState::Reviewed
+        && rec.review.as_ref().is_some_and(|r| r.viewed_at.is_none()))
+}
+
 fn to_pr_list_item(rec: &MockPrRecord) -> PrListItem {
-    let (comment_count, posted_count, reviewed_at) = if let Some(ref rev) = rec.review {
-        let active: Vec<&ReviewComment> = if rev.critic_ran {
-            rev.critiqued_comments
-                .iter()
-                .filter(|c| c.status != Some(ReviewCommentStatus::Rejected))
-                .collect()
+    let (comment_count, posted_count, reviewed_at, viewed_at) =
+        if let Some(ref rev) = rec.review {
+            let active: Vec<&ReviewComment> = if rev.critic_ran {
+                rev.critiqued_comments
+                    .iter()
+                    .filter(|c| c.status != Some(ReviewCommentStatus::Rejected))
+                    .collect()
+            } else {
+                rev.raw_comments.iter().collect()
+            };
+            let posted = active.iter().filter(|c| c.posted).count();
+            (
+                Some(active.len()),
+                Some(posted),
+                Some(rev.reviewed_at),
+                rev.viewed_at,
+            )
         } else {
-            rev.raw_comments.iter().collect()
+            (None, None, None, None)
         };
-        let posted = active.iter().filter(|c| c.posted).count();
-        (Some(active.len()), Some(posted), Some(rev.reviewed_at))
-    } else {
-        (None, None, None)
-    };
 
     PrListItem {
         key: PrKey::from_metadata(&rec.metadata),
@@ -947,6 +1012,7 @@ fn to_pr_list_item(rec: &MockPrRecord) -> PrListItem {
         comment_count,
         posted_count,
         reviewed_at,
+        viewed_at,
     }
 }
 
@@ -1613,6 +1679,7 @@ fn build_rich_reviewed_pr(
         usage_session_id: Some(131),
         critic_ran: true,
         reviewed_at,
+        viewed_at: None,
     }
 }
 
@@ -1673,6 +1740,7 @@ fn build_second_reviewed_pr(
         usage_session_id: Some(127),
         critic_ran: true,
         reviewed_at,
+        viewed_at: Some(reviewed_at + ChronoDuration::minutes(15)),
     }
 }
 
@@ -1682,13 +1750,25 @@ mod tests {
     use crate::domain::PrReviewState;
 
     #[tokio::test]
-    async fn lists_all_four_tabs_and_counts() {
+    async fn lists_all_tabs_and_counts() {
         let backend = MockBackend::new();
         let counts = backend.tab_counts().await.unwrap();
+        // PR #142 (Reviewing), #140 (Pending), #131 (unviewed Reviewed)
+        assert_eq!(counts[&PrTab::Active], 3);
         assert_eq!(counts[&PrTab::Assigned], 3);
         assert_eq!(counts[&PrTab::Created], 2);
         assert_eq!(counts[&PrTab::All], 5);
         assert_eq!(counts[&PrTab::Reviewed], 2);
+
+        let active = backend.list_prs(PrTab::Active).await.unwrap();
+        let ids: Vec<&str> = active.iter().map(|i| i.metadata.id.as_str()).collect();
+        assert_eq!(ids, vec!["142", "140", "131"]);
+
+        // Marking PR #131 viewed removes it from Active
+        let pr131_key = active[2].key.clone();
+        backend.mark_review_viewed(&pr131_key).await.unwrap();
+        let counts_after = backend.tab_counts().await.unwrap();
+        assert_eq!(counts_after[&PrTab::Active], 2);
     }
 
     #[tokio::test]

@@ -133,6 +133,7 @@ impl Database {
         let usage_json = serde_json::to_string(&review.usage)?;
         let critic_ran = i64::from(review.critic_ran);
         let reviewed_at = review.reviewed_at.timestamp_millis();
+        let viewed_at = review.viewed_at.map(|dt| dt.timestamp_millis());
 
         let guard = self.conn.lock().expect("database mutex poisoned");
         let stmt = prepare(
@@ -141,8 +142,8 @@ impl Database {
                 host_type, repository_name, pr_id, pr_metadata_json, commit_sha,
                 diff_files_json, phase_progress_json, raw_comments_json,
                 critiqued_comments_json, dismissed_ids_json, usage_json,
-                usage_session_id, critic_ran, reviewed_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                usage_session_id, critic_ran, reviewed_at, viewed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         )?;
 
         bind_text(guard.0, stmt.0, 1, host_str)?;
@@ -159,6 +160,7 @@ impl Database {
         bind_opt_i64(guard.0, stmt.0, 12, review.usage_session_id)?;
         bind_i64(guard.0, stmt.0, 13, critic_ran)?;
         bind_i64(guard.0, stmt.0, 14, reviewed_at)?;
+        bind_opt_i64(guard.0, stmt.0, 15, viewed_at)?;
 
         step_done(guard.0, stmt.0)?;
         Ok(())
@@ -176,7 +178,7 @@ impl Database {
             "SELECT host_type, repository_name, pr_id, pr_metadata_json, commit_sha,
                     diff_files_json, phase_progress_json, raw_comments_json,
                     critiqued_comments_json, dismissed_ids_json, usage_json,
-                    usage_session_id, critic_ran, reviewed_at
+                    usage_session_id, critic_ran, reviewed_at, viewed_at
              FROM pr_reviews
              ORDER BY reviewed_at DESC",
         )?;
@@ -205,6 +207,56 @@ impl Database {
             });
         }
         Ok(col_i64(stmt.0, 0).max(0) as usize)
+    }
+
+    pub fn mark_pr_review_viewed(
+        &self,
+        key: &PrKey,
+        viewed_at: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let norm = PrKey::new(key.host_type, &key.repository_name, &key.pr_id);
+        let guard = self.conn.lock().expect("database mutex poisoned");
+        let stmt = prepare(
+            guard.0,
+            "UPDATE pr_reviews
+             SET viewed_at = ?1
+             WHERE host_type = ?2 AND repository_name = ?3 AND pr_id = ?4
+               AND viewed_at IS NULL",
+        )?;
+        bind_i64(guard.0, stmt.0, 1, viewed_at.timestamp_millis())?;
+        bind_text(guard.0, stmt.0, 2, encode_host_type(norm.host_type))?;
+        bind_text(guard.0, stmt.0, 3, &norm.repository_name)?;
+        bind_text(guard.0, stmt.0, 4, &norm.pr_id)?;
+        step_done(guard.0, stmt.0)?;
+        let changed = unsafe { sqlite3_changes(guard.0) };
+        Ok(changed > 0)
+    }
+
+    pub fn list_unviewed_pr_review_keys(&self) -> anyhow::Result<Vec<PrKey>> {
+        let guard = self.conn.lock().expect("database mutex poisoned");
+        let stmt = prepare(
+            guard.0,
+            "SELECT host_type, repository_name, pr_id
+             FROM pr_reviews
+             WHERE viewed_at IS NULL",
+        )?;
+        let mut keys = Vec::new();
+        loop {
+            let rc = unsafe { sqlite3_step(stmt.0) };
+            match rc {
+                SQLITE_ROW => {
+                    let host = decode_host_type(&col_text(stmt.0, 0));
+                    let repo = col_text(stmt.0, 1);
+                    let pr_id = col_text(stmt.0, 2);
+                    keys.push(PrKey::new(host, repo, pr_id));
+                }
+                SQLITE_DONE => break,
+                _ => anyhow::bail!("SQLite query failed: {}", unsafe {
+                    last_sqlite_error(guard.0)
+                }),
+            }
+        }
+        Ok(keys)
     }
 
     #[allow(dead_code)]
@@ -493,6 +545,7 @@ fn init_schema(db: *mut sqlite3) -> anyhow::Result<()> {
             usage_session_id INTEGER,
             critic_ran INTEGER NOT NULL,
             reviewed_at INTEGER NOT NULL,
+            viewed_at INTEGER,
             PRIMARY KEY (host_type, repository_name, pr_id)
         );
         CREATE INDEX IF NOT EXISTS idx_pr_reviews_reviewed_at ON pr_reviews(reviewed_at DESC);
@@ -520,7 +573,35 @@ fn init_schema(db: *mut sqlite3) -> anyhow::Result<()> {
             FOREIGN KEY(session_id) REFERENCES usage_sessions(id) ON DELETE CASCADE
         );
         CREATE INDEX IF NOT EXISTS idx_llm_usages_session_id ON llm_usages(session_id);",
-    )
+    )?;
+    ensure_pr_reviews_viewed_at_column(db)
+}
+
+fn ensure_pr_reviews_viewed_at_column(db: *mut sqlite3) -> anyhow::Result<()> {
+    let stmt = prepare(db, "PRAGMA table_info(pr_reviews);")?;
+    let mut has_viewed_at = false;
+    loop {
+        let rc = unsafe { sqlite3_step(stmt.0) };
+        match rc {
+            SQLITE_ROW => {
+                if col_text(stmt.0, 1) == "viewed_at" {
+                    has_viewed_at = true;
+                }
+            }
+            SQLITE_DONE => break,
+            _ => anyhow::bail!("SQLite PRAGMA table_info failed: {}", unsafe {
+                last_sqlite_error(db)
+            }),
+        }
+    }
+    if !has_viewed_at {
+        exec_sql(
+            db,
+            "ALTER TABLE pr_reviews ADD COLUMN viewed_at INTEGER;
+             UPDATE pr_reviews SET viewed_at = reviewed_at WHERE viewed_at IS NULL;",
+        )?;
+    }
+    Ok(())
 }
 
 fn get_pr_review_locked(db: *mut sqlite3, key: &PrKey) -> anyhow::Result<Option<PersistedPrReview>> {
@@ -530,7 +611,7 @@ fn get_pr_review_locked(db: *mut sqlite3, key: &PrKey) -> anyhow::Result<Option<
         "SELECT host_type, repository_name, pr_id, pr_metadata_json, commit_sha,
                 diff_files_json, phase_progress_json, raw_comments_json,
                 critiqued_comments_json, dismissed_ids_json, usage_json,
-                usage_session_id, critic_ran, reviewed_at
+                usage_session_id, critic_ran, reviewed_at, viewed_at
          FROM pr_reviews
          WHERE host_type = ?1 AND repository_name = ?2 AND pr_id = ?3",
     )?;
@@ -561,6 +642,7 @@ fn read_pr_review_row(stmt: *mut sqlite3_stmt) -> anyhow::Result<PersistedPrRevi
     let usage_session_id = col_opt_i64(stmt, 11);
     let critic_ran = col_i64(stmt, 12) != 0;
     let reviewed_at_ms = col_i64(stmt, 13);
+    let viewed_at = col_opt_i64(stmt, 14).and_then(|ms| Utc.timestamp_millis_opt(ms).single());
 
     let host_type = decode_host_type(&host_str);
     let metadata: PrMetadata = serde_json::from_str(&metadata_json)?;
@@ -588,6 +670,7 @@ fn read_pr_review_row(stmt: *mut sqlite3_stmt) -> anyhow::Result<PersistedPrRevi
         usage_session_id,
         critic_ran,
         reviewed_at,
+        viewed_at,
     })
 }
 
@@ -902,6 +985,7 @@ mod tests {
             usage_session_id: session_id,
             critic_ran: true,
             reviewed_at: Utc.timestamp_millis_opt(reviewed_at_ms).unwrap(),
+            viewed_at: None,
         }
     }
 
@@ -1009,5 +1093,137 @@ mod tests {
         // Reviewed PR stays Reviewed forever
         assert_eq!(summary.reviewed_pr_count, 1);
         assert!(db.get_pr_review(&rev_old.key).unwrap().is_some());
+    }
+
+    #[test]
+    fn viewed_at_roundtrip_mark_viewed_and_rereview_reset() {
+        let db = Database::open_in_memory().unwrap();
+        let rev = sample_review("301", None, 1_700_000_000_000);
+        db.save_pr_review(&rev).unwrap();
+
+        assert_eq!(db.list_unviewed_pr_review_keys().unwrap(), vec![rev.key.clone()]);
+        assert_eq!(db.get_pr_review(&rev.key).unwrap().unwrap().viewed_at, None);
+
+        let viewed_at = Utc.timestamp_millis_opt(1_700_000_500_000).unwrap();
+        assert!(db.mark_pr_review_viewed(&rev.key, viewed_at).unwrap());
+        assert!(!db.mark_pr_review_viewed(&rev.key, viewed_at).unwrap());
+        assert!(db.list_unviewed_pr_review_keys().unwrap().is_empty());
+        assert_eq!(
+            db.get_pr_review(&rev.key).unwrap().unwrap().viewed_at,
+            Some(viewed_at)
+        );
+
+        // Re-review saves with viewed_at = None again
+        let rev2 = sample_review("301", None, 1_700_001_000_000);
+        db.save_pr_review(&rev2).unwrap();
+        assert_eq!(db.list_unviewed_pr_review_keys().unwrap(), vec![rev.key.clone()]);
+        assert_eq!(db.get_pr_review(&rev.key).unwrap().unwrap().viewed_at, None);
+    }
+
+    #[test]
+    fn migrates_legacy_pr_reviews_table_and_backfills_viewed_at() {
+        let dir = std::env::temp_dir().join(format!(
+            "stitch_review_db_mig_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy.db");
+
+        // Create legacy 14-column table without viewed_at and insert one historical row.
+        {
+            let c_path = CString::new(db_path.to_string_lossy().as_ref()).unwrap();
+            let mut raw_conn: *mut sqlite3 = ptr::null_mut();
+            let rc = unsafe {
+                sqlite3_open_v2(
+                    c_path.as_ptr(),
+                    &mut raw_conn,
+                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+                    ptr::null(),
+                )
+            };
+            assert_eq!(rc, SQLITE_OK);
+            let conn = SqliteConn(raw_conn);
+            exec_sql(
+                conn.0,
+                "CREATE TABLE pr_reviews (
+                    host_type TEXT NOT NULL,
+                    repository_name TEXT NOT NULL,
+                    pr_id TEXT NOT NULL,
+                    pr_metadata_json TEXT NOT NULL,
+                    commit_sha TEXT NOT NULL,
+                    diff_files_json TEXT NOT NULL,
+                    phase_progress_json TEXT NOT NULL,
+                    raw_comments_json TEXT NOT NULL,
+                    critiqued_comments_json TEXT NOT NULL,
+                    dismissed_ids_json TEXT NOT NULL,
+                    usage_json TEXT NOT NULL,
+                    usage_session_id INTEGER,
+                    critic_ran INTEGER NOT NULL,
+                    reviewed_at INTEGER NOT NULL,
+                    PRIMARY KEY (host_type, repository_name, pr_id)
+                );",
+            )
+            .unwrap();
+
+            let rev = sample_review("401", None, 1_700_000_123_000);
+            let stmt = prepare(
+                conn.0,
+                "INSERT INTO pr_reviews (
+                    host_type, repository_name, pr_id, pr_metadata_json, commit_sha,
+                    diff_files_json, phase_progress_json, raw_comments_json,
+                    critiqued_comments_json, dismissed_ids_json, usage_json,
+                    usage_session_id, critic_ran, reviewed_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            )
+            .unwrap();
+            bind_text(conn.0, stmt.0, 1, "azure").unwrap();
+            bind_text(conn.0, stmt.0, 2, "my-repo").unwrap();
+            bind_text(conn.0, stmt.0, 3, "401").unwrap();
+            bind_text(conn.0, stmt.0, 4, &serde_json::to_string(&rev.metadata).unwrap()).unwrap();
+            bind_text(conn.0, stmt.0, 5, &rev.commit_sha).unwrap();
+            bind_text(conn.0, stmt.0, 6, &serde_json::to_string(&rev.diff_files).unwrap()).unwrap();
+            bind_text(
+                conn.0,
+                stmt.0,
+                7,
+                &serde_json::to_string(&rev.phase_progress).unwrap(),
+            )
+            .unwrap();
+            bind_text(
+                conn.0,
+                stmt.0,
+                8,
+                &serde_json::to_string(&rev.raw_comments).unwrap(),
+            )
+            .unwrap();
+            bind_text(
+                conn.0,
+                stmt.0,
+                9,
+                &serde_json::to_string(&rev.critiqued_comments).unwrap(),
+            )
+            .unwrap();
+            bind_text(
+                conn.0,
+                stmt.0,
+                10,
+                &serde_json::to_string(&rev.dismissed_ids).unwrap(),
+            )
+            .unwrap();
+            bind_text(conn.0, stmt.0, 11, &serde_json::to_string(&rev.usage).unwrap()).unwrap();
+            bind_opt_i64(conn.0, stmt.0, 12, rev.usage_session_id).unwrap();
+            bind_i64(conn.0, stmt.0, 13, 1).unwrap();
+            bind_i64(conn.0, stmt.0, 14, rev.reviewed_at.timestamp_millis()).unwrap();
+            step_done(conn.0, stmt.0).unwrap();
+        }
+
+        let db = Database::open(&db_path).unwrap();
+        let key = PrKey::new(PrHostType::Azure, "my-repo", "401");
+        let loaded = db.get_pr_review(&key).unwrap().unwrap();
+        assert_eq!(loaded.viewed_at, Some(loaded.reviewed_at));
+        assert!(db.list_unviewed_pr_review_keys().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

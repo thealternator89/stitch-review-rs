@@ -226,6 +226,8 @@ pub fn render_pr_row(
         .border_1()
         .border_color(if item.state == PrReviewState::Reviewing {
             color_blue()
+        } else if item.state == PrReviewState::Reviewed && item.viewed_at.is_none() {
+            color_green()
         } else {
             theme.border
         })

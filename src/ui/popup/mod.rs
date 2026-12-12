@@ -71,6 +71,7 @@ pub struct ToolboxPopupView {
     list_gen: u64,
     progress_gen: u64,
     models_gen: u64,
+    initial_tab_resolved: bool,
     has_been_active: bool,
     _subscriptions: Vec<Subscription>,
     _draft_subscriptions: Vec<Subscription>,
@@ -136,6 +137,7 @@ impl ToolboxPopupView {
             list_gen: 0,
             progress_gen: 0,
             models_gen: 0,
+            initial_tab_resolved: false,
             has_been_active: window.is_window_active(),
             _subscriptions: vec![search_sub, activation_sub, appearance_sub],
             _draft_subscriptions: Vec::new(),
@@ -296,19 +298,32 @@ impl ToolboxPopupView {
         self.list_gen = self.list_gen.wrapping_add(1);
         let req_gen = self.list_gen;
         let tab = self.active_tab;
+        let initial_tab_resolved = self.initial_tab_resolved;
         let backend = self.backend.clone();
         let entity = cx.entity().clone();
 
         window
             .spawn(cx, async move |cx| {
-                let (items, counts) =
-                    spawn_tokio(async move { tokio::join!(backend.list_prs(tab), backend.tab_counts()) })
-                        .await;
+                let (resolved_tab, items, counts) = spawn_tokio(async move {
+                    let counts = backend.tab_counts().await;
+                    let active_count = counts
+                        .as_ref()
+                        .ok()
+                        .and_then(|c| c.get(&PrTab::Active).copied())
+                        .unwrap_or(0);
+                    let resolved_tab =
+                        resolve_popup_tab(tab, active_count, initial_tab_resolved);
+                    let items = backend.list_prs(resolved_tab).await;
+                    (resolved_tab, items, counts)
+                })
+                .await;
                 let _ = cx.update(|_, cx| {
                     entity.update(cx, |this, cx| {
                         if this.list_gen != req_gen {
                             return;
                         }
+                        this.active_tab = resolved_tab;
+                        this.initial_tab_resolved = true;
                         if let Ok(list) = items {
                             this.items = list;
                         }
@@ -1068,6 +1083,7 @@ impl Render for ToolboxPopupView {
                                                             match res {
                                                                 Ok(_) => {
                                                                     this.active_tab = PrTab::All;
+                                                                    this.initial_tab_resolved = true;
                                                                     this.search_query.clear();
                                                                     this.search_input.update(
                                                                         cx,
@@ -1128,33 +1144,36 @@ impl Render for ToolboxPopupView {
                         ),
                 )
             })
-            // 4 Tabs
-            .child(
+            // Tabs (Active shown conditionally when non-empty)
+            .child({
+                let active_count = self.tab_counts.get(&PrTab::Active).copied().unwrap_or(0);
                 h_flex()
                     .w_full()
                     .px_3()
                     .pb_2()
                     .gap_1()
+                    .flex_wrap()
                     .border_b_1()
                     .border_color(theme.border)
-                    .children(PrTab::ALL.into_iter().map(|tab| {
+                    .children(visible_popup_tabs(active_count).into_iter().map(|tab| {
                         let count = self.tab_counts.get(&tab).copied().unwrap_or(0);
                         let active = self.active_tab == tab;
                         Button::new(gpui_kit::ElementId::Name(
                             format!("tab-{}", tab.label()).into(),
                         ))
-                        .small()
+                        .xsmall()
                         .when(active, |b| b.primary())
                         .when(!active, |b| b.ghost())
                         .label(format!("{} ({count})", tab.label()))
                         .on_click(cx.listener(move |this, _, window, cx| {
+                            this.initial_tab_resolved = true;
                             if this.active_tab != tab {
                                 this.active_tab = tab;
                                 this.reload_prs(window, cx);
                             }
                         }))
-                    })),
-            )
+                    }))
+            })
             // PR List
             .child(
                 div().flex_1().min_h_0().w_full().overflow_y_scrollbar().child(
@@ -1217,5 +1236,70 @@ impl Render for ToolboxPopupView {
                     ),
             )
             .into_any_element()
+    }
+}
+
+pub(crate) fn resolve_popup_tab(
+    current_tab: PrTab,
+    active_count: usize,
+    initial_tab_resolved: bool,
+) -> PrTab {
+    if !initial_tab_resolved {
+        if active_count > 0 {
+            return PrTab::Active;
+        }
+        return current_tab;
+    }
+    if current_tab == PrTab::Active && active_count == 0 {
+        PrTab::Assigned
+    } else {
+        current_tab
+    }
+}
+
+pub(crate) fn visible_popup_tabs(active_count: usize) -> Vec<PrTab> {
+    PrTab::ALL
+        .into_iter()
+        .filter(|tab| *tab != PrTab::Active || active_count > 0)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_popup_tab_selects_active_on_open_and_falls_back_when_empty() {
+        // Initial open with active items -> selects Active
+        assert_eq!(resolve_popup_tab(PrTab::Assigned, 2, false), PrTab::Active);
+        // Initial open with no active items -> stays on Assigned
+        assert_eq!(
+            resolve_popup_tab(PrTab::Assigned, 0, false),
+            PrTab::Assigned
+        );
+        // User already chose another tab -> keeps it even when active_count > 0
+        assert_eq!(resolve_popup_tab(PrTab::Created, 3, true), PrTab::Created);
+        // Active tab becomes empty -> falls back to Assigned
+        assert_eq!(resolve_popup_tab(PrTab::Active, 0, true), PrTab::Assigned);
+        // Active tab remains non-empty -> stays on Active
+        assert_eq!(resolve_popup_tab(PrTab::Active, 1, true), PrTab::Active);
+    }
+
+    #[test]
+    fn visible_popup_tabs_hides_active_when_empty() {
+        assert_eq!(
+            visible_popup_tabs(0),
+            vec![PrTab::Assigned, PrTab::Created, PrTab::All, PrTab::Reviewed]
+        );
+        assert_eq!(
+            visible_popup_tabs(2),
+            vec![
+                PrTab::Active,
+                PrTab::Assigned,
+                PrTab::Created,
+                PrTab::All,
+                PrTab::Reviewed,
+            ]
+        );
     }
 }
