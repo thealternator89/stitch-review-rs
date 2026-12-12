@@ -5,13 +5,14 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Icon, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Focusable as _, InteractiveElement as _, ParentElement as _,
     Styled as _, Window, div, px,
 };
 
-use crate::domain::{ReviewComment, ReviewCommentStatus};
+use crate::domain::{PrMetadata, ReviewComment, ReviewCommentStatus};
 use crate::ui::components::comment_card::format_file_line;
 use crate::ui::settings_window::SettingsTab;
 use crate::ui::theme::{color_amber, color_blue, color_blue_surface};
@@ -181,6 +182,132 @@ pub fn open_dirty_repo_dialog(raw_error: String, window: &mut Window, cx: &mut A
                             .on_click(|_, window, cx| {
                                 window.close_dialog(cx);
                             }),
+                    ),
+            )
+    });
+}
+
+/// Opens a confirmation dialog discouraging opening stale review results.
+#[allow(clippy::type_complexity)]
+pub fn open_stale_review_dialog(
+    pr: PrMetadata,
+    reviewed_commit_sha: Option<String>,
+    on_open_anyway: Rc<dyn Fn(&mut Window, &mut App)>,
+    on_rereview: Rc<dyn Fn(&mut Window, &mut App)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let dialog_width = (window.viewport_size().width - px(32.))
+        .min(px(460.))
+        .max(px(340.));
+
+    let rev_short: Option<String> = reviewed_commit_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(8).collect());
+    let latest_short: Option<String> = pr
+        .head_commit_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(8).collect());
+
+    window.open_dialog(cx, move |dialog, _window, cx| {
+        let theme = cx.theme();
+        let on_open_anyway = on_open_anyway.clone();
+        let on_rereview = on_rereview.clone();
+
+        dialog
+            .w(dialog_width)
+            .overlay_closable(true)
+            .close_button(true)
+            .title("Review Output Is Stale")
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_start()
+                            .child(
+                                Icon::new(LucideIcon::TriangleAlert)
+                                    .small()
+                                    .text_color(color_amber()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(theme.foreground)
+                                    .child(format!(
+                                        "New commits were pushed to PR #{} since this review ran. Its comments and line numbers are likely outdated or wrong.",
+                                        pr.id
+                                    )),
+                            ),
+                    )
+                    .when(rev_short.is_some() || latest_short.is_some(), |el| {
+                        el.child(
+                            v_flex()
+                                .w_full()
+                                .p_2p5()
+                                .gap_1()
+                                .rounded(theme.radius)
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.secondary)
+                                .text_xs()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_color(theme.muted_foreground)
+                                .when_some(rev_short.clone(), |box_el, sha| {
+                                    box_el.child(format!("Reviewed commit:  {sha}"))
+                                })
+                                .when_some(latest_short.clone(), |box_el, sha| {
+                                    box_el.child(format!("Latest PR commit: {sha}"))
+                                }),
+                        )
+                    }),
+            )
+            .footer(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        Button::new("stale-dialog-open-anyway")
+                            .ghost()
+                            .small()
+                            .label("Open Anyway")
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                on_open_anyway(window, cx);
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("stale-dialog-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(|_, window, cx| {
+                                        window.close_dialog(cx);
+                                    }),
+                            )
+                            .child(
+                                Button::new("stale-dialog-rereview")
+                                    .primary()
+                                    .small()
+                                    .icon(Icon::new(LucideIcon::RotateCcw).xsmall())
+                                    .label("Re-review")
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        on_rereview(window, cx);
+                                    }),
+                            ),
                     ),
             )
     });

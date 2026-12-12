@@ -22,7 +22,7 @@ pub struct PrRowCallbacks {
     pub on_configure: Rc<dyn Fn(PrMetadata, bool, &mut Window, &mut App)>,
     pub on_cancel: Rc<dyn Fn(PrKey, &mut Window, &mut App)>,
     pub on_view_progress: Rc<dyn Fn(PrKey, &mut Window, &mut App)>,
-    pub on_open_results: Rc<dyn Fn(PrKey, &mut Window, &mut App)>,
+    pub on_open_results: Rc<dyn Fn(PrListItem, &mut Window, &mut App)>,
     pub on_dismiss_error: Rc<dyn Fn(PrKey, &mut Window, &mut App)>,
     pub on_show_dirty_dialog: Rc<dyn Fn(String, &mut Window, &mut App)>,
 }
@@ -78,15 +78,50 @@ pub fn render_pr_row(
                 (Some(c), _) => format!("{c} comment{}", if c == 1 { "" } else { "s" }),
                 _ => "Reviewed".to_string(),
             };
-            div()
-                .px_2()
-                .py_0p5()
-                .rounded(px(999.))
-                .bg(color_green_surface())
-                .text_xs()
-                .text_color(color_green())
-                .child(label)
-                .into_any_element()
+            if item.is_stale {
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(999.))
+                            .bg(theme.secondary)
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(label),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(999.))
+                            .bg(color_amber_surface())
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(color_amber())
+                            .child(
+                                Icon::new(LucideIcon::TriangleAlert)
+                                    .xsmall()
+                                    .text_color(color_amber()),
+                            )
+                            .child("Stale"),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(999.))
+                    .bg(color_green_surface())
+                    .text_xs()
+                    .text_color(color_green())
+                    .child(label)
+                    .into_any_element()
+            }
         }
     };
 
@@ -174,48 +209,107 @@ pub fn render_pr_row(
             let on_open = callbacks.on_open_results.clone();
             let pr_cfg = pr.clone();
             let pr_rerev = pr.clone();
-            let k_open = key.clone();
-            h_flex()
-                .gap_1()
-                .items_center()
-                .child(
-                    Button::new(ElementId::Name(format!("cfg-re-{}", pr.id).into()))
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::new(LucideIcon::SlidersHorizontal).xsmall())
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            on_cfg(pr_cfg.clone(), true, window, cx);
-                        }),
-                )
-                .child(
-                    Button::new(ElementId::Name(format!("rerev-{}", pr.id).into()))
-                        .ghost()
-                        .xsmall()
-                        .label("Re-review")
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            on_rerev(pr_rerev.clone(), window, cx);
-                        }),
-                )
-                .child(
-                    Button::new(ElementId::Name(format!("open-{}", pr.id).into()))
-                        .primary()
-                        .xsmall()
-                        .label("Open Results")
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            on_open(k_open.clone(), window, cx);
-                        }),
-                )
-                .into_any_element()
+            let item_open = item.clone();
+            if item.is_stale {
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Button::new(ElementId::Name(format!("cfg-re-{}", pr.id).into()))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(LucideIcon::SlidersHorizontal).xsmall())
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_cfg(pr_cfg.clone(), true, window, cx);
+                            }),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("open-{}", pr.id).into()))
+                            .ghost()
+                            .xsmall()
+                            .label("Open Stale")
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_open(item_open.clone(), window, cx);
+                            }),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("rerev-{}", pr.id).into()))
+                            .primary()
+                            .xsmall()
+                            .label("Re-review")
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_rerev(pr_rerev.clone(), window, cx);
+                            }),
+                    )
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Button::new(ElementId::Name(format!("cfg-re-{}", pr.id).into()))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(LucideIcon::SlidersHorizontal).xsmall())
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_cfg(pr_cfg.clone(), true, window, cx);
+                            }),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("rerev-{}", pr.id).into()))
+                            .ghost()
+                            .xsmall()
+                            .label("Re-review")
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_rerev(pr_rerev.clone(), window, cx);
+                            }),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("open-{}", pr.id).into()))
+                            .primary()
+                            .xsmall()
+                            .label("Open Results")
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_open(item_open.clone(), window, cx);
+                            }),
+                    )
+                    .into_any_element()
+            }
         }
     };
 
     let row_click_state = item.state;
     let row_click_key = key.clone();
+    let row_click_item = item.clone();
     let on_view_prog = callbacks.on_view_progress.clone();
     let on_open_res = callbacks.on_open_results.clone();
+
+    let stale_notice = (item.state == PrReviewState::Reviewed && item.is_stale).then(|| {
+        let rev_short: Option<String> = item
+            .reviewed_commit_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(8).collect());
+        let latest_short: Option<String> = pr
+            .head_commit_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(8).collect());
+        match (rev_short, latest_short) {
+            (Some(r), Some(l)) => {
+                format!("New commits pushed ({r} -> {l}) · Re-review recommended")
+            }
+            _ => "New commits pushed since last review · Re-review recommended".to_string(),
+        }
+    });
 
     let mut card = v_flex()
         .id(ElementId::Name(row_id.into()))
@@ -226,6 +320,8 @@ pub fn render_pr_row(
         .border_1()
         .border_color(if item.state == PrReviewState::Reviewing {
             color_blue()
+        } else if item.state == PrReviewState::Reviewed && item.is_stale {
+            color_amber()
         } else if item.state == PrReviewState::Reviewed && item.viewed_at.is_none() {
             color_green()
         } else {
@@ -243,7 +339,7 @@ pub fn render_pr_row(
                     if row_click_state == PrReviewState::Reviewing {
                         on_view_prog(row_click_key.clone(), window, cx);
                     } else if row_click_state == PrReviewState::Reviewed {
-                        on_open_res(row_click_key.clone(), window, cx);
+                        on_open_res(row_click_item.clone(), window, cx);
                     }
                 })
             },
@@ -290,6 +386,16 @@ pub fn render_pr_row(
                 .truncate()
                 .child(pr.title.clone()),
         )
+        // Optional stale notice
+        .when_some(stale_notice, |el, notice| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(color_amber())
+                    .truncate()
+                    .child(notice),
+            )
+        })
         // Optional live status snippet
         .when_some(item.active_status_snippet.clone(), |el, snippet| {
             el.child(

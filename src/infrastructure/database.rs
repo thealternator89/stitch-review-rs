@@ -955,6 +955,8 @@ mod tests {
                 repository_id: None,
                 host_type: PrHostType::Azure,
                 url: None,
+                head_commit_sha: None,
+                merge_commit_sha: None,
             },
             commit_sha: "abc1234".into(),
             diff_files: vec![PrDiffFile {

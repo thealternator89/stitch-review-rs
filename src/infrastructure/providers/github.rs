@@ -722,6 +722,8 @@ fn parse_search_issue_pr(item: &Value) -> Option<PrMetadata> {
         repository_id: Some(format!("{owner}/{repo}")),
         host_type: PrHostType::GitHub,
         url: html_url.map(ToString::to_string),
+        head_commit_sha: None,
+        merge_commit_sha: None,
     })
 }
 
@@ -767,6 +769,18 @@ fn parse_pull_details(item: &Value, owner: &str, repo: &str) -> PrMetadata {
         url: item
             .get("html_url")
             .and_then(|v| v.as_str())
+            .map(ToString::to_string),
+        head_commit_sha: item
+            .pointer("/head/sha")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        merge_commit_sha: item
+            .get("merge_commit_sha")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(ToString::to_string),
     }
 }
@@ -839,5 +853,22 @@ mod tests {
         assert_eq!(threads[0].comments.len(), 2);
         assert_eq!(threads[1].comment_type, ReviewCommentType::General);
         assert_eq!(threads[1].comments.len(), 1);
+    }
+
+    #[test]
+    fn parse_pull_details_extracts_head_and_merge_commit_shas() {
+        let item = json!({
+            "number": 42,
+            "title": "Fix auth",
+            "body": "Desc",
+            "head": { "ref": "fix/auth", "sha": "  gh_head_abc  " },
+            "base": { "ref": "main" },
+            "merge_commit_sha": "gh_merge_def",
+            "user": { "login": "alice" },
+            "html_url": "https://github.com/octocat/hello-world/pull/42"
+        });
+        let meta = parse_pull_details(&item, "octocat", "hello-world");
+        assert_eq!(meta.head_commit_sha.as_deref(), Some("gh_head_abc"));
+        assert_eq!(meta.merge_commit_sha.as_deref(), Some("gh_merge_def"));
     }
 }

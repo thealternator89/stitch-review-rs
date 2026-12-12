@@ -14,8 +14,8 @@ use crate::domain::{
     PhaseRunStatus, PhaseUsage, PrDiffFile, PrDiffStatus, PrErrorInfo, PrHostType, PrKey,
     PrListItem, PrMetadata, PrReviewerSettingsConfig, PrTab, ReviewComment, ReviewCommentStatus,
     ReviewCommentType, ReviewJobConfig, ReviewPersona, ReviewPhase, ReviewProgressSnapshot,
-    SecretUpdates, UsageTelemetrySummary, WorktreeCheckResult, WorktreeCleanResult, parse_any_pr_url,
-    resolve_billing_multiplier, system_cpu_count,
+    SecretUpdates, UsageTelemetrySummary, WorktreeCheckResult, WorktreeCleanResult,
+    is_review_stale, parse_any_pr_url, resolve_billing_multiplier, system_cpu_count,
 };
 use crate::infrastructure::runtime::runtime;
 
@@ -168,6 +168,14 @@ impl ReviewBackend for MockBackend {
 
     async fn refresh_prs(&self) -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_millis(250)).await;
+        {
+            let mut guard = self.state.write().await;
+            if let Some(rec) = guard.prs.iter_mut().find(|r| r.metadata.id == "131")
+                && rec.metadata.head_commit_sha.as_deref() == Some("7c31d90a")
+            {
+                rec.metadata.head_commit_sha = Some("b4e92f1c".into());
+            }
+        }
         self.emit(BackendEvent::PrListChanged);
         Ok(())
     }
@@ -203,6 +211,8 @@ impl ReviewBackend for MockBackend {
                 repository_id: Some(format!("repo-{}", parsed.repo_name)),
                 host_type,
                 url: Some(url.trim().to_string()),
+                head_commit_sha: Some("c8d3012a".to_string()),
+                merge_commit_sha: None,
             },
             tabs: [PrTab::All].into_iter().collect(),
             state: crate::domain::PrReviewState::Ready,
@@ -915,10 +925,15 @@ async fn run_mock_pipeline(
                 }]),
             };
 
+            let commit_sha = rec
+                .metadata
+                .head_commit_sha
+                .clone()
+                .unwrap_or_else(|| "e4f91a2b".to_string());
             rec.review = Some(PersistedPrReview {
                 key: key.clone(),
                 metadata: rec.metadata.clone(),
-                commit_sha: "e4f91a2b".to_string(),
+                commit_sha,
                 diff_files: sample_diff_files(),
                 phase_progress,
                 raw_comments,
@@ -981,7 +996,7 @@ fn is_in_active_tab(rec: &MockPrRecord) -> bool {
 }
 
 fn to_pr_list_item(rec: &MockPrRecord) -> PrListItem {
-    let (comment_count, posted_count, reviewed_at, viewed_at) =
+    let (comment_count, posted_count, reviewed_at, viewed_at, reviewed_commit_sha, is_stale) =
         if let Some(ref rev) = rec.review {
             let active: Vec<&ReviewComment> = if rev.critic_ran {
                 rev.critiqued_comments
@@ -992,14 +1007,18 @@ fn to_pr_list_item(rec: &MockPrRecord) -> PrListItem {
                 rev.raw_comments.iter().collect()
             };
             let posted = active.iter().filter(|c| c.posted).count();
+            let stale = rec.state == crate::domain::PrReviewState::Reviewed
+                && is_review_stale(&rev.commit_sha, &rec.metadata);
             (
                 Some(active.len()),
                 Some(posted),
                 Some(rev.reviewed_at),
                 rev.viewed_at,
+                Some(rev.commit_sha.clone()),
+                stale,
             )
         } else {
-            (None, None, None, None)
+            (None, None, None, None, None, false)
         };
 
     PrListItem {
@@ -1013,6 +1032,8 @@ fn to_pr_list_item(rec: &MockPrRecord) -> PrListItem {
         posted_count,
         reviewed_at,
         viewed_at,
+        reviewed_commit_sha,
+        is_stale,
     }
 }
 
@@ -1253,6 +1274,8 @@ fn build_initial_mock_state() -> MockState {
         repository_id: Some("repo-1".into()),
         host_type: PrHostType::Azure,
         url: Some("https://dev.azure.com/acme-engineering/platform/_git/my-repo/pullrequest/142".into()),
+        head_commit_sha: Some("8a41f0c".into()),
+        merge_commit_sha: None,
     };
     let pr_142_progress = ReviewProgressSnapshot {
         pr_key: PrKey::from_metadata(&pr_142_meta),
@@ -1314,6 +1337,8 @@ fn build_initial_mock_state() -> MockState {
         repository_id: Some("repo-1".into()),
         host_type: PrHostType::Azure,
         url: Some("https://dev.azure.com/acme-engineering/platform/_git/my-repo/pullrequest/140".into()),
+        head_commit_sha: Some("51d2e8a".into()),
+        merge_commit_sha: None,
     };
 
     // Sample PR #139 (Ready)
@@ -1329,6 +1354,8 @@ fn build_initial_mock_state() -> MockState {
         repository_id: Some("repo-1".into()),
         host_type: PrHostType::Azure,
         url: Some("https://dev.azure.com/acme-engineering/platform/_git/my-repo/pullrequest/139".into()),
+        head_commit_sha: Some("9b3c410".into()),
+        merge_commit_sha: None,
     };
 
     // Sample PR #138 (Ready + orthogonal error strip, unmapped repo path)
@@ -1344,6 +1371,8 @@ fn build_initial_mock_state() -> MockState {
         repository_id: Some("repo-2".into()),
         host_type: PrHostType::Azure,
         url: Some("https://dev.azure.com/acme-engineering/platform/_git/payments-svc/pullrequest/138".into()),
+        head_commit_sha: Some("2f7a6d1".into()),
+        merge_commit_sha: None,
     };
 
     // Sample PR #131 (Reviewed — rich multi-badge comments & rejected comments)
@@ -1359,6 +1388,8 @@ fn build_initial_mock_state() -> MockState {
         repository_id: Some("repo-3".into()),
         host_type: PrHostType::Azure,
         url: Some("https://dev.azure.com/acme-engineering/platform/_git/api-core/pullrequest/131".into()),
+        head_commit_sha: Some("7c31d90a".into()),
+        merge_commit_sha: None,
     };
     let pr_131_review = build_rich_reviewed_pr(&pr_131_meta, now - ChronoDuration::minutes(24));
 
@@ -1375,6 +1406,8 @@ fn build_initial_mock_state() -> MockState {
         repository_id: Some("repo-4".into()),
         host_type: PrHostType::GitHub,
         url: Some("https://github.com/acme/auth-gateway/pull/127".into()),
+        head_commit_sha: None,
+        merge_commit_sha: None,
     };
     let pr_127_review = build_second_reviewed_pr(&pr_127_meta, now - ChronoDuration::hours(5));
 
@@ -1943,5 +1976,62 @@ mod tests {
             .unwrap();
         assert!(line_comment.code_lines.as_ref().is_some_and(|l| !l.is_empty()));
         assert!(line_comment.target_line_length().is_some());
+    }
+
+    #[tokio::test]
+    async fn refresh_prs_marks_pr131_stale_and_rereview_clears_staleness() {
+        let backend = MockBackend::new();
+        let before = backend
+            .list_prs(PrTab::Reviewed)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.metadata.id == "131")
+            .unwrap();
+        assert!(!before.is_stale);
+        assert_eq!(before.reviewed_commit_sha.as_deref(), Some("7c31d90a"));
+
+        backend.refresh_prs().await.unwrap();
+
+        let stale = backend
+            .list_prs(PrTab::Reviewed)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.metadata.id == "131")
+            .unwrap();
+        assert!(stale.is_stale);
+        assert_eq!(stale.metadata.head_commit_sha.as_deref(), Some("b4e92f1c"));
+
+        backend
+            .enqueue_review(
+                stale.metadata.clone(),
+                ReviewJobConfig {
+                    repo_path: PathBuf::from("/tmp/api-core"),
+                    enabled_phase_ids: vec!["010-definition-of-done.md".into()],
+                    model_override: "auto".into(),
+                    persona_name: "None".into(),
+                    per_pr_parallelism: 1,
+                    critic_enabled: false,
+                    custom_instructions: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+
+        let after_rereview = backend
+            .list_prs(PrTab::Reviewed)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.metadata.id == "131")
+            .unwrap();
+        assert!(!after_rereview.is_stale);
+        assert_eq!(
+            after_rereview.reviewed_commit_sha.as_deref(),
+            Some("b4e92f1c")
+        );
     }
 }

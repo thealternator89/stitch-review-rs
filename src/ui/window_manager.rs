@@ -305,6 +305,11 @@ impl WindowManager {
         }
     }
 
+    pub fn has_review_window(pr_key: &PrKey, cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .is_some_and(|wm| wm.review_windows.contains_key(pr_key))
+    }
+
     pub fn open_review_window(pr_key: PrKey, cx: &mut App) {
         if let Some(backend) = cx.try_global::<Self>().map(|wm| wm.backend.clone()) {
             let key_for_viewed = pr_key.clone();

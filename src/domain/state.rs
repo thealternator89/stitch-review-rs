@@ -75,6 +75,39 @@ pub struct PrListItem {
     pub reviewed_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub viewed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub reviewed_commit_sha: Option<String>,
+    #[serde(default)]
+    pub is_stale: bool,
+}
+
+/// Returns `true` when the remote PR's latest commit no longer matches `reviewed_commit_sha`.
+pub fn is_review_stale(reviewed_commit_sha: &str, remote_pr: &PrMetadata) -> bool {
+    let reviewed = reviewed_commit_sha.trim();
+    if reviewed.is_empty() {
+        return false;
+    }
+    let Some(latest_head) = remote_pr
+        .head_commit_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    if reviewed.eq_ignore_ascii_case(latest_head) {
+        return false;
+    }
+    if let Some(latest_merge) = remote_pr
+        .merge_commit_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && reviewed.eq_ignore_ascii_case(latest_merge)
+    {
+        return false;
+    }
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,4 +139,56 @@ pub struct PersistedPrReview {
     pub reviewed_at: DateTime<Utc>,
     #[serde(default)]
     pub viewed_at: Option<DateTime<Utc>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pr_with_shas(head: Option<&str>, merge: Option<&str>) -> PrMetadata {
+        PrMetadata {
+            id: "42".into(),
+            head_commit_sha: head.map(ToString::to_string),
+            merge_commit_sha: merge.map(ToString::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn is_review_stale_handles_exact_case_insensitive_mismatch_legacy_and_missing() {
+        // Exact match on head SHA -> not stale
+        assert!(!is_review_stale(
+            "abc1234",
+            &pr_with_shas(Some("abc1234"), Some("mer999"))
+        ));
+
+        // Case-insensitive match with whitespace -> not stale
+        assert!(!is_review_stale(
+            "  ABC1234 ",
+            &pr_with_shas(Some("abc1234"), None)
+        ));
+
+        // Head SHA changed -> stale
+        assert!(is_review_stale(
+            "abc1234",
+            &pr_with_shas(Some("def5678"), Some("mer999"))
+        ));
+
+        // Legacy merge SHA match -> not stale
+        assert!(!is_review_stale(
+            "mer999",
+            &pr_with_shas(Some("def5678"), Some("MER999"))
+        ));
+
+        // Target branch advances (merge SHA changes), head SHA still matches -> not stale
+        assert!(!is_review_stale(
+            "abc1234",
+            &pr_with_shas(Some("abc1234"), Some("newmerge"))
+        ));
+
+        // Missing or empty SHAs -> not stale
+        assert!(!is_review_stale("", &pr_with_shas(Some("abc1234"), None)));
+        assert!(!is_review_stale("abc1234", &pr_with_shas(None, Some("mer999"))));
+        assert!(!is_review_stale("abc1234", &pr_with_shas(Some("  "), None)));
+    }
 }

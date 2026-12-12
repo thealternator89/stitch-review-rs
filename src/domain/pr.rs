@@ -193,6 +193,10 @@ pub struct PrMetadata {
     pub repository_id: Option<String>,
     pub host_type: PrHostType,
     pub url: Option<String>,
+    #[serde(default)]
+    pub head_commit_sha: Option<String>,
+    #[serde(default)]
+    pub merge_commit_sha: Option<String>,
 }
 
 /// Author key used for remembering author -> persona mappings.

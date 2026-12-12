@@ -224,6 +224,19 @@ impl AzureDevOpsClient {
                 .map(ToString::to_string)
         };
 
+        let head_commit_sha = item
+            .pointer("/lastMergeSourceCommit/commitId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let merge_commit_sha = item
+            .pointer("/lastMergeCommit/commitId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
         PrMetadata {
             id,
             title,
@@ -236,6 +249,8 @@ impl AzureDevOpsClient {
             repository_id,
             host_type: PrHostType::Azure,
             url,
+            head_commit_sha,
+            merge_commit_sha,
         }
     }
 }
@@ -1010,5 +1025,24 @@ mod tests {
         assert_eq!(threads[0].file.as_deref(), Some("src/main.rs"));
         assert_eq!(threads[0].comments.len(), 1);
         assert_eq!(threads[0].comments[0].content, "Fix this");
+    }
+
+    #[test]
+    fn parse_pr_metadata_extracts_head_and_merge_commit_shas() {
+        let client = AzureDevOpsClient::new("myorg".into(), "myproj".into(), "pat".into()).unwrap();
+        let item = json!({
+            "pullRequestId": 142,
+            "title": "Fix race",
+            "description": "Details",
+            "sourceRefName": "refs/heads/fix/race",
+            "targetRefName": "refs/heads/main",
+            "createdBy": { "displayName": "Alice", "uniqueName": "alice@acme.dev" },
+            "repository": { "id": "repo-1", "name": "my-repo", "project": { "name": "myproj" } },
+            "lastMergeSourceCommit": { "commitId": "  head1234  " },
+            "lastMergeCommit": { "commitId": "merge5678" }
+        });
+        let meta = client.parse_pr_metadata(&item, "https://dev.azure.com/myorg", "myproj");
+        assert_eq!(meta.head_commit_sha.as_deref(), Some("head1234"));
+        assert_eq!(meta.merge_commit_sha.as_deref(), Some("merge5678"));
     }
 }

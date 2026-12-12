@@ -47,6 +47,8 @@ pub struct ReviewResultsWindow {
     review: Option<PersistedPrReview>,
     live_state: PrReviewState,
     live_snippet: Option<String>,
+    is_stale: bool,
+    latest_commit_sha: Option<String>,
     mode: CommentsMode,
     collapsed_comments: HashSet<String>,
     expanded_rejected: HashSet<String>,
@@ -91,6 +93,8 @@ impl ReviewResultsWindow {
             review: None,
             live_state: PrReviewState::Reviewed,
             live_snippet: None,
+            is_stale: false,
+            latest_commit_sha: None,
             mode: CommentsMode::Critiqued,
             collapsed_comments: HashSet::new(),
             expanded_rejected: HashSet::new(),
@@ -102,6 +106,7 @@ impl ReviewResultsWindow {
             _subscriptions: vec![appearance_sub, activation_sub],
         };
         view.reload_review(window, cx);
+        view.refresh_live_status(window, cx);
         view.listen_to_events(window, cx);
         view
     }
@@ -120,8 +125,11 @@ impl ReviewResultsWindow {
                             {
                                 this.live_state = PrReviewState::Reviewed;
                                 this.live_snippet = None;
+                                this.is_stale = false;
+                                this.latest_commit_sha = None;
                                 this.rereview_error = None;
                                 this.reload_review(window, cx);
+                                this.refresh_live_status(window, cx);
                             }
                             BackendEvent::ReviewProgressUpdated(ref snap)
                                 if snap.pr_key == this.pr_key =>
@@ -211,16 +219,25 @@ impl ReviewResultsWindow {
         let entity = cx.entity().clone();
         window
             .spawn(cx, async move |cx| {
-                let list =
-                    spawn_tokio(async move { backend.list_prs(crate::domain::PrTab::All).await })
-                        .await;
+                let found = spawn_tokio(async move {
+                    if let Ok(items) = backend.list_prs(crate::domain::PrTab::Reviewed).await
+                        && let Some(item) = items.into_iter().find(|i| i.key == key)
+                    {
+                        return Some(item);
+                    }
+                    if let Ok(items) = backend.list_prs(crate::domain::PrTab::All).await {
+                        return items.into_iter().find(|i| i.key == key);
+                    }
+                    None
+                })
+                .await;
                 let _ = cx.update(|_, cx| {
                     entity.update(cx, |this, cx| {
-                        if let Ok(items) = list
-                            && let Some(item) = items.into_iter().find(|i| i.key == key)
-                        {
+                        if let Some(item) = found {
                             this.live_state = item.state;
                             this.live_snippet = item.active_status_snippet;
+                            this.is_stale = item.is_stale;
+                            this.latest_commit_sha = item.metadata.head_commit_sha;
                             cx.notify();
                         }
                     });
@@ -583,6 +600,65 @@ impl Render for ReviewResultsWindow {
             );
         }
 
+        // Stale review warning banner
+        if self.is_stale && self.live_state == PrReviewState::Reviewed {
+            let latest_short = self
+                .latest_commit_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(8).collect::<String>());
+            let banner_text = match latest_short {
+                Some(latest) => format!(
+                    "Stale review — this review ran on commit {short_sha}, but the PR is now at {latest}. Comments and line numbers may be outdated."
+                ),
+                None => format!(
+                    "Stale review — new commits were pushed after commit {short_sha}. Comments and line numbers may be outdated."
+                ),
+            };
+            root = root.child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .bg(color_amber_surface())
+                    .border_b_1()
+                    .border_color(color_amber())
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                Icon::new(LucideIcon::TriangleAlert)
+                                    .small()
+                                    .text_color(color_amber()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(banner_text),
+                            ),
+                    )
+                    .child(
+                        Button::new("rw-stale-rereview")
+                            .primary()
+                            .xsmall()
+                            .icon(Icon::new(LucideIcon::RotateCcw).xsmall())
+                            .label("Re-review")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trigger_rereview(window, cx);
+                            })),
+                    ),
+            );
+        }
+
         // Header Bar
         let pr_url = pr.url.clone();
         let pr_for_cfg = pr.clone();
@@ -621,6 +697,29 @@ impl Render for ReviewResultsWindow {
                                         .bg(theme.secondary)
                                         .text_xs()
                                         .child(pr.repository_name.clone()),
+                                )
+                                .when(
+                                    self.is_stale && self.live_state == PrReviewState::Reviewed,
+                                    |el| {
+                                        el.child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(px(999.))
+                                                .bg(color_amber_surface())
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(color_amber())
+                                                .child(
+                                                    Icon::new(LucideIcon::TriangleAlert)
+                                                        .xsmall()
+                                                        .text_color(color_amber()),
+                                                )
+                                                .child("Stale"),
+                                        )
+                                    },
                                 )
                                 .child(
                                     div()

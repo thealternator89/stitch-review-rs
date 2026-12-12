@@ -31,7 +31,7 @@ use crate::domain::{
 };
 use crate::infrastructure::git::resolve_repo_path;
 use crate::infrastructure::runtime::spawn_tokio;
-use crate::ui::components::dialogs::open_dirty_repo_dialog;
+use crate::ui::components::dialogs::{open_dirty_repo_dialog, open_stale_review_dialog};
 use crate::ui::components::model_dropdown::build_model_select_state;
 use crate::ui::components::titlebar_button_slot;
 use crate::ui::popup::configure_subview::{
@@ -854,6 +854,7 @@ impl Render for ToolboxPopupView {
         let e_cfg = entity.clone();
         let e_cancel = entity.clone();
         let e_prog = entity.clone();
+        let e_open_rereview = entity.clone();
         let e_err = entity.clone();
         let row_callbacks = PrRowCallbacks {
             on_quick_review: Rc::new(move |pr, window, cx| {
@@ -882,8 +883,28 @@ impl Render for ToolboxPopupView {
             on_view_progress: Rc::new(move |key, window, cx| {
                 e_prog.update(cx, |this, cx| this.open_progress_for_pr(key, window, cx));
             }),
-            on_open_results: Rc::new(|key, _, cx| {
-                WindowManager::open_review_window(key, cx);
+            on_open_results: Rc::new(move |item, window, cx| {
+                if item.is_stale && !WindowManager::has_review_window(&item.key, cx) {
+                    let key_open = item.key.clone();
+                    let pr_rereview = item.metadata.clone();
+                    let ent_rereview = e_open_rereview.clone();
+                    open_stale_review_dialog(
+                        item.metadata,
+                        item.reviewed_commit_sha,
+                        Rc::new(move |_, cx| {
+                            WindowManager::open_review_window(key_open.clone(), cx);
+                        }),
+                        Rc::new(move |window, cx| {
+                            ent_rereview.update(cx, |this, cx| {
+                                this.handle_quick_review(pr_rereview.clone(), window, cx);
+                            });
+                        }),
+                        window,
+                        cx,
+                    );
+                } else {
+                    WindowManager::open_review_window(item.key, cx);
+                }
             }),
             on_dismiss_error: Rc::new(move |key, window, cx| {
                 e_err.update(cx, |this, cx| {

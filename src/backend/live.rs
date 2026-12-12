@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{Duration as ChronoDuration, Utc};
-use tokio::sync::{RwLock, broadcast, watch};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use tokio::sync::{RwLock, Semaphore, broadcast, watch};
 
 use crate::backend::{BackendEvent, ConnectorKind, ReviewBackend, WorkerPoolStatus};
 use crate::domain::{
@@ -13,8 +13,8 @@ use crate::domain::{
     PhaseProgress, PhaseRunStatus, PostPrCommentRequest, PrKey, PrListItem, PrMetadata,
     PrReviewState, PrSearchType, PrTab, ReviewComment, ReviewCommentStatus, ReviewCommentType,
     ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot, SecretUpdates, UsageTelemetrySummary,
-    WorktreeCheckResult, WorktreeCleanResult, default_parallelism, max_parallelism_limit,
-    parse_any_pr_url, system_cpu_count,
+    WorktreeCheckResult, WorktreeCleanResult, default_parallelism, is_review_stale,
+    max_parallelism_limit, parse_any_pr_url, system_cpu_count,
 };
 use crate::engine::pipeline::{PipelineExecutor, pr_lookup_identifier};
 use crate::engine::scheduler::{ReviewJobExecutor, ReviewQueueScheduler, SchedulerOverlay};
@@ -42,6 +42,8 @@ struct RemotePrCache {
     created: Vec<PrMetadata>,
     all: Vec<PrMetadata>,
     url_resolved: Vec<PrMetadata>,
+    list_fetched_at: Option<DateTime<Utc>>,
+    url_fetched_at: HashMap<PrKey, DateTime<Utc>>,
 }
 
 pub struct LiveBackend {
@@ -239,7 +241,54 @@ impl LiveBackend {
     }
 }
 
-fn review_to_list_item(review: &PersistedPrReview) -> PrListItem {
+fn merge_remote_metadata(review_meta: &PrMetadata, remote: &PrMetadata) -> PrMetadata {
+    let mut merged = remote.clone();
+    if merged.source_branch.trim().is_empty() {
+        merged.source_branch = review_meta.source_branch.clone();
+    }
+    if merged.target_branch.trim().is_empty() {
+        merged.target_branch = review_meta.target_branch.clone();
+    }
+    merged
+}
+
+fn build_remote_lookup(
+    cache: &RemotePrCache,
+) -> HashMap<PrKey, (&PrMetadata, Option<DateTime<Utc>>)> {
+    let mut map: HashMap<PrKey, (&PrMetadata, Option<DateTime<Utc>>)> = HashMap::new();
+    let list_entries = cache
+        .all
+        .iter()
+        .chain(cache.assigned.iter())
+        .chain(cache.created.iter())
+        .map(|pr| (pr, cache.list_fetched_at));
+    let url_entries = cache.url_resolved.iter().map(|pr| {
+        let key = PrKey::from_metadata(pr);
+        (pr, cache.url_fetched_at.get(&key).copied())
+    });
+
+    for (pr, ts) in url_entries.chain(list_entries) {
+        let key = PrKey::from_metadata(pr);
+        match map.get(&key) {
+            None => {
+                map.insert(key, (pr, ts));
+            }
+            Some((existing, existing_ts)) => {
+                let replace = (existing.head_commit_sha.is_none() && pr.head_commit_sha.is_some())
+                    || (pr.head_commit_sha.is_some() && ts > *existing_ts);
+                if replace {
+                    map.insert(key, (pr, ts));
+                }
+            }
+        }
+    }
+    map
+}
+
+fn review_to_list_item(
+    review: &PersistedPrReview,
+    remote: Option<(&PrMetadata, Option<DateTime<Utc>>)>,
+) -> PrListItem {
     let active_comments: Vec<&crate::domain::ReviewComment> = if review.critic_ran {
         review
             .critiqued_comments
@@ -252,9 +301,27 @@ fn review_to_list_item(review: &PersistedPrReview) -> PrListItem {
     let comment_count = active_comments.len();
     let posted_count = active_comments.iter().filter(|c| c.posted).count();
 
+    let remote_is_fresh = remote.is_some_and(|(_, ts)| ts.is_none_or(|t| t >= review.reviewed_at));
+    let is_stale = if remote_is_fresh {
+        is_review_stale(&review.commit_sha, remote.unwrap().0)
+    } else {
+        false
+    };
+    let metadata = match remote {
+        Some((remote_pr, _)) => {
+            let mut merged = merge_remote_metadata(&review.metadata, remote_pr);
+            if !remote_is_fresh {
+                merged.head_commit_sha = review.metadata.head_commit_sha.clone();
+                merged.merge_commit_sha = review.metadata.merge_commit_sha.clone();
+            }
+            merged
+        }
+        None => review.metadata.clone(),
+    };
+
     PrListItem {
         key: review.key.clone(),
-        metadata: review.metadata.clone(),
+        metadata,
         state: PrReviewState::Reviewed,
         queue_position: None,
         active_status_snippet: None,
@@ -263,18 +330,19 @@ fn review_to_list_item(review: &PersistedPrReview) -> PrListItem {
         posted_count: Some(posted_count),
         reviewed_at: Some(review.reviewed_at),
         viewed_at: review.viewed_at,
+        reviewed_commit_sha: Some(review.commit_sha.clone()),
+        is_stale,
     }
 }
 
 fn remote_pr_to_list_item(
     pr: &PrMetadata,
+    fetched_at: Option<DateTime<Utc>>,
     reviewed_map: &HashMap<PrKey, PersistedPrReview>,
 ) -> PrListItem {
     let key = PrKey::from_metadata(pr);
     if let Some(review) = reviewed_map.get(&key) {
-        let mut item = review_to_list_item(review);
-        item.metadata = pr.clone();
-        return item;
+        return review_to_list_item(review, Some((pr, fetched_at)));
     }
 
     PrListItem {
@@ -288,6 +356,8 @@ fn remote_pr_to_list_item(
         posted_count: None,
         reviewed_at: None,
         viewed_at: None,
+        reviewed_commit_sha: None,
+        is_stale: false,
     }
 }
 
@@ -311,11 +381,13 @@ fn apply_overlay(item: &mut PrListItem, overlay: &SchedulerOverlay) {
         item.queue_position = None;
         item.active_status_snippet = snippet.clone();
         item.last_error = None;
+        item.is_stale = false;
     } else if let Some((pos, snippet)) = overlay.pending.get(&item.key) {
         item.state = PrReviewState::Pending;
         item.queue_position = Some(*pos);
         item.active_status_snippet = Some(snippet.clone());
         item.last_error = None;
+        item.is_stale = false;
     } else {
         item.last_error = overlay.errors.get(&item.key).cloned();
     }
@@ -417,6 +489,8 @@ impl ReviewBackend for LiveBackend {
         let (reviews_res, overlay) =
             tokio::join!(self.load_reviewed_map(), self.scheduler.snapshot_overlays());
         let (reviews, reviewed_map) = reviews_res?;
+        let cache = self.remote_prs.read().await;
+        let remote_lookup = build_remote_lookup(&cache);
 
         let mut items: Vec<PrListItem> = match tab {
             PrTab::Active => {
@@ -424,46 +498,60 @@ impl ReviewBackend for LiveBackend {
                 let mut active_items = Vec::new();
                 for (key, job) in &overlay.active_jobs {
                     if seen.insert(key.clone()) {
-                        active_items.push(remote_pr_to_list_item(&job.pr, &reviewed_map));
+                        active_items.push(remote_pr_to_list_item(
+                            &job.pr,
+                            cache.list_fetched_at,
+                            &reviewed_map,
+                        ));
                     }
                 }
                 for (key, job) in &overlay.pending_jobs {
                     if seen.insert(key.clone()) {
-                        active_items.push(remote_pr_to_list_item(&job.pr, &reviewed_map));
+                        active_items.push(remote_pr_to_list_item(
+                            &job.pr,
+                            cache.list_fetched_at,
+                            &reviewed_map,
+                        ));
                     }
                 }
                 for review in reviews.iter().filter(|r| r.viewed_at.is_none()) {
                     if seen.insert(review.key.clone()) {
-                        active_items.push(review_to_list_item(review));
+                        active_items.push(review_to_list_item(
+                            review,
+                            remote_lookup.get(&review.key).copied(),
+                        ));
                     }
                 }
                 active_items
             }
-            PrTab::Reviewed => reviews.iter().map(review_to_list_item).collect(),
-            PrTab::Assigned => {
-                let cache = self.remote_prs.read().await;
-                cache
-                    .assigned
-                    .iter()
-                    .map(|pr| remote_pr_to_list_item(pr, &reviewed_map))
-                    .collect()
-            }
-            PrTab::Created => {
-                let cache = self.remote_prs.read().await;
-                cache
-                    .created
-                    .iter()
-                    .map(|pr| remote_pr_to_list_item(pr, &reviewed_map))
-                    .collect()
-            }
-            PrTab::All => {
-                let cache = self.remote_prs.read().await;
-                merge_all_with_url_resolved(&cache.url_resolved, &cache.all)
-                    .into_iter()
-                    .map(|pr| remote_pr_to_list_item(pr, &reviewed_map))
-                    .collect()
-            }
+            PrTab::Reviewed => reviews
+                .iter()
+                .map(|review| review_to_list_item(review, remote_lookup.get(&review.key).copied()))
+                .collect(),
+            PrTab::Assigned => cache
+                .assigned
+                .iter()
+                .map(|pr| remote_pr_to_list_item(pr, cache.list_fetched_at, &reviewed_map))
+                .collect(),
+            PrTab::Created => cache
+                .created
+                .iter()
+                .map(|pr| remote_pr_to_list_item(pr, cache.list_fetched_at, &reviewed_map))
+                .collect(),
+            PrTab::All => merge_all_with_url_resolved(&cache.url_resolved, &cache.all)
+                .into_iter()
+                .map(|pr| {
+                    let key = PrKey::from_metadata(pr);
+                    let fetched_at = cache
+                        .url_fetched_at
+                        .get(&key)
+                        .copied()
+                        .or(cache.list_fetched_at);
+                    remote_pr_to_list_item(pr, fetched_at, &reviewed_map)
+                })
+                .collect(),
         };
+        drop(cache);
 
         for item in &mut items {
             apply_overlay(item, &overlay);
@@ -502,6 +590,7 @@ impl ReviewBackend for LiveBackend {
             cache.assigned.clear();
             cache.created.clear();
             cache.all.clear();
+            cache.list_fetched_at = None;
             drop(cache);
             self.emit(BackendEvent::PrListChanged);
             return Ok(());
@@ -524,16 +613,151 @@ impl ReviewBackend for LiveBackend {
             return Err(first_err);
         }
 
+        let mut assigned_opt = assigned_res.ok();
+        let mut created_opt = created_res.ok();
+        let mut all_opt = all_res.ok();
+
+        let reviewed_map = self
+            .load_reviewed_map()
+            .await
+            .map(|(_, map)| map)
+            .unwrap_or_default();
+
+        if !reviewed_map.is_empty() {
+            // Hydrate reviewed PRs missing head_commit_sha (e.g. GitHub search results)
+            let mut to_hydrate: HashMap<PrKey, PrMetadata> = HashMap::new();
+            for pr in assigned_opt
+                .iter()
+                .flatten()
+                .chain(created_opt.iter().flatten())
+                .chain(all_opt.iter().flatten())
+            {
+                let key = PrKey::from_metadata(pr);
+                if reviewed_map.contains_key(&key)
+                    && pr.head_commit_sha.is_none()
+                    && !to_hydrate.contains_key(&key)
+                {
+                    to_hydrate.insert(key, pr.clone());
+                }
+            }
+
+            if !to_hydrate.is_empty() {
+                let provider_arc = provider;
+                let sem = Arc::new(Semaphore::new(4));
+                let mut join_set = tokio::task::JoinSet::new();
+                for (key, pr) in to_hydrate {
+                    let prov = provider_arc.clone();
+                    let sem = sem.clone();
+                    join_set.spawn(async move {
+                        let Ok(_permit) = sem.acquire().await else {
+                            return None;
+                        };
+                        let lookup = pr_lookup_identifier(prov.as_ref(), &pr);
+                        prov.get_pr_details(&lookup, None)
+                            .await
+                            .ok()
+                            .map(|details| (key, details))
+                    });
+                }
+                let mut hydrated: HashMap<PrKey, PrMetadata> = HashMap::new();
+                while let Some(res) = join_set.join_next().await {
+                    if let Ok(Some((key, details))) = res {
+                        hydrated.insert(key, details);
+                    }
+                }
+                if !hydrated.is_empty() {
+                    for list in [&mut assigned_opt, &mut created_opt, &mut all_opt]
+                        .into_iter()
+                        .flatten()
+                    {
+                        for pr in list.iter_mut() {
+                            let key = PrKey::from_metadata(pr);
+                            if let Some(details) = hydrated.get(&key) {
+                                *pr = merge_remote_metadata(pr, details);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Re-fetch any url_resolved PRs that are in reviewed_map and not in the newly fetched lists
+            let fetched_keys: HashSet<PrKey> = assigned_opt
+                .iter()
+                .flatten()
+                .chain(created_opt.iter().flatten())
+                .chain(all_opt.iter().flatten())
+                .map(PrKey::from_metadata)
+                .collect();
+
+            let url_to_refresh: Vec<(PrKey, PrMetadata)> = {
+                let cache = self.remote_prs.read().await;
+                cache
+                    .url_resolved
+                    .iter()
+                    .filter_map(|pr| {
+                        let key = PrKey::from_metadata(pr);
+                        (reviewed_map.contains_key(&key) && !fetched_keys.contains(&key))
+                            .then(|| (key, pr.clone()))
+                    })
+                    .collect()
+            };
+
+            if !url_to_refresh.is_empty() {
+                let sem = Arc::new(Semaphore::new(4));
+                let mut join_set = tokio::task::JoinSet::new();
+                for (key, pr) in url_to_refresh {
+                    let Ok(Some(host_provider)) =
+                        create_code_review_provider_for_host(&settings, pr.host_type)
+                    else {
+                        continue;
+                    };
+                    let prov = host_provider;
+                    let sem = sem.clone();
+                    join_set.spawn(async move {
+                        let Ok(_permit) = sem.acquire().await else {
+                            return None;
+                        };
+                        let lookup = pr_lookup_identifier(prov.as_ref(), &pr);
+                        prov.get_pr_details(&lookup, None)
+                            .await
+                            .ok()
+                            .map(|details| (key, details, Utc::now()))
+                    });
+                }
+                let mut updated_urls = Vec::new();
+                while let Some(res) = join_set.join_next().await {
+                    if let Ok(Some(entry)) = res {
+                        updated_urls.push(entry);
+                    }
+                }
+                if !updated_urls.is_empty() {
+                    let mut cache = self.remote_prs.write().await;
+                    for (key, details, fetched_at) in updated_urls {
+                        if let Some(existing) = cache
+                            .url_resolved
+                            .iter_mut()
+                            .find(|pr| PrKey::from_metadata(pr) == key)
+                        {
+                            *existing = merge_remote_metadata(existing, &details);
+                        }
+                        cache.url_fetched_at.insert(key, fetched_at);
+                    }
+                }
+            }
+        }
+
+        let fetched_at = Utc::now();
         let mut cache = self.remote_prs.write().await;
-        if let Ok(assigned) = assigned_res {
+        if let Some(assigned) = assigned_opt {
             cache.assigned = assigned;
         }
-        if let Ok(created) = created_res {
+        if let Some(created) = created_opt {
             cache.created = created;
         }
-        if let Ok(all) = all_res {
+        if let Some(all) = all_opt {
             cache.all = all;
         }
+        cache.list_fetched_at = Some(fetched_at);
         drop(cache);
 
         self.emit(BackendEvent::PrListChanged);
@@ -556,6 +780,7 @@ impl ReviewBackend for LiveBackend {
 
         let pr = provider.get_pr_details(trimmed, None).await?;
         let key = PrKey::from_metadata(&pr);
+        let now = Utc::now();
 
         {
             let mut cache = self.remote_prs.write().await;
@@ -563,12 +788,13 @@ impl ReviewBackend for LiveBackend {
                 .url_resolved
                 .retain(|existing| PrKey::from_metadata(existing) != key);
             cache.url_resolved.insert(0, pr.clone());
+            cache.url_fetched_at.insert(key.clone(), now);
         }
 
         let (reviews_res, overlay) =
             tokio::join!(self.load_reviewed_map(), self.scheduler.snapshot_overlays());
         let (_, reviewed_map) = reviews_res?;
-        let mut item = remote_pr_to_list_item(&pr, &reviewed_map);
+        let mut item = remote_pr_to_list_item(&pr, Some(now), &reviewed_map);
         apply_overlay(&mut item, &overlay);
         self.emit(BackendEvent::PrListChanged);
         Ok(item)
@@ -768,6 +994,7 @@ impl ReviewBackend for LiveBackend {
             cache.assigned.clear();
             cache.created.clear();
             cache.all.clear();
+            cache.list_fetched_at = None;
         }
         let _ = self.auto_poll_tx.send_replace(saved.auto_poll_interval_secs);
         self.emit(BackendEvent::SettingsChanged(saved));
@@ -1064,6 +1291,8 @@ mod tests {
                 repository_id: None,
                 host_type: host,
                 url: None,
+                head_commit_sha: None,
+                merge_commit_sha: None,
             },
             commit_sha: "abc1234".into(),
             diff_files: vec![PrDiffFile {
@@ -1221,6 +1450,8 @@ mod tests {
                 repository_id: Some("octocat/hello-world".into()),
                 host_type: PrHostType::GitHub,
                 url: Some("https://github.com/octocat/hello-world/pull/42".into()),
+                head_commit_sha: None,
+                merge_commit_sha: None,
             });
             cache.all.push(PrMetadata {
                 id: "43".into(),
@@ -1234,6 +1465,8 @@ mod tests {
                 repository_id: Some("octocat/hello-world".into()),
                 host_type: PrHostType::GitHub,
                 url: Some("https://github.com/octocat/hello-world/pull/43".into()),
+                head_commit_sha: None,
+                merge_commit_sha: None,
             });
         }
 
@@ -1636,6 +1869,112 @@ mod tests {
         let counts_after = backend.tab_counts().await.unwrap();
         assert_eq!(counts_after[&PrTab::Active], 0);
         assert!(backend.list_prs(PrTab::Active).await.unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_backend_detects_staleness_across_tabs_and_respects_timestamp_guard() {
+        let dir = temp_dir("staleness");
+        let phases_dir = dir.join("pr-reviewer");
+        ensure_pr_reviewer_dirs(&phases_dir).unwrap();
+
+        let store = Arc::new(SettingsStore::with_backend(
+            dir.join("settings.json"),
+            "stitch-review-test",
+            Arc::new(MemorySecretBackend::new()),
+        ));
+        let db = Arc::new(Database::open_in_memory().unwrap());
+
+        let key = PrKey::new(PrHostType::GitHub, "hello-world", "42");
+        let mut review = sample_review(key.clone(), "42", "hello-world", PrHostType::GitHub);
+        review.commit_sha = "abc1234".into();
+        review.viewed_at = None; // Keep in Active tab too
+        let reviewed_at = review.reviewed_at;
+        db.save_pr_review(&review).unwrap();
+
+        let backend = LiveBackend::with_components(store, db, phases_dir).unwrap();
+
+        let make_remote = |head_sha: &str, merge_sha: Option<&str>| PrMetadata {
+            id: "42".into(),
+            title: "Fix auth".into(),
+            description: "Updated".into(),
+            source_branch: "fix".into(),
+            target_branch: "main".into(),
+            author: "Alice".into(),
+            author_unique_name: "alice".into(),
+            repository_name: "hello-world".into(),
+            repository_id: Some("octocat/hello-world".into()),
+            host_type: PrHostType::GitHub,
+            url: Some("https://github.com/octocat/hello-world/pull/42".into()),
+            head_commit_sha: Some(head_sha.into()),
+            merge_commit_sha: merge_sha.map(ToString::to_string),
+        };
+
+        // 1. Stale remote commit with list_fetched_at >= reviewed_at -> stale across All, Assigned, Reviewed, Active
+        {
+            let mut cache = backend.remote_prs.write().await;
+            let pr = make_remote("def5678", Some("merge999"));
+            cache.all = vec![pr.clone()];
+            cache.assigned = vec![pr];
+            cache.list_fetched_at = Some(reviewed_at + ChronoDuration::seconds(5));
+        }
+        for tab in [PrTab::All, PrTab::Assigned, PrTab::Reviewed, PrTab::Active] {
+            let items = backend.list_prs(tab).await.unwrap();
+            let item = items.iter().find(|i| i.key == key).unwrap();
+            assert!(item.is_stale, "expected stale in {tab:?}");
+            assert_eq!(item.reviewed_commit_sha.as_deref(), Some("abc1234"));
+        }
+
+        // 2. Matching head SHA -> not stale
+        {
+            let mut cache = backend.remote_prs.write().await;
+            let pr = make_remote("abc1234", Some("merge999"));
+            cache.all = vec![pr.clone()];
+            cache.assigned = vec![pr];
+        }
+        assert!(!backend.list_prs(PrTab::All).await.unwrap()[0].is_stale);
+
+        // 3. Legacy merge SHA match -> not stale
+        {
+            let mut cache = backend.remote_prs.write().await;
+            let pr = make_remote("other_head", Some("abc1234"));
+            cache.all = vec![pr.clone()];
+            cache.assigned = vec![pr];
+        }
+        assert!(!backend.list_prs(PrTab::All).await.unwrap()[0].is_stale);
+
+        // 4. Timestamp guard: remote list fetched BEFORE reviewed_at -> NOT stale even if SHAs differ
+        {
+            let mut cache = backend.remote_prs.write().await;
+            let pr = make_remote("older_sha", None);
+            cache.all = vec![pr.clone()];
+            cache.assigned = vec![pr];
+            cache.list_fetched_at = Some(reviewed_at - ChronoDuration::seconds(10));
+        }
+        let guarded = backend.list_prs(PrTab::Reviewed).await.unwrap();
+        assert!(!guarded[0].is_stale);
+
+        // 5. apply_overlay clears is_stale while Pending or Reviewing
+        let mut item = PrListItem {
+            key: key.clone(),
+            metadata: make_remote("def5678", None),
+            state: PrReviewState::Reviewed,
+            queue_position: None,
+            active_status_snippet: None,
+            last_error: None,
+            comment_count: Some(1),
+            posted_count: Some(0),
+            reviewed_at: Some(reviewed_at),
+            viewed_at: None,
+            reviewed_commit_sha: Some("abc1234".into()),
+            is_stale: true,
+        };
+        let mut overlay = SchedulerOverlay::default();
+        overlay.active.insert(key.clone(), Some("Running...".into()));
+        apply_overlay(&mut item, &overlay);
+        assert_eq!(item.state, PrReviewState::Reviewing);
+        assert!(!item.is_stale);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

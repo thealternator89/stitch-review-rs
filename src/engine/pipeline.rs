@@ -380,8 +380,8 @@ pub async fn checkout_pr_with_progress(
 
         check_cancelled(cancel_rx)?;
         emit_snippet(progress_tx, format!("Fetching PR #{pr_number} from origin..."));
-        let commit_sha = git
-            .fetch_pr(&repo_root, pr_number)
+        let fetched = git
+            .fetch_pr_commit(&repo_root, pr_number)
             .await
             .map_err(|e| CheckoutError::Other(e.to_string()))?;
 
@@ -395,9 +395,11 @@ pub async fn checkout_pr_with_progress(
             GitService::build_worktree_path(base_dir, &repo_slug, pr_number, job_id);
 
         emit_snippet(progress_tx, "Creating temporary Git worktree...");
-        git.add_worktree(&repo_root, &worktree_path, &commit_sha)
+        git.add_worktree(&repo_root, &worktree_path, &fetched.checkout_sha)
             .await
             .map_err(|e| CheckoutError::Other(e.to_string()))?;
+
+        let commit_sha = fetched.head_sha;
 
         let cleanup = CheckoutCleanup::Worktree {
             repo_root: repo_root.clone(),
@@ -454,10 +456,11 @@ pub async fn checkout_pr_with_progress(
             progress_tx,
             format!("Fetching & checking out PR #{pr_number}..."),
         );
-        let commit_sha = git
-            .fetch_and_checkout_pr(&repo_root, pr_number)
+        let fetched = git
+            .fetch_and_checkout_pr_commit(&repo_root, pr_number)
             .await
             .map_err(|e| CheckoutError::Other(e.to_string()))?;
+        let commit_sha = fetched.head_sha;
 
         let cleanup = CheckoutCleanup::LocalRef {
             repo_root: repo_root.clone(),
@@ -1206,9 +1209,12 @@ impl ReviewJobExecutor for PipelineExecutor {
         .ok()
         .and_then(|r| r.ok());
 
+        let mut metadata = ctx.pr;
+        metadata.head_commit_sha = Some(checkout.commit_sha.clone());
+
         let review = PersistedPrReview {
             key: ctx.pr_key.clone(),
-            metadata: ctx.pr,
+            metadata,
             commit_sha: checkout.commit_sha,
             diff_files: checkout.diff_files,
             phase_progress: ordered_phase_progress,

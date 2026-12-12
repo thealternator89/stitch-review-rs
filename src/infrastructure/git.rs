@@ -44,6 +44,12 @@ async fn run_git(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedPrCommit {
+    pub checkout_sha: String,
+    pub head_sha: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct VerifiedRepoPath {
     pub path: PathBuf,
@@ -168,14 +174,55 @@ impl GitService {
     }
 
     #[allow(dead_code)]
-    pub async fn fetch_pr(&self, repo: &Path, pr_number: u64) -> anyhow::Result<String> {
+    pub async fn fetch_pr_commit(
+        &self,
+        repo: &Path,
+        pr_number: u64,
+    ) -> anyhow::Result<FetchedPrCommit> {
         let merge_ref = format!("refs/pull/{pr_number}/merge");
-        if run_git(repo, &["fetch", "origin", &merge_ref]).await.is_err() {
+        let fetched_merge = run_git(repo, &["fetch", "origin", &merge_ref]).await.is_ok();
+        if !fetched_merge {
             let head_ref = format!("refs/pull/{pr_number}/head");
             run_git(repo, &["fetch", "origin", &head_ref]).await?;
         }
-        let sha = run_git(repo, &["rev-parse", "FETCH_HEAD"]).await?;
-        Ok(sha.trim().to_string())
+        let checkout_sha = run_git(repo, &["rev-parse", "FETCH_HEAD"])
+            .await?
+            .trim()
+            .to_string();
+
+        let head_sha = if fetched_merge {
+            let parents = run_git(repo, &["log", "-1", "--format=%P", &checkout_sha])
+                .await
+                .unwrap_or_default();
+            parents
+                .split_whitespace()
+                .nth(1)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| checkout_sha.clone())
+        } else {
+            checkout_sha.clone()
+        };
+
+        Ok(FetchedPrCommit {
+            checkout_sha,
+            head_sha,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub async fn fetch_and_checkout_pr_commit(
+        &self,
+        repo: &Path,
+        pr_number: u64,
+    ) -> anyhow::Result<FetchedPrCommit> {
+        let fetched = self.fetch_pr_commit(repo, pr_number).await?;
+        run_git(repo, &["checkout", "FETCH_HEAD"]).await?;
+        Ok(fetched)
+    }
+
+    #[allow(dead_code)]
+    pub async fn fetch_pr(&self, repo: &Path, pr_number: u64) -> anyhow::Result<String> {
+        Ok(self.fetch_pr_commit(repo, pr_number).await?.checkout_sha)
     }
 
     #[allow(dead_code)]
@@ -184,10 +231,10 @@ impl GitService {
         repo: &Path,
         pr_number: u64,
     ) -> anyhow::Result<String> {
-        let _ = self.fetch_pr(repo, pr_number).await?;
-        run_git(repo, &["checkout", "FETCH_HEAD"]).await?;
-        let head = run_git(repo, &["rev-parse", "HEAD"]).await?;
-        Ok(head.trim().to_string())
+        Ok(self
+            .fetch_and_checkout_pr_commit(repo, pr_number)
+            .await?
+            .checkout_sha)
     }
 
     #[allow(dead_code)]
@@ -878,6 +925,141 @@ X\tsrc/other.txt
         std::fs::write(clone_dir.join("dirty.txt"), "dirty").unwrap();
         assert!(git.has_uncommitted_changes(&clone_dir).await.unwrap());
         assert!(git.restore_ref(&clone_dir, "main").await.is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn fetch_pr_commit_extracts_source_head_for_merge_ref_and_keeps_head_ref_unchanged() {
+        let root = temp_dir("fetch_pr_commit");
+        let origin = root.join("origin.git");
+        let clone_dir = root.join("local-repo");
+        std::fs::create_dir_all(&origin).unwrap();
+
+        run_git_sync(&origin, &["init", "--bare", "-b", "main"]);
+        run_git_sync(
+            &root,
+            &[
+                "clone",
+                origin.to_str().unwrap(),
+                clone_dir.to_str().unwrap(),
+            ],
+        );
+        run_git_sync(&clone_dir, &["checkout", "-b", "main"]);
+        std::fs::write(clone_dir.join("base.txt"), "base\n").unwrap();
+        run_git_sync(&clone_dir, &["add", "."]);
+        run_git_sync(
+            &clone_dir,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "base",
+            ],
+        );
+        let main_sha = run_git_sync(&clone_dir, &["rev-parse", "HEAD"]);
+        run_git_sync(&clone_dir, &["push", "-u", "origin", "main"]);
+
+        // Create a PR branch whose head commit is itself a merge commit (e.g., author merged main)
+        run_git_sync(&clone_dir, &["checkout", "-b", "feat/pr-with-merge"]);
+        std::fs::write(clone_dir.join("feat.txt"), "feat\n").unwrap();
+        run_git_sync(&clone_dir, &["add", "."]);
+        run_git_sync(
+            &clone_dir,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "feat",
+            ],
+        );
+        let feat_sha = run_git_sync(&clone_dir, &["rev-parse", "HEAD"]);
+
+        // Advance main and merge it into feat so feat_merge_sha has 2 parents
+        run_git_sync(&clone_dir, &["checkout", "main"]);
+        std::fs::write(clone_dir.join("main2.txt"), "main2\n").unwrap();
+        run_git_sync(&clone_dir, &["add", "."]);
+        run_git_sync(
+            &clone_dir,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "main2",
+            ],
+        );
+        let main2_sha = run_git_sync(&clone_dir, &["rev-parse", "HEAD"]);
+        run_git_sync(&clone_dir, &["push", "origin", "main"]);
+
+        run_git_sync(&clone_dir, &["checkout", "feat/pr-with-merge"]);
+        run_git_sync(
+            &clone_dir,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "merge",
+                "--no-ff",
+                "main",
+                "-m",
+                "merge main into feat",
+            ],
+        );
+        let pr_head_merge_sha = run_git_sync(&clone_dir, &["rev-parse", "HEAD"]);
+        assert_ne!(feat_sha, pr_head_merge_sha);
+        assert_ne!(main_sha, main2_sha);
+
+        // PR #10: only refs/pull/10/head exists -> head_sha must equal checkout_sha (NOT parent 2!)
+        run_git_sync(&clone_dir, &["push", "origin", "HEAD:refs/pull/10/head"]);
+
+        // PR #11: refs/pull/11/merge exists (parent 1 = main2_sha, parent 2 = pr_head_merge_sha)
+        run_git_sync(&clone_dir, &["checkout", "main"]);
+        run_git_sync(
+            &clone_dir,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "merge",
+                "--no-ff",
+                "feat/pr-with-merge",
+                "-m",
+                "synthetic PR merge",
+            ],
+        );
+        let synthetic_merge_sha = run_git_sync(&clone_dir, &["rev-parse", "HEAD"]);
+        run_git_sync(&clone_dir, &["push", "origin", "HEAD:refs/pull/11/merge"]);
+        run_git_sync(&clone_dir, &["checkout", "main"]);
+
+        let git = GitService::new();
+        let fetched_head = git.fetch_pr_commit(&clone_dir, 10).await.unwrap();
+        assert_eq!(fetched_head.checkout_sha, pr_head_merge_sha);
+        assert_eq!(fetched_head.head_sha, pr_head_merge_sha);
+
+        let fetched_merge = git.fetch_pr_commit(&clone_dir, 11).await.unwrap();
+        assert_eq!(fetched_merge.checkout_sha, synthetic_merge_sha);
+        assert_eq!(fetched_merge.head_sha, pr_head_merge_sha);
 
         let _ = std::fs::remove_dir_all(&root);
     }
