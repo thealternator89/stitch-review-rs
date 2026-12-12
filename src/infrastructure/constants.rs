@@ -16,8 +16,8 @@ pub const KEYCHAIN_AZURE_PAT: &str = "azure_pat";
 pub const KEYCHAIN_GITHUB_TOKEN: &str = "github_token";
 pub const KEYCHAIN_CONFLUENCE_TOKEN: &str = "confluence_token";
 
-pub const PR_COMMENT_ATTRIBUTION_GENERATED: &str = "> Generated with Stitch Review<sup>[^](https://github.com/thealternator89/stitch-review-rs)</sup> and GitHub Copilot<sup>[^](https://github.com/features/copilot)</sup>.";
-pub const PR_COMMENT_ATTRIBUTION_ASSISTED: &str = "> Assisted by Stitch Review<sup>[^](https://github.com/thealternator89/stitch-review-rs)</sup> and GitHub Copilot<sup>[^](https://github.com/features/copilot)</sup>.";
+pub const PR_COMMENT_ATTRIBUTION_GENERATED: &str = "> Generated with Stitch Review<sup>[^](https://www.thealternator.nz/stitch-review)</sup> and GitHub Copilot<sup>[^](https://github.com/features/copilot)</sup>.";
+pub const PR_COMMENT_ATTRIBUTION_ASSISTED: &str = "> Assisted by Stitch Review<sup>[^](https://www.thealternator.nz/stitch-review)</sup> and GitHub Copilot<sup>[^](https://github.com/features/copilot)</sup>.";
 
 pub fn format_pr_comment_with_attribution(body: &str, edited: bool) -> String {
     let attribution = if edited {
@@ -36,12 +36,12 @@ mod tests {
     fn attribution_footer_formats_generated_and_assisted() {
         let generated = format_pr_comment_with_attribution("Please handle null.\n", false);
         assert!(generated.starts_with("Please handle null.\n\n> Generated with Stitch Review"));
-        assert!(generated.contains("https://github.com/thealternator89/stitch-review-rs"));
+        assert!(generated.contains("https://www.thealternator.nz/stitch-review"));
         assert!(generated.contains("GitHub Copilot"));
 
         let assisted = format_pr_comment_with_attribution("Updated comment", true);
         assert!(assisted.starts_with("Updated comment\n\n> Assisted by Stitch Review"));
-        assert!(assisted.contains("https://github.com/thealternator89/stitch-review-rs"));
+        assert!(assisted.contains("https://www.thealternator.nz/stitch-review"));
         assert!(assisted.contains("GitHub Copilot"));
     }
 }
