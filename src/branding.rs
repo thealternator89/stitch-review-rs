@@ -110,6 +110,7 @@ pub fn build_tray_icon(state: TrayVisualState) -> anyhow::Result<tray_icon::Icon
 }
 
 /// Pure-Rust uncompressed RGBA PNG encoder (zero external image/deflate dependencies).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let row_bytes = width as usize * 4;
     let expected_len = row_bytes.saturating_mul(height as usize);

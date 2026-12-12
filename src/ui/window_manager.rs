@@ -591,7 +591,7 @@ fn resolve_tray_popup_placement(
             let target_display = displays
                 .into_iter()
                 .find(|d| d.bounds().contains(&anchor_center))
-                .or(fallback_display);
+                .or_else(|| fallback_display.clone());
 
             if let Some(display) = target_display {
                 let bounds = compute_anchored_popup_bounds(
