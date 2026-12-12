@@ -129,7 +129,8 @@ jobs:
           }
           $outPath = Join-Path (Get-Location) "target\x86_64-pc-windows-msvc\release\Stitch-Review-Setup.exe"
           $iconPath = (Resolve-Path "assets\icon.ico").Path
-          makensis /NOCD "/DVERSION=$env:APP_VERSION" "/DVI_VERSION=$env:APP_VI_VERSION" "/DEXE_PATH=$exePath" "/DRUNTIME_DIR=$runtimeDir" "/DICON_PATH=$iconPath" "/DOUTPUT_FILE=$outPath" packaging\windows\installer.nsi
+          $pngIconPath = (Resolve-Path "assets\icon.png").Path
+          makensis /NOCD "/DVERSION=$env:APP_VERSION" "/DVI_VERSION=$env:APP_VI_VERSION" "/DEXE_PATH=$exePath" "/DRUNTIME_DIR=$runtimeDir" "/DICON_PATH=$iconPath" "/DPNG_ICON_PATH=$pngIconPath" "/DOUTPUT_FILE=$outPath" packaging\windows\installer.nsi
           if ($LASTEXITCODE -ne 0) {
               throw "makensis failed with exit code $LASTEXITCODE"
           }

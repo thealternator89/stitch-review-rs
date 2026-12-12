@@ -20,6 +20,8 @@ use crate::ui::tray::{TrayAction, TrayController};
 use crate::ui::window_manager::WindowManager;
 
 fn main() {
+    crate::infrastructure::notifications::register_platform_app_identity();
+
     let mock_enabled = std::env::var("STITCH_REVIEW_MOCK")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);

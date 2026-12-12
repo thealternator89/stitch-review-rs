@@ -11,6 +11,7 @@
 !define PRODUCT_PUBLISHER "Stitch"
 !define APP_DIR_NAME "StitchReview"
 !define EXECUTABLE_NAME "stitch-review-rs.exe"
+!define APP_USER_MODEL_ID "nz.thealternator.StitchReview"
 
 !ifndef VERSION
   !define VERSION "0.1.0"
@@ -22,6 +23,10 @@
 
 !ifndef ICON_PATH
   !define ICON_PATH "assets\icon.ico"
+!endif
+
+!ifndef PNG_ICON_PATH
+  !define PNG_ICON_PATH "assets\icon.png"
 !endif
 
 !ifndef EXE_PATH
@@ -113,6 +118,7 @@ Section "MainSection" SEC01
   SetOutPath "$INSTDIR"
   File "/oname=${EXECUTABLE_NAME}" "${EXE_PATH}"
   File "/oname=icon.ico" "${ICON_PATH}"
+  File "/oname=icon.png" "${PNG_ICON_PATH}"
 
   ; Replace bundled Copilot runtime cleanly on upgrades
   RMDir /r "$INSTDIR\copilot-runtime"
@@ -126,6 +132,10 @@ Section "MainSection" SEC01
   ; Create Start Menu shortcut (No desktop shortcut as configured)
   CreateDirectory "$SMPROGRAMS\${PRODUCT_NAME}"
   CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk" "$INSTDIR\${EXECUTABLE_NAME}" "" "$INSTDIR\icon.ico" 0
+
+  ; Register AppUserModelId for branded Windows Toast notifications
+  WriteRegStr HKCU "Software\Classes\AppUserModelId\${APP_USER_MODEL_ID}" "DisplayName" "${PRODUCT_NAME}"
+  WriteRegStr HKCU "Software\Classes\AppUserModelId\${APP_USER_MODEL_ID}" "IconUri" "$INSTDIR\icon.png"
 
   ; Register in Windows Add/Remove Programs (HKCU per-user)
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_DIR_NAME}" "DisplayName" "${PRODUCT_NAME}"
@@ -156,9 +166,14 @@ Section "Uninstall"
   ; Remove application files
   Delete "$INSTDIR\${EXECUTABLE_NAME}"
   Delete "$INSTDIR\icon.ico"
+  Delete "$INSTDIR\icon.png"
   Delete "$INSTDIR\uninstall.exe"
   RMDir /r "$INSTDIR\copilot-runtime"
   RMDir "$INSTDIR"
+
+  ; Remove AppUserModelId and notification settings registry keys
+  DeleteRegKey HKCU "Software\Classes\AppUserModelId\${APP_USER_MODEL_ID}"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\${APP_USER_MODEL_ID}"
 
   ; Remove Add/Remove Programs registry key
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_DIR_NAME}"

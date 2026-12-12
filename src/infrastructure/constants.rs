@@ -1,5 +1,10 @@
 pub const APP_VERSION: &str = env!("STITCH_APP_VERSION");
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub const APP_DISPLAY_NAME: &str = "Stitch Review";
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub const WINDOWS_APP_USER_MODEL_ID: &str = "nz.thealternator.StitchReview";
+
 pub const KEYCHAIN_SERVICE: &str = "stitch-review-rs";
 pub const STITCH_KEYCHAIN_SERVICE: &str = "stitch-rs";
 
