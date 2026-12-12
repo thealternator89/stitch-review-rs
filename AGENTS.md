@@ -4,26 +4,18 @@
 
 - **Primary target**: Windows-first (taskbar/tray anchoring, `CREATE_NO_WINDOW` on child processes, Windows titlebar behavior).
 - **Development target**: Functional on macOS so UI, layout, and review workflows can be developed and tested locally.
-- **Delivery strategy**: UI-first. Build the runnable `gpui-kit` UI immediately in Milestone 1 behind a `ReviewBackend` trait (`MockBackend` via `STITCH_REVIEW_MOCK=1`), then swap in real persistence, providers, Git, Copilot, and the queued scheduler in Milestones 2–6.
 
 ---
 
-## Mandatory Reading Order
+## Repository Overview
 
-Before writing or modifying code, read these documents in order:
+Before modifying code, review [README.md](README.md) for feature and setup details. The codebase is organized under `src/`:
 
-1. [AGENTS.md](AGENTS.md) *(this file — invariants, build commands, and pitfalls)*
-2. [ARCHITECTURE.md](ARCHITECTURE.md) *(module layout, 4-state model, Global+Per-PR `SessionPool`, SQLite schema, `ReviewBackend` trait)*
-3. [UI_DESIGN.md](UI_DESIGN.md) *(Tray icon, Toolbox popup, slide-in Configure & Progress subviews, multi-window Review Results, 5-tab Settings window)*
-4. [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) *(Milestones 1–6, deliverables, and verification gates)*
-5. Detailed extraction specifications under `docs/pr-reviewer-spec/`:
-   - [docs/pr-reviewer-spec/README.md](docs/pr-reviewer-spec/README.md)
-   - [docs/pr-reviewer-spec/01-domain-models-and-config.md](docs/pr-reviewer-spec/01-domain-models-and-config.md)
-   - [docs/pr-reviewer-spec/02-phases-and-templates.md](docs/pr-reviewer-spec/02-phases-and-templates.md)
-   - [docs/pr-reviewer-spec/03-review-pipeline-and-critic.md](docs/pr-reviewer-spec/03-review-pipeline-and-critic.md)
-   - [docs/pr-reviewer-spec/04-prompts-and-tools.md](docs/pr-reviewer-spec/04-prompts-and-tools.md)
-   - [docs/pr-reviewer-spec/05-infrastructure-and-providers.md](docs/pr-reviewer-spec/05-infrastructure-and-providers.md)
-   - [docs/pr-reviewer-spec/06-gpui-kit-and-card-layouts.md](docs/pr-reviewer-spec/06-gpui-kit-and-card-layouts.md)
+- `src/domain/` — Canonical PR/state types, phases, comments, settings, and Copilot models.
+- `src/infrastructure/` — Settings/Keychain store, SQLite persistence (`stitch-review.db`), phase/template loader, Git operations, GitHub OAuth, Copilot SDK client/tools, external providers (Azure DevOps, GitHub, Confluence), sleep guard, and notifications.
+- `src/engine/` — Global `SessionPool`, `ReviewQueueScheduler`, review pipeline, prompt builders, and Critic decision logic.
+- `src/backend/` — `ReviewBackend` trait, `MockBackend` (`STITCH_REVIEW_MOCK=1`), and `LiveBackend`.
+- `src/ui/` — System tray, `WindowManager`, Toolbox popup, multi-window Review Results, and Settings window.
 
 ---
 
@@ -58,7 +50,7 @@ Before writing or modifying code, read these documents in order:
    - **Isolate** app data (`ProjectDirs::from("com", "stitch", "StitchReview").data_local_dir()`, fallback `~/.stitch-review/`) for `settings.json` and `stitch-review.db`. Only read `stitch-rs` data when the user explicitly clicks **Import from Stitch**.
 
 7. **Keep `STITCH_REVIEW_MOCK=1` Working**
-   - All UI views communicate through the `ReviewBackend` trait. Keep `MockBackend` compiling and working across all milestones so UI changes can always be verified without network/Copilot credentials.
+   - All UI views communicate through the `ReviewBackend` trait. Keep `MockBackend` compiling and working so UI changes can always be verified without network/Copilot credentials.
 
 8. **Windows-First & `gpui-kit` v0.7 Pitfalls**
    - Windows child `git` processes must set `CREATE_NO_WINDOW` (`0x0800_0000`). Normalize `\` to `/` before glob matching or path containment checks.
@@ -82,7 +74,7 @@ cargo test
 # Lint
 cargo clippy --all-targets
 
-# Run UI immediately with mock backend (works from Milestone 1 onward)
+# Run UI immediately with mock backend (no network or credentials required)
 STITCH_REVIEW_MOCK=1 cargo run
 
 # Run with live backend
@@ -91,9 +83,8 @@ cargo run
 
 ---
 
-## How to Pick Up Work
+## Workflow & Verification
 
-1. Check `git status` and [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) to identify the current active milestone.
-2. Implement one milestone at a time without skipping ahead or leaving broken `cargo check` / `cargo test`.
-3. Follow the exact schemas, prompts, and traits in `docs/pr-reviewer-spec/01..06`—do not invent alternative prompt formats or JSONL schemas.
-4. Before finishing a milestone, run `cargo check`, `cargo test`, `cargo clippy --all-targets`, and verify `STITCH_REVIEW_MOCK=1 cargo run` launches cleanly.
+1. Check `git status`, [README.md](README.md), and the relevant `src/` modules before making changes.
+2. Preserve existing prompt formats (`src/engine/prompts.rs`), JSONL tool/output schemas (`src/infrastructure/copilot/tools.rs`), and SQLite schema compatibility (`src/infrastructure/database.rs`).
+3. Before finishing changes, run `cargo check`, `cargo test`, `cargo clippy --all-targets`, and verify `STITCH_REVIEW_MOCK=1 cargo run` launches cleanly when changing UI or backend code.
