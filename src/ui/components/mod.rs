@@ -3,6 +3,7 @@ pub mod dialogs;
 pub mod markdown_view;
 pub mod model_dropdown;
 pub mod phase_checklist;
+pub mod update_modal;
 
 use gpui_kit::{InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, div};
 

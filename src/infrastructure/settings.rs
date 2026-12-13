@@ -204,6 +204,20 @@ pub fn trim_settings(settings: &mut AppSettings) {
         })
         .collect();
     settings.author_personas = cleaned_personas;
+
+    settings.updates.skipped_version = settings
+        .updates
+        .skipped_version
+        .take()
+        .and_then(|raw| {
+            let trimmed = raw.trim();
+            let stripped = trimmed.strip_prefix('v').unwrap_or(trimmed).trim();
+            if stripped.is_empty() {
+                None
+            } else {
+                Some(stripped.to_string())
+            }
+        });
 }
 
 pub struct SettingsStore {
@@ -788,6 +802,37 @@ mod tests {
         std::fs::write(&settings_path, r#"{"copilotModel": "gpt-4.1"}"#).unwrap();
         let legacy = store.load().unwrap();
         assert!(legacy.onboarding_completed);
+        assert!(legacy.updates.auto_check);
+        assert!(legacy.updates.auto_download);
+        assert_eq!(legacy.updates.skipped_version, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_settings_trim_and_round_trip() {
+        let dir = temp_dir("updates_roundtrip");
+        let settings_path = dir.join("settings.json");
+        let store = SettingsStore::with_backend(
+            settings_path,
+            "stitch-review-test",
+            Arc::new(MemorySecretBackend::new()),
+        );
+
+        let mut settings = AppSettings::default();
+        settings.updates.auto_check = false;
+        settings.updates.auto_download = false;
+        settings.updates.skipped_version = Some("  v2027.1.5  ".to_string());
+
+        let saved = store
+            .save_with_secrets(settings, SecretUpdates::default())
+            .expect("save settings");
+        assert_eq!(saved.updates.skipped_version.as_deref(), Some("2027.1.5"));
+
+        let loaded = store.load().expect("load settings");
+        assert!(!loaded.updates.auto_check);
+        assert!(!loaded.updates.auto_download);
+        assert_eq!(loaded.updates.skipped_version.as_deref(), Some("2027.1.5"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

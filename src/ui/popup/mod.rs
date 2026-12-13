@@ -13,13 +13,15 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, Focusable as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription, Window, div, px,
+    AppContext as _, Context, Entity, Focusable as _, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, PathPromptOptions, Render, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, px,
 };
 
 use crate::backend::{BackendEvent, ReviewBackend, WorkerPoolStatus};
@@ -31,10 +33,12 @@ use crate::domain::{
 };
 use crate::infrastructure::git::resolve_repo_path;
 use crate::infrastructure::runtime::spawn_tokio;
+use crate::infrastructure::updater::UpdateStatus;
 use crate::ui::components::dialogs::{open_dirty_repo_dialog, open_stale_review_dialog};
 use crate::ui::components::model_dropdown::build_model_select_state;
-use crate::ui::settings_window::SettingsTab;
 use crate::ui::components::titlebar_button_slot;
+use crate::ui::components::update_modal::open_update_modal;
+use crate::ui::settings_window::SettingsTab;
 use crate::ui::popup::configure_subview::{
     ConfigureCallbacks, ConfigureDraftState, PersonaOption, render_configure_subview,
 };
@@ -118,6 +122,12 @@ impl ToolboxPopupView {
             }
         });
 
+        let mut subscriptions = vec![search_sub, activation_sub, appearance_sub];
+        if let Some(update_state) = WindowManager::update_state(cx) {
+            let update_sub = cx.observe(&update_state, |_, _, cx| cx.notify());
+            subscriptions.push(update_sub);
+        }
+
         let mut view = Self {
             backend: backend.clone(),
             active_tab: PrTab::Assigned,
@@ -140,7 +150,7 @@ impl ToolboxPopupView {
             models_gen: 0,
             initial_tab_resolved: false,
             has_been_active: window.is_window_active(),
-            _subscriptions: vec![search_sub, activation_sub, appearance_sub],
+            _subscriptions: subscriptions,
             _draft_subscriptions: Vec::new(),
         };
 
@@ -950,6 +960,128 @@ impl Render for ToolboxPopupView {
             }
         };
 
+        let update_strip = WindowManager::update_state(cx).and_then(|update_state| {
+            let status = update_state.read(cx).snapshot.status.clone();
+            let backend_for_modal = self.backend.clone();
+            let state_for_modal = update_state.clone();
+            match status {
+                UpdateStatus::Downloading {
+                    downloaded_bytes,
+                    total_bytes,
+                    ..
+                } => {
+                    let label = match total_bytes {
+                        Some(total) if total > 0 => {
+                            let pct = ((downloaded_bytes as f64 / total as f64) * 100.0)
+                                .round()
+                                .clamp(0.0, 100.0) as u64;
+                            format!("Downloading update {pct}%...")
+                        }
+                        _ => "Downloading update...".to_string(),
+                    };
+                    Some(
+                        h_flex()
+                            .id("popup-update-downloading-strip")
+                            .w_full()
+                            .px_3()
+                            .py_1p5()
+                            .gap_2()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .bg(theme.secondary)
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.secondary_hover))
+                            .on_click(move |_, window, cx| {
+                                open_update_modal(
+                                    backend_for_modal.clone(),
+                                    state_for_modal.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(Spinner::new().xsmall())
+                                    .child(label),
+                            )
+                            .child(div().text_xs().child("Details")),
+                    )
+                }
+                UpdateStatus::ReadyToInstall { info, .. } => Some(
+                    h_flex()
+                        .id("popup-update-ready-strip")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .bg(color_blue_surface())
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color_blue())
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| {
+                            open_update_modal(
+                                backend_for_modal.clone(),
+                                state_for_modal.clone(),
+                                window,
+                                cx,
+                            );
+                        })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(Icon::new(LucideIcon::Download).xsmall().text_color(color_blue()))
+                                .child(format!("Update v{} ready to install", info.version)),
+                        )
+                        .child(div().text_xs().child("Install")),
+                ),
+                UpdateStatus::Available { info, .. } => Some(
+                    h_flex()
+                        .id("popup-update-available-strip")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .bg(color_blue_surface())
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(color_blue())
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| {
+                            open_update_modal(
+                                backend_for_modal.clone(),
+                                state_for_modal.clone(),
+                                window,
+                                cx,
+                            );
+                        })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(Icon::new(LucideIcon::Download).xsmall().text_color(color_blue()))
+                                .child(format!("Update v{} available", info.version)),
+                        )
+                        .child(div().text_xs().child("View")),
+                ),
+                _ => None,
+            }
+        });
+
         v_flex()
             .size_full()
             .bg(theme.background)
@@ -1225,6 +1357,8 @@ impl Render for ToolboxPopupView {
                         ),
                 ),
             )
+            // Update status strip (if an update is available, downloading, or ready)
+            .when_some(update_strip, |el, strip| el.child(strip))
             // Bottom status bar
             .child(
                 h_flex()

@@ -18,6 +18,9 @@ use crate::domain::{
     is_review_stale, parse_any_pr_url, resolve_billing_multiplier, system_cpu_count,
 };
 use crate::infrastructure::runtime::runtime;
+use crate::infrastructure::updater::{
+    PlatformAsset, UpdateReleaseInfo, UpdateSnapshot, UpdateStatus,
+};
 
 #[derive(Debug, Clone)]
 struct MockPrRecord {
@@ -40,6 +43,7 @@ struct MockState {
     cancel_channels: HashMap<PrKey, watch::Sender<bool>>,
     active_sessions: usize,
     demo_started: bool,
+    update_snapshot: UpdateSnapshot,
 }
 
 pub struct MockBackend {
@@ -741,6 +745,180 @@ impl ReviewBackend for MockBackend {
             "phases/020-security.md".into(),
             "phases/030-maintainability.md".into(),
         ])
+    }
+
+    async fn get_update_snapshot(&self) -> anyhow::Result<UpdateSnapshot> {
+        Ok(self.state.read().await.update_snapshot.clone())
+    }
+
+    async fn check_for_updates(&self, is_manual: bool) -> anyhow::Result<()> {
+        let (auto_download, skipped_version) = {
+            let mut guard = self.state.write().await;
+            let busy = matches!(
+                guard.update_snapshot.status,
+                UpdateStatus::Checking
+                    | UpdateStatus::Downloading { .. }
+                    | UpdateStatus::Installing { .. }
+            ) || (!is_manual
+                && matches!(
+                    guard.update_snapshot.status,
+                    UpdateStatus::ReadyToInstall { .. }
+                ));
+            if busy {
+                return Ok(());
+            }
+            if is_manual {
+                guard.update_snapshot.status = UpdateStatus::Checking;
+                self.emit(BackendEvent::UpdateStatusChanged(
+                    guard.update_snapshot.clone(),
+                ));
+            }
+            (
+                guard.settings.updates.auto_download,
+                guard.settings.updates.skipped_version.clone(),
+            )
+        };
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let checked_at = Utc::now();
+
+        let mock_info = UpdateReleaseInfo {
+            version: "99.0.0".to_string(),
+            tag: "v99.0.0".to_string(),
+            release_url: "https://github.com/thealternator89/stitch-review-rs/releases/tag/v99.0.0"
+                .to_string(),
+            asset: Some(PlatformAsset {
+                asset: "Stitch-Review-Setup.exe".to_string(),
+                url: "https://github.com/thealternator89/stitch-review-rs/releases/download/v99.0.0/Stitch-Review-Setup.exe".to_string(),
+                sha256: "a".repeat(64),
+                size: Some(24 * 1024 * 1024),
+            }),
+        };
+
+        let should_auto_download = {
+            let mut guard = self.state.write().await;
+            guard.update_snapshot.last_check = Some(checked_at);
+            if !is_manual && skipped_version.as_deref() == Some("99.0.0") {
+                guard.update_snapshot.status = UpdateStatus::UpToDate { checked_at };
+                self.emit(BackendEvent::UpdateStatusChanged(
+                    guard.update_snapshot.clone(),
+                ));
+                false
+            } else if auto_download {
+                true
+            } else {
+                guard.update_snapshot.status = UpdateStatus::Available {
+                    info: mock_info.clone(),
+                    can_auto_install: true,
+                };
+                self.emit(BackendEvent::UpdateStatusChanged(
+                    guard.update_snapshot.clone(),
+                ));
+                false
+            }
+        };
+
+        if should_auto_download {
+            self.download_update(mock_info).await?;
+        }
+        Ok(())
+    }
+
+    async fn download_update(&self, info: UpdateReleaseInfo) -> anyhow::Result<()> {
+        let total = info
+            .asset
+            .as_ref()
+            .and_then(|a| a.size)
+            .unwrap_or(24 * 1024 * 1024);
+        {
+            let mut guard = self.state.write().await;
+            if matches!(
+                guard.update_snapshot.status,
+                UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }
+            ) {
+                return Ok(());
+            }
+            guard.update_snapshot.status = UpdateStatus::Downloading {
+                info: info.clone(),
+                downloaded_bytes: 0,
+                total_bytes: Some(total),
+            };
+            self.emit(BackendEvent::UpdateStatusChanged(
+                guard.update_snapshot.clone(),
+            ));
+        }
+
+        let state_arc = self.state.clone();
+        let tx = self.events_tx.clone();
+        runtime().spawn(async move {
+            for step in 1..=4 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let mut guard = state_arc.write().await;
+                if !matches!(guard.update_snapshot.status, UpdateStatus::Downloading { .. }) {
+                    return;
+                }
+                guard.update_snapshot.status = UpdateStatus::Downloading {
+                    info: info.clone(),
+                    downloaded_bytes: (total * step) / 4,
+                    total_bytes: Some(total),
+                };
+                let _ = tx.send(BackendEvent::UpdateStatusChanged(
+                    guard.update_snapshot.clone(),
+                ));
+            }
+            let mut guard = state_arc.write().await;
+            guard.update_snapshot.status = UpdateStatus::ReadyToInstall {
+                info,
+                installer_path: PathBuf::from("Stitch-Review-Setup-99.0.0.exe"),
+            };
+            let _ = tx.send(BackendEvent::UpdateStatusChanged(
+                guard.update_snapshot.clone(),
+            ));
+        });
+
+        Ok(())
+    }
+
+    async fn install_ready_update(&self) -> anyhow::Result<()> {
+        let info = {
+            let guard = self.state.read().await;
+            match &guard.update_snapshot.status {
+                UpdateStatus::ReadyToInstall { info, .. } => Some(info.clone()),
+                _ => None,
+            }
+        };
+        let msg = "Simulated install skipped in mock mode (STITCH_REVIEW_MOCK=1).".to_string();
+        let mut guard = self.state.write().await;
+        guard.update_snapshot.status = UpdateStatus::Error {
+            message: msg.clone(),
+            info,
+            checked_at: Utc::now(),
+        };
+        self.emit(BackendEvent::UpdateStatusChanged(
+            guard.update_snapshot.clone(),
+        ));
+        anyhow::bail!(msg)
+    }
+
+    async fn skip_update_version(&self, version: String) -> anyhow::Result<()> {
+        let mut guard = self.state.write().await;
+        guard.settings.updates.skipped_version = Some(version);
+        guard.update_snapshot.status = UpdateStatus::Idle;
+        let settings = guard.settings.clone();
+        let snap = guard.update_snapshot.clone();
+        drop(guard);
+        self.emit(BackendEvent::SettingsChanged(settings));
+        self.emit(BackendEvent::UpdateStatusChanged(snap));
+        Ok(())
+    }
+
+    async fn clear_skipped_update_version(&self) -> anyhow::Result<()> {
+        let mut guard = self.state.write().await;
+        guard.settings.updates.skipped_version = None;
+        let settings = guard.settings.clone();
+        drop(guard);
+        self.emit(BackendEvent::SettingsChanged(settings));
+        Ok(())
     }
 }
 
@@ -1555,6 +1733,11 @@ fn build_initial_mock_state() -> MockState {
         cancel_channels: HashMap::new(),
         active_sessions: 1,
         demo_started: false,
+        update_snapshot: UpdateSnapshot {
+            status: UpdateStatus::Idle,
+            last_check: None,
+            can_auto_install: true,
+        },
     }
 }
 

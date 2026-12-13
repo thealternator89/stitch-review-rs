@@ -7,15 +7,17 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar, h_flex,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 
 use crate::backend::{BackendEvent, ConnectorKind, ReviewBackend};
@@ -25,8 +27,11 @@ use crate::domain::{
     ThemeMode, UsageTelemetrySummary, default_parallelism, max_parallelism_limit,
     system_cpu_count, validate_personas,
 };
+use crate::infrastructure::constants::APP_VERSION;
 use crate::infrastructure::runtime::spawn_tokio;
+use crate::infrastructure::updater::UpdateStatus;
 use crate::ui::components::model_dropdown::{ModelOption, build_model_select_state};
+use crate::ui::components::update_modal::{open_update_modal, trigger_install_ready_update};
 use crate::ui::theme::{
     apply_theme_mode, color_amber, color_amber_surface, color_blue, color_blue_surface,
     color_green, color_green_surface, color_red, color_red_surface,
@@ -221,6 +226,12 @@ impl SettingsWindow {
             }
         });
 
+        let mut subscriptions = vec![wt_sub, root_sub, appearance_sub];
+        if let Some(update_state) = WindowManager::update_state(cx) {
+            let update_sub = cx.observe(&update_state, |_, _, cx| cx.notify());
+            subscriptions.push(update_sub);
+        }
+
         let mut view = Self {
             backend: backend.clone(),
             active_tab: SettingsTab::General,
@@ -248,7 +259,7 @@ impl SettingsWindow {
             repos_root_input,
             models_gen: 0,
             auth_gen: 0,
-            _subscriptions: vec![wt_sub, root_sub, appearance_sub],
+            _subscriptions: subscriptions,
             _slider_subs: vec![g_sub, p_sub],
             _model_sub: None,
             _persona_subs: Vec::new(),
@@ -1792,6 +1803,61 @@ impl SettingsWindow {
             (Some(900), "15 min"),
         ];
 
+        let update_ui_entity = WindowManager::update_state(cx);
+        let (update_snapshot, has_active_reviews) = match update_ui_entity.as_ref() {
+            Some(ent) => {
+                let s = ent.read(cx);
+                (s.snapshot.clone(), s.active_jobs > 0 || s.queued_jobs > 0)
+            }
+            None => (Default::default(), false),
+        };
+        let update_status = update_snapshot.status.clone();
+        let last_update_check = update_snapshot.last_check;
+        let can_auto_install_updates = update_snapshot.can_auto_install;
+        let auto_check_updates = self.settings.updates.auto_check;
+        let auto_download_updates = self.settings.updates.auto_download;
+        let skipped_update_version = self.settings.updates.skipped_version.clone();
+
+        let is_updater_disabled = matches!(update_status, UpdateStatus::Disabled { .. });
+        let is_checking_updates = matches!(update_status, UpdateStatus::Checking);
+        let is_downloading_update = matches!(update_status, UpdateStatus::Downloading { .. });
+        let is_installing_update = matches!(update_status, UpdateStatus::Installing { .. });
+
+        let update_status_text = match &update_status {
+            UpdateStatus::Disabled { reason } => reason.clone(),
+            UpdateStatus::Idle => match last_update_check {
+                Some(ts) => format!("Last checked at {}", ts.format("%H:%M UTC")),
+                None => "Not checked yet.".to_string(),
+            },
+            UpdateStatus::Checking => "Checking for updates...".to_string(),
+            UpdateStatus::UpToDate { checked_at } => {
+                format!("Up to date (checked at {}).", checked_at.format("%H:%M UTC"))
+            }
+            UpdateStatus::Available { info, .. } => {
+                format!("Update v{} is available.", info.version)
+            }
+            UpdateStatus::Downloading {
+                info,
+                downloaded_bytes,
+                total_bytes,
+            } => match total_bytes {
+                Some(total) if *total > 0 => {
+                    let pct = ((*downloaded_bytes as f64 / *total as f64) * 100.0)
+                        .round()
+                        .clamp(0.0, 100.0) as u64;
+                    format!("Downloading v{} ({pct}%)...", info.version)
+                }
+                _ => format!("Downloading v{}...", info.version),
+            },
+            UpdateStatus::ReadyToInstall { info, .. } => {
+                format!("Update v{} is ready to install.", info.version)
+            }
+            UpdateStatus::Installing { info } => {
+                format!("Preparing v{} installer...", info.version)
+            }
+            UpdateStatus::Error { message, .. } => format!("Update check failed: {message}"),
+        };
+
         v_flex()
             .w_full()
             .gap_4()
@@ -1984,6 +2050,259 @@ impl SettingsWindow {
                                     }),
                             ),
                     ),
+            )
+            // Application Updates
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_3()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.sidebar)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .child("Application Updates"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Check GitHub Releases for new versions of Stitch Review."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(theme.radius)
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("Version {APP_VERSION}")),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .p_3()
+                            .rounded(theme.radius)
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(theme.border)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .when(
+                                        is_checking_updates
+                                            || is_downloading_update
+                                            || is_installing_update,
+                                        |row| row.child(Spinner::new().xsmall()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(update_status_text),
+                                    ),
+                            )
+                            .child(match &update_status {
+                                UpdateStatus::ReadyToInstall { .. } => {
+                                    let backend_install = self.backend.clone();
+                                    let state_opt = update_ui_entity.clone();
+                                    Button::new("settings-restart-install-update")
+                                        .primary()
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::RefreshCw).xsmall())
+                                        .label("Restart & Install")
+                                        .on_click(move |_, window, cx| {
+                                            if has_active_reviews {
+                                                if let Some(ref st) = state_opt {
+                                                    open_update_modal(
+                                                        backend_install.clone(),
+                                                        st.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            } else {
+                                                trigger_install_ready_update(
+                                                    backend_install.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        })
+                                }
+                                UpdateStatus::Available { .. }
+                                | UpdateStatus::Downloading { .. } => {
+                                    let backend_view = self.backend.clone();
+                                    let state_opt = update_ui_entity.clone();
+                                    Button::new("settings-view-update")
+                                        .outline()
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::Download).xsmall())
+                                        .label("View Update")
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(ref st) = state_opt {
+                                                open_update_modal(
+                                                    backend_view.clone(),
+                                                    st.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        })
+                                }
+                                _ => {
+                                    let backend_check = self.backend.clone();
+                                    Button::new("settings-check-updates")
+                                        .small()
+                                        .disabled(
+                                            is_updater_disabled
+                                                || is_checking_updates
+                                                || is_installing_update,
+                                        )
+                                        .loading(is_checking_updates)
+                                        .icon(Icon::new(LucideIcon::RefreshCw).xsmall())
+                                        .label(if is_checking_updates {
+                                            "Checking..."
+                                        } else {
+                                            "Check for Updates"
+                                        })
+                                        .on_click(move |_, _, _| {
+                                            let b = backend_check.clone();
+                                            drop(spawn_tokio(async move {
+                                                let _ = b.check_for_updates(true).await;
+                                            }));
+                                        })
+                                }
+                            }),
+                    )
+                    .child(div().h(px(1.)).w_full().bg(theme.border))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .w_full()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("Automatically check for updates"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Periodically check GitHub Releases in the background."),
+                                    ),
+                            )
+                            .child(
+                                div().flex_shrink_0().child(
+                                    Switch::new("updates-auto-check-switch")
+                                        .checked(auto_check_updates)
+                                        .on_change(cx.listener(|this, checked, _, cx| {
+                                            this.settings.updates.auto_check = *checked;
+                                            this.persist_settings_only(cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .w_full()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("Automatically download updates in background"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(if can_auto_install_updates {
+                                                "Download and verify new installers automatically before prompting to restart."
+                                            } else {
+                                                "Download and verify new installers automatically (auto-install is currently Windows-only)."
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div().flex_shrink_0().child(
+                                    Switch::new("updates-auto-download-switch")
+                                        .checked(auto_download_updates)
+                                        .on_change(cx.listener(|this, checked, _, cx| {
+                                            this.settings.updates.auto_download = *checked;
+                                            this.persist_settings_only(cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                            ),
+                    )
+                    .when_some(skipped_update_version, |card, skipped_ver| {
+                        let backend_clear = self.backend.clone();
+                        card.child(div().h(px(1.)).w_full().bg(theme.border)).child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("Skipped version v{skipped_ver}")),
+                                )
+                                .child(
+                                    Button::new("clear-skipped-update-version")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Clear")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.settings.updates.skipped_version = None;
+                                            let b = backend_clear.clone();
+                                            drop(spawn_tokio(async move {
+                                                let _ = b.clear_skipped_update_version().await;
+                                            }));
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    }),
             )
             .into_any_element()
     }

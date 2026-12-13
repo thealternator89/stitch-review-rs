@@ -13,6 +13,7 @@ use crate::domain::{
     ReviewProgressSnapshot, SecretUpdates, UsageTelemetrySummary, WorktreeCheckResult,
     WorktreeCleanResult,
 };
+use crate::infrastructure::updater::{UpdateReleaseInfo, UpdateSnapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectorKind {
@@ -44,6 +45,7 @@ pub enum BackendEvent {
     AuthStatusChanged(CopilotAuthStatus),
     GitHubLoginUpdated(GitHubLoginState),
     SettingsChanged(AppSettings),
+    UpdateStatusChanged(UpdateSnapshot),
 }
 
 #[async_trait]
@@ -112,4 +114,11 @@ pub trait ReviewBackend: Send + Sync {
 
     async fn has_stitch_config(&self) -> bool;
     async fn create_starter_phases(&self) -> anyhow::Result<Vec<String>>;
+
+    async fn get_update_snapshot(&self) -> anyhow::Result<UpdateSnapshot>;
+    async fn check_for_updates(&self, is_manual: bool) -> anyhow::Result<()>;
+    async fn download_update(&self, info: UpdateReleaseInfo) -> anyhow::Result<()>;
+    async fn install_ready_update(&self) -> anyhow::Result<()>;
+    async fn skip_update_version(&self, version: String) -> anyhow::Result<()>;
+    async fn clear_skipped_update_version(&self) -> anyhow::Result<()>;
 }

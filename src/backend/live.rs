@@ -35,6 +35,10 @@ use crate::infrastructure::providers::{
 use crate::infrastructure::runtime::runtime;
 use crate::infrastructure::settings::SettingsStore;
 use crate::infrastructure::sleep_guard::SleepGuardManager;
+use crate::infrastructure::updater::{
+    CheckResult, DownloadProgress, UpdateReleaseInfo, UpdateSnapshot, UpdateStatus, UpdaterMode,
+    UpdaterService,
+};
 
 #[derive(Debug, Default)]
 struct RemotePrCache {
@@ -59,6 +63,9 @@ pub struct LiveBackend {
     oauth_cancel_tx: Arc<tokio::sync::Mutex<Option<watch::Sender<bool>>>>,
     auto_poll_tx: watch::Sender<Option<u64>>,
     events_tx: broadcast::Sender<BackendEvent>,
+    updater: Arc<UpdaterService>,
+    update_state: Arc<RwLock<UpdateSnapshot>>,
+    update_check_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl LiveBackend {
@@ -152,6 +159,18 @@ impl LiveBackend {
             events_tx.clone(),
             rt_handle,
         ));
+        let updater = Arc::new(UpdaterService::new());
+        let initial_update_status = match updater.mode() {
+            UpdaterMode::Disabled { reason } => UpdateStatus::Disabled {
+                reason: reason.clone(),
+            },
+            _ => UpdateStatus::Idle,
+        };
+        let update_state = Arc::new(RwLock::new(UpdateSnapshot {
+            status: initial_update_status,
+            last_check: None,
+            can_auto_install: updater.can_auto_install(),
+        }));
         Ok(Self {
             settings_store,
             db,
@@ -165,6 +184,9 @@ impl LiveBackend {
             oauth_cancel_tx: Arc::new(tokio::sync::Mutex::new(None)),
             auto_poll_tx,
             events_tx,
+            updater,
+            update_state,
+            update_check_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -213,6 +235,30 @@ impl LiveBackend {
                         }
                     }
                 }
+            }
+        });
+
+        let update_self = Arc::clone(self);
+        runtime().spawn(async move {
+            if update_self.updater.is_disabled() {
+                let settings = update_self.cached_settings.read().await.clone();
+                update_self
+                    .updater
+                    .log_dev_disabled_startup(&settings.updates);
+                return;
+            }
+
+            let updater_for_cleanup = update_self.updater.clone();
+            let _ = tokio::task::spawn_blocking(move || updater_for_cleanup.cleanup_stale_installers())
+                .await;
+
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            loop {
+                let auto_check = update_self.cached_settings.read().await.updates.auto_check;
+                if auto_check && let Err(err) = update_self.check_for_updates(false).await {
+                    eprintln!("[updater] Background update check failed: {err}");
+                }
+                tokio::time::sleep(Duration::from_secs(4 * 60 * 60)).await;
             }
         });
     }
@@ -1274,6 +1320,248 @@ impl ReviewBackend for LiveBackend {
             crate::infrastructure::phase_loader::create_starter_phases_in_dir(&dir)
         })
         .await?
+    }
+
+    async fn get_update_snapshot(&self) -> anyhow::Result<UpdateSnapshot> {
+        Ok(self.update_state.read().await.clone())
+    }
+
+    async fn check_for_updates(&self, is_manual: bool) -> anyhow::Result<()> {
+        if self.updater.is_disabled() {
+            return Ok(());
+        }
+        let Ok(_check_guard) = self.update_check_lock.try_lock() else {
+            return Ok(());
+        };
+
+        {
+            let mut guard = self.update_state.write().await;
+            let busy = matches!(
+                guard.status,
+                UpdateStatus::Checking
+                    | UpdateStatus::Downloading { .. }
+                    | UpdateStatus::Installing { .. }
+            ) || (!is_manual && matches!(guard.status, UpdateStatus::ReadyToInstall { .. }));
+            if busy {
+                return Ok(());
+            }
+            if is_manual {
+                guard.status = UpdateStatus::Checking;
+                let snap = guard.clone();
+                drop(guard);
+                self.emit(BackendEvent::UpdateStatusChanged(snap));
+            }
+        }
+
+        let (auto_download, skipped_version) = {
+            let s = self.cached_settings.read().await;
+            (s.updates.auto_download, s.updates.skipped_version.clone())
+        };
+
+        let result = self.updater.check_for_update().await;
+        let checked_at = Utc::now();
+        let mut auto_download_target: Option<UpdateReleaseInfo> = None;
+
+        {
+            let mut guard = self.update_state.write().await;
+            guard.last_check = Some(checked_at);
+            match result {
+                Ok(CheckResult::UpToDate) => {
+                    guard.status = UpdateStatus::UpToDate { checked_at };
+                }
+                Ok(CheckResult::UpdateAvailable(info)) => {
+                    let is_skipped = !is_manual
+                        && skipped_version.as_deref() == Some(info.version.as_str());
+                    if is_skipped {
+                        guard.status = UpdateStatus::UpToDate { checked_at };
+                    } else {
+                        let can_auto_install =
+                            self.updater.can_auto_install() && info.asset.is_some();
+                        if can_auto_install && auto_download {
+                            auto_download_target = Some(info);
+                        } else {
+                            guard.status = UpdateStatus::Available {
+                                info,
+                                can_auto_install,
+                            };
+                        }
+                    }
+                }
+                Err(err) => {
+                    if is_manual {
+                        guard.status = UpdateStatus::Error {
+                            message: err.to_string(),
+                            info: None,
+                            checked_at,
+                        };
+                    } else {
+                        eprintln!("[updater] Background update check failed: {err}");
+                        if matches!(guard.status, UpdateStatus::Checking) {
+                            guard.status = UpdateStatus::Idle;
+                        }
+                    }
+                }
+            }
+            let snap = guard.clone();
+            drop(guard);
+            self.emit(BackendEvent::UpdateStatusChanged(snap));
+        }
+
+        drop(_check_guard);
+        if let Some(info) = auto_download_target {
+            self.download_update(info).await?;
+        }
+        Ok(())
+    }
+
+    async fn download_update(&self, info: UpdateReleaseInfo) -> anyhow::Result<()> {
+        {
+            let mut guard = self.update_state.write().await;
+            if matches!(
+                guard.status,
+                UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }
+            ) {
+                return Ok(());
+            }
+            guard.status = UpdateStatus::Downloading {
+                info: info.clone(),
+                downloaded_bytes: 0,
+                total_bytes: info.asset.as_ref().and_then(|a| a.size),
+            };
+            let snap = guard.clone();
+            drop(guard);
+            self.emit(BackendEvent::UpdateStatusChanged(snap));
+        }
+
+        let (progress_tx, mut progress_rx) =
+            tokio::sync::mpsc::unbounded_channel::<DownloadProgress>();
+        let state_for_progress = self.update_state.clone();
+        let tx_for_progress = self.events_tx.clone();
+        let info_for_progress = info.clone();
+        runtime().spawn(async move {
+            while let Some(progress) = progress_rx.recv().await {
+                let mut guard = state_for_progress.write().await;
+                if matches!(guard.status, UpdateStatus::Downloading { .. }) {
+                    guard.status = UpdateStatus::Downloading {
+                        info: info_for_progress.clone(),
+                        downloaded_bytes: progress.downloaded_bytes,
+                        total_bytes: progress.total_bytes,
+                    };
+                    let snap = guard.clone();
+                    drop(guard);
+                    let _ = tx_for_progress.send(BackendEvent::UpdateStatusChanged(snap));
+                }
+            }
+        });
+
+        let updater = self.updater.clone();
+        let state_for_dl = self.update_state.clone();
+        let tx_for_dl = self.events_tx.clone();
+        runtime().spawn(async move {
+            let res = updater.download_and_verify(&info, progress_tx).await;
+            let mut guard = state_for_dl.write().await;
+            match res {
+                Ok(installer_path) => {
+                    guard.status = UpdateStatus::ReadyToInstall {
+                        info,
+                        installer_path,
+                    };
+                }
+                Err(err) => {
+                    guard.status = UpdateStatus::Error {
+                        message: err.to_string(),
+                        info: Some(info),
+                        checked_at: Utc::now(),
+                    };
+                }
+            }
+            let snap = guard.clone();
+            drop(guard);
+            let _ = tx_for_dl.send(BackendEvent::UpdateStatusChanged(snap));
+        });
+
+        Ok(())
+    }
+
+    async fn install_ready_update(&self) -> anyhow::Result<()> {
+        let (info, installer_path) = {
+            let mut guard = self.update_state.write().await;
+            let UpdateStatus::ReadyToInstall {
+                info,
+                installer_path,
+            } = &guard.status
+            else {
+                anyhow::bail!("No downloaded update is ready to install.");
+            };
+            let info = info.clone();
+            let installer_path = installer_path.clone();
+            guard.status = UpdateStatus::Installing { info: info.clone() };
+            let snap = guard.clone();
+            drop(guard);
+            self.emit(BackendEvent::UpdateStatusChanged(snap));
+            (info, installer_path)
+        };
+
+        let Some(expected_sha256) = info.asset.as_ref().map(|a| a.sha256.clone()) else {
+            let err_msg = "Missing installer checksum metadata.".to_string();
+            let mut guard = self.update_state.write().await;
+            guard.status = UpdateStatus::Error {
+                message: err_msg.clone(),
+                info: Some(info),
+                checked_at: Utc::now(),
+            };
+            let snap = guard.clone();
+            drop(guard);
+            self.emit(BackendEvent::UpdateStatusChanged(snap));
+            anyhow::bail!(err_msg);
+        };
+
+        self.scheduler.cancel_all().await;
+        self.copilot.stop().await;
+
+        let updater = self.updater.clone();
+        let spawn_res = tokio::task::spawn_blocking(move || {
+            updater.spawn_windows_installer(&installer_path, &expected_sha256)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("update install task failed: {e}"))
+        .and_then(|r| r);
+
+        if let Err(err) = spawn_res {
+            let err_msg = err.to_string();
+            let mut guard = self.update_state.write().await;
+            guard.status = UpdateStatus::Error {
+                message: err_msg.clone(),
+                info: Some(info),
+                checked_at: Utc::now(),
+            };
+            let snap = guard.clone();
+            drop(guard);
+            self.emit(BackendEvent::UpdateStatusChanged(snap));
+            anyhow::bail!(err_msg);
+        }
+
+        Ok(())
+    }
+
+    async fn skip_update_version(&self, version: String) -> anyhow::Result<()> {
+        let mut settings = self.cached_settings.read().await.clone();
+        settings.updates.skipped_version = Some(version);
+        self.save_settings(settings, SecretUpdates::default()).await?;
+        if !self.updater.is_disabled() {
+            let mut guard = self.update_state.write().await;
+            guard.status = UpdateStatus::Idle;
+            let snap = guard.clone();
+            drop(guard);
+            self.emit(BackendEvent::UpdateStatusChanged(snap));
+        }
+        Ok(())
+    }
+
+    async fn clear_skipped_update_version(&self) -> anyhow::Result<()> {
+        let mut settings = self.cached_settings.read().await.clone();
+        settings.updates.skipped_version = None;
+        self.save_settings(settings, SecretUpdates::default()).await
     }
 }
 

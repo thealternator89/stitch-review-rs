@@ -1,4 +1,6 @@
 pub const APP_VERSION: &str = env!("STITCH_APP_VERSION");
+pub const UPDATE_MANIFEST_URL: &str =
+    "https://github.com/thealternator89/stitch-review-rs/releases/latest/download/update-manifest.json";
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub const APP_DISPLAY_NAME: &str = "Stitch Review";

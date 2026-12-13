@@ -62,12 +62,16 @@ fn main() {
             }
         };
 
+    let initial_update_snapshot = runtime()
+        .block_on(backend.get_update_snapshot())
+        .unwrap_or_default();
+
     gpui_kit::application()
         .with_assets(branding::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             branding::install_platform_app_icon();
-            WindowManager::init(backend.clone(), initial_theme, cx);
+            WindowManager::init(backend.clone(), initial_theme, initial_update_snapshot, cx);
 
             // Create system tray icon on the main thread inside run().
             let (tray_tx, mut tray_rx) = mpsc::unbounded_channel();
@@ -88,6 +92,9 @@ fn main() {
                         TrayAction::TogglePopup(anchor) => WindowManager::toggle_popup(anchor, cx),
                         TrayAction::OpenPopup => WindowManager::open_popup(None, cx),
                         TrayAction::OpenSettings => WindowManager::open_settings_window(cx),
+                        TrayAction::CheckForUpdates => {
+                            WindowManager::check_for_updates_from_tray(cx)
+                        }
                         TrayAction::OpenWizard => WindowManager::open_onboarding_window(false, cx),
                         TrayAction::Quit => cx.quit(),
                     });
@@ -100,6 +107,12 @@ fn main() {
             let backend_for_tray = backend.clone();
             cx.spawn(async move |cx| {
                 while let Ok(ev) = backend_rx.recv().await {
+                    if let BackendEvent::UpdateStatusChanged(snap) = ev {
+                        cx.update(|cx| {
+                            WindowManager::set_update_snapshot(snap, cx);
+                        });
+                        continue;
+                    }
                     if matches!(
                         ev,
                         BackendEvent::PrListChanged
@@ -118,6 +131,7 @@ fn main() {
                             .map(|list| list.iter().any(|i| i.last_error.is_some()))
                             .unwrap_or(false);
                         cx.update(|cx| {
+                            WindowManager::set_worker_counts(active_jobs, pending_jobs, cx);
                             WindowManager::update_tray_status(
                                 active_jobs,
                                 pending_jobs,

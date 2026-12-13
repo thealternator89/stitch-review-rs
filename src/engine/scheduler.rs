@@ -572,6 +572,20 @@ impl ReviewQueueScheduler {
         Ok(())
     }
 
+    pub async fn cancel_all(&self) {
+        let mut state = self.inner.state.lock().await;
+        while let Some(removed) = state.pending_queue.pop_front() {
+            let _ = removed.cancel_tx.send(true);
+        }
+        for active in state.active_jobs.values_mut() {
+            let _ = active.cancel_tx.send(true);
+            active.status_snippet = Some("Cancelling review for update...".to_string());
+        }
+        self.inner.emit_worker_status_if_changed_locked(&mut state);
+        drop(state);
+        self.inner.wake_notify.notify_one();
+    }
+
     pub async fn dismiss_error(&self, pr_key: &PrKey) -> anyhow::Result<()> {
         let removed = {
             let mut state = self.inner.state.lock().await;

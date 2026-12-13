@@ -11,6 +11,9 @@ use gpui_kit::{
 
 use crate::backend::ReviewBackend;
 use crate::domain::{PrKey, PrMetadata, SecretUpdates, ThemeMode};
+use crate::infrastructure::runtime::spawn_tokio;
+use crate::infrastructure::updater::{UpdateSnapshot, UpdateStatus};
+use crate::ui::components::update_modal::open_update_modal;
 use crate::ui::onboarding_wizard::OnboardingWizardWindow;
 use crate::ui::popup::ToolboxPopupView;
 use crate::ui::review_window::ReviewResultsWindow;
@@ -40,6 +43,12 @@ impl Drop for ModalGuard {
     }
 }
 
+pub struct UpdateUiState {
+    pub snapshot: UpdateSnapshot,
+    pub active_jobs: usize,
+    pub queued_jobs: usize,
+}
+
 pub struct WindowManager {
     pub backend: Arc<dyn ReviewBackend>,
     pub tray: Option<TrayController>,
@@ -47,6 +56,7 @@ pub struct WindowManager {
     pub review_windows: HashMap<PrKey, (AnyWindowHandle, Entity<ReviewResultsWindow>)>,
     pub settings_window: Option<(AnyWindowHandle, Entity<SettingsWindow>)>,
     pub onboarding_window: Option<(AnyWindowHandle, Entity<OnboardingWizardWindow>)>,
+    pub update_state: Entity<UpdateUiState>,
     pub active_modal_count: Arc<AtomicUsize>,
     pub current_theme: ThemeMode,
     pub last_blur_dismiss_at: Option<Instant>,
@@ -56,7 +66,17 @@ pub struct WindowManager {
 impl Global for WindowManager {}
 
 impl WindowManager {
-    pub fn init(backend: Arc<dyn ReviewBackend>, theme: ThemeMode, cx: &mut App) {
+    pub fn init(
+        backend: Arc<dyn ReviewBackend>,
+        theme: ThemeMode,
+        initial_update_snapshot: UpdateSnapshot,
+        cx: &mut App,
+    ) {
+        let update_state = cx.new(|_| UpdateUiState {
+            snapshot: initial_update_snapshot,
+            active_jobs: 0,
+            queued_jobs: 0,
+        });
         cx.set_global(Self {
             backend,
             tray: None,
@@ -64,11 +84,71 @@ impl WindowManager {
             review_windows: HashMap::new(),
             settings_window: None,
             onboarding_window: None,
+            update_state,
             active_modal_count: Arc::new(AtomicUsize::new(0)),
             current_theme: theme,
             last_blur_dismiss_at: None,
             popup_opened_at: None,
         });
+    }
+
+    pub fn update_state(cx: &App) -> Option<Entity<UpdateUiState>> {
+        cx.try_global::<Self>().map(|wm| wm.update_state.clone())
+    }
+
+    pub fn set_update_snapshot(snapshot: UpdateSnapshot, cx: &mut App) {
+        if let Some(entity) = Self::update_state(cx) {
+            entity.update(cx, |state, cx| {
+                state.snapshot = snapshot;
+                cx.notify();
+            });
+        }
+    }
+
+    pub fn set_worker_counts(active_jobs: usize, queued_jobs: usize, cx: &mut App) {
+        if let Some(entity) = Self::update_state(cx) {
+            entity.update(cx, |state, cx| {
+                if state.active_jobs != active_jobs || state.queued_jobs != queued_jobs {
+                    state.active_jobs = active_jobs;
+                    state.queued_jobs = queued_jobs;
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    pub fn check_for_updates_from_tray(cx: &mut App) {
+        Self::open_settings_window_to_tab(SettingsTab::General, cx);
+        let Some((backend, update_state, settings_handle)) = cx.try_global::<Self>().map(|wm| {
+            (
+                wm.backend.clone(),
+                wm.update_state.clone(),
+                wm.settings_window.as_ref().map(|(h, _)| *h),
+            )
+        }) else {
+            return;
+        };
+
+        let status = update_state.read(cx).snapshot.status.clone();
+        match status {
+            UpdateStatus::Available { .. }
+            | UpdateStatus::Downloading { .. }
+            | UpdateStatus::ReadyToInstall { .. } => {
+                if let Some(handle) = settings_handle {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        open_update_modal(backend, update_state, window, cx);
+                    });
+                }
+            }
+            UpdateStatus::Disabled { .. }
+            | UpdateStatus::Checking
+            | UpdateStatus::Installing { .. } => {}
+            _ => {
+                drop(spawn_tokio(async move {
+                    let _ = backend.check_for_updates(true).await;
+                }));
+            }
+        }
     }
 
     pub fn set_tray(tray: TrayController, cx: &mut App) {
