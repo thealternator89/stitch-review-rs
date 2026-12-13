@@ -407,10 +407,10 @@ impl WindowManager {
             return;
         };
 
-        let bounds = Bounds::centered(None, size(px(760.), px(620.)), cx);
+        let bounds = Bounds::centered(None, size(px(880.), px(760.)), cx);
         let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(640.), px(500.))),
+            window_min_size: Some(size(px(720.), px(560.))),
             ..TitleBar::window_options()
         };
         options.titlebar = Some(TitlebarOptions {

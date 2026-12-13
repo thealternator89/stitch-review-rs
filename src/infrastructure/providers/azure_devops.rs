@@ -14,6 +14,7 @@ use crate::infrastructure::providers::{
 };
 
 const AZURE_API_VERSION: &str = "7.1";
+const AZURE_CONNECTION_DATA_API_VERSION: &str = "7.1-preview.1";
 
 #[derive(Debug, Clone)]
 pub struct AzureDevOpsClient {
@@ -61,15 +62,20 @@ impl AzureDevOpsClient {
     }
 
     async fn fetch_connection_user(&self) -> anyhow::Result<(String, String)> {
-        let url = format!(
-            "{}/_apis/connectionData?api-version={AZURE_API_VERSION}",
-            self.org_url
-        );
+        let url = connection_data_url(&self.org_url);
         let resp = self.get(&url).send().await?;
         let status = resp.status();
+        if status == reqwest::StatusCode::NON_AUTHORITATIVE_INFORMATION
+            || status == reqwest::StatusCode::UNAUTHORIZED
+        {
+            anyhow::bail!(
+                "Azure DevOps authentication failed (HTTP {status}). Check that your PAT is valid and not expired."
+            );
+        }
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Azure DevOps connectionData failed (HTTP {status}): {body}");
+            let detail = format_azure_error_body(&body);
+            anyhow::bail!("Azure DevOps connectionData failed (HTTP {status}): {detail}");
         }
         let json: Value = resp.json().await?;
         let user = json
@@ -108,8 +114,9 @@ impl AzureDevOpsClient {
             let status = resp.status();
             if !status.is_success() {
                 let body = resp.text().await.unwrap_or_default();
+                let detail = format_azure_error_body(&body);
                 anyhow::bail!(
-                    "Connected as {display_name}, but project '{}' check failed (HTTP {status}): {body}",
+                    "Connected as {display_name}, but project '{}' check failed (HTTP {status}): {detail}",
                     self.project
                 );
             }
@@ -283,7 +290,8 @@ impl CodeReviewProvider for AzureDevOpsClient {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Azure DevOps get_pr_details failed (HTTP {status}): {body}");
+            let detail = format_azure_error_body(&body);
+            anyhow::bail!("Azure DevOps get_pr_details failed (HTTP {status}): {detail}");
         }
         let json: Value = resp.json().await?;
         Ok(self.parse_pr_metadata(&json, &org_url, &project))
@@ -327,7 +335,8 @@ impl CodeReviewProvider for AzureDevOpsClient {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Azure DevOps get_project_prs failed (HTTP {status}): {body}");
+            let detail = format_azure_error_body(&body);
+            anyhow::bail!("Azure DevOps get_project_prs failed (HTTP {status}): {detail}");
         }
         let json: Value = resp.json().await?;
         let items = json
@@ -364,7 +373,8 @@ impl CodeReviewProvider for AzureDevOpsClient {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Azure DevOps get_linked_tickets failed (HTTP {status}): {body}");
+            let detail = format_azure_error_body(&body);
+            anyhow::bail!("Azure DevOps get_linked_tickets failed (HTTP {status}): {detail}");
         }
         let json: Value = resp.json().await?;
         let items = json
@@ -405,7 +415,8 @@ impl CodeReviewProvider for AzureDevOpsClient {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Azure DevOps get_pr_comment_threads failed (HTTP {status}): {body}");
+            let detail = format_azure_error_body(&body);
+            anyhow::bail!("Azure DevOps get_pr_comment_threads failed (HTTP {status}): {detail}");
         }
         let json: Value = resp.json().await?;
         Ok(parse_azure_threads_response(&json))
@@ -444,7 +455,8 @@ impl CodeReviewProvider for AzureDevOpsClient {
             let status = resp.status();
             if !status.is_success() {
                 let body = resp.text().await.unwrap_or_default();
-                anyhow::bail!("Azure DevOps reply comment failed (HTTP {status}): {body}");
+                let detail = format_azure_error_body(&body);
+                anyhow::bail!("Azure DevOps reply comment failed (HTTP {status}): {detail}");
             }
 
             let patch_url = format!(
@@ -496,7 +508,8 @@ impl CodeReviewProvider for AzureDevOpsClient {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Azure DevOps post_pr_comment failed (HTTP {status}): {body}");
+            let detail = format_azure_error_body(&body);
+            anyhow::bail!("Azure DevOps post_pr_comment failed (HTTP {status}): {detail}");
         }
         Ok(())
     }
@@ -514,7 +527,8 @@ impl IssueTrackerProvider for AzureDevOpsClient {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Azure DevOps fetch_ticket failed (HTTP {status}): {body}");
+            let detail = format_azure_error_body(&body);
+            anyhow::bail!("Azure DevOps fetch_ticket failed (HTTP {status}): {detail}");
         }
         let json: Value = resp.json().await?;
         let fields = json.get("fields").unwrap_or(&Value::Null);
@@ -558,7 +572,8 @@ impl IssueTrackerProvider for AzureDevOpsClient {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Azure DevOps search_tickets failed (HTTP {status}): {body}");
+            let detail = format_azure_error_body(&body);
+            anyhow::bail!("Azure DevOps search_tickets failed (HTTP {status}): {detail}");
         }
         let json: Value = resp.json().await?;
         let ids: Vec<String> = json
@@ -612,7 +627,8 @@ impl IssueTrackerProvider for AzureDevOpsClient {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Azure DevOps create_ticket failed (HTTP {status}): {body}");
+            let detail = format_azure_error_body(&body);
+            anyhow::bail!("Azure DevOps create_ticket failed (HTTP {status}): {detail}");
         }
         let json: Value = resp.json().await?;
         Ok(TicketData {
@@ -644,7 +660,8 @@ impl IssueTrackerProvider for AzureDevOpsClient {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Azure DevOps add_comment failed (HTTP {status}): {body}");
+            let detail = format_azure_error_body(&body);
+            anyhow::bail!("Azure DevOps add_comment failed (HTTP {status}): {detail}");
         }
         Ok(())
     }
@@ -920,6 +937,40 @@ pub fn parse_azure_threads_response(value: &Value) -> Vec<ExistingPrCommentThrea
     out
 }
 
+fn connection_data_url(org_url: &str) -> String {
+    format!("{org_url}/_apis/connectionData?api-version={AZURE_CONNECTION_DATA_API_VERSION}")
+}
+
+fn format_azure_error_body(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return "empty response body".to_string();
+    }
+    if let Ok(json) = serde_json::from_str::<Value>(trimmed)
+        && let Some(msg) = json
+            .get("message")
+            .or_else(|| json.get("Message"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return msg.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<!doctype html") || lower.starts_with("<html") {
+        return "Unexpected HTML response (check your Azure DevOps organization URL and PAT)."
+            .to_string();
+    }
+    let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX_LEN: usize = 240;
+    if collapsed.chars().count() > MAX_LEN {
+        let prefix: String = collapsed.chars().take(MAX_LEN).collect();
+        format!("{prefix}...")
+    } else {
+        collapsed
+    }
+}
+
 fn strip_refs_heads(r: &str) -> String {
     r.trim()
         .strip_prefix("refs/heads/")
@@ -1044,5 +1095,35 @@ mod tests {
         let meta = client.parse_pr_metadata(&item, "https://dev.azure.com/myorg", "myproj");
         assert_eq!(meta.head_commit_sha.as_deref(), Some("head1234"));
         assert_eq!(meta.merge_commit_sha.as_deref(), Some("merge5678"));
+    }
+
+    #[test]
+    fn connection_data_url_uses_preview_api_version() {
+        assert_eq!(
+            connection_data_url("https://dev.azure.com/my-org"),
+            "https://dev.azure.com/my-org/_apis/connectionData?api-version=7.1-preview.1"
+        );
+    }
+
+    #[test]
+    fn formats_azure_error_bodies_cleanly() {
+        assert_eq!(format_azure_error_body("   "), "empty response body");
+
+        let json_err = r#"{"$id":"1","message":"The resource cannot be found.","typeName":"Microsoft.VisualStudio.Services.WebApi.VssResourceNotFoundException"}"#;
+        assert_eq!(
+            format_azure_error_body(json_err),
+            "The resource cannot be found."
+        );
+
+        let html_err = "<!DOCTYPE html><html><head><title>Sign In</title></head></html>";
+        assert_eq!(
+            format_azure_error_body(html_err),
+            "Unexpected HTML response (check your Azure DevOps organization URL and PAT)."
+        );
+
+        let long_text = format!("  {}  ", "a".repeat(300));
+        let formatted = format_azure_error_body(&long_text);
+        assert_eq!(formatted.chars().count(), 243);
+        assert!(formatted.ends_with("..."));
     }
 }

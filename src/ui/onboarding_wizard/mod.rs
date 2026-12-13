@@ -116,15 +116,14 @@ impl OnboardingWizardWindow {
                 .masked(true)
                 .placeholder("GitHub Personal Access Token")
         });
-        let worktree_placeholder = if cfg!(windows) {
-            r"C:\stitch-worktrees (required)"
-        } else {
-            "/tmp/stitch-worktrees (required)"
-        };
-        let worktree_dir_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(worktree_placeholder));
-        let repos_root_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("/Users/dev/repos (optional)"));
+        let worktree_dir_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(format!("{} (required)", crate::ui::worktree_dir_placeholder()))
+        });
+        let repos_root_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(format!("{} (optional)", crate::ui::repos_root_placeholder()))
+        });
         let conf_url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("https://company.atlassian.net/wiki")
         });
@@ -2179,7 +2178,7 @@ impl Render for OnboardingWizardWindow {
                                         .gap_2()
                                         .p_2p5()
                                         .justify_between()
-                                        .items_center()
+                                        .items_start()
                                         .rounded(theme.radius)
                                         .bg(if ok {
                                             color_green_surface()
@@ -2196,6 +2195,7 @@ impl Render for OnboardingWizardWindow {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
+                                                .overflow_x_hidden()
                                                 .text_xs()
                                                 .text_color(if ok {
                                                     color_green()
@@ -2205,14 +2205,16 @@ impl Render for OnboardingWizardWindow {
                                                 .child(msg),
                                         )
                                         .child(
-                                            Button::new("wiz-banner-dismiss")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(Icon::new(LucideIcon::X).xsmall())
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.status_banner = None;
-                                                    cx.notify();
-                                                })),
+                                            div().flex_shrink_0().child(
+                                                Button::new("wiz-banner-dismiss")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(Icon::new(LucideIcon::X).xsmall())
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.status_banner = None;
+                                                        cx.notify();
+                                                    })),
+                                            ),
                                         ),
                                 )
                             })

@@ -13,9 +13,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Subscription, Window,
-    div, px,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 
 use crate::backend::{BackendEvent, ConnectorKind, ReviewBackend};
@@ -35,20 +35,20 @@ use crate::ui::window_manager::WindowManager;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
+    General,
     Connectors,
     Copilot,
     Personas,
     Concurrency,
-    General,
 }
 
 impl SettingsTab {
     const ALL: [SettingsTab; 5] = [
+        SettingsTab::General,
         SettingsTab::Connectors,
         SettingsTab::Copilot,
         SettingsTab::Personas,
         SettingsTab::Concurrency,
-        SettingsTab::General,
     ];
 
     fn label(self) -> &'static str {
@@ -143,9 +143,9 @@ impl SettingsWindow {
             cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("API Token"));
 
         let worktree_dir_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("/tmp/stitch-worktrees"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(crate::ui::worktree_dir_placeholder()));
         let repos_root_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("/Users/dev/repos"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(crate::ui::repos_root_placeholder()));
 
         let global_slider = cx.new(|_| {
             SliderState::new()
@@ -223,7 +223,7 @@ impl SettingsWindow {
 
         let mut view = Self {
             backend: backend.clone(),
-            active_tab: SettingsTab::Connectors,
+            active_tab: SettingsTab::General,
             settings: AppSettings::default(),
             models: Vec::new(),
             auth_status: CopilotAuthStatus::Checking,
@@ -1873,13 +1873,19 @@ impl SettingsWindow {
                     .child(div().text_sm().font_semibold().child("Phases & Usage Telemetry"))
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_3()
                             .justify_between()
                             .items_center()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .font_family(theme.mono_font_family.clone())
                                     .text_color(theme.muted_foreground)
+                                    .truncate()
                                     .child("~/.stitch/pr-reviewer/"),
                             )
                             .child(
@@ -2016,6 +2022,7 @@ impl Render for SettingsWindow {
                     // Left Navigation Rail
                     .child(
                         v_flex()
+                            .flex_shrink_0()
                             .w(px(190.))
                             .h_full()
                             .p_3()
@@ -2025,71 +2032,111 @@ impl Render for SettingsWindow {
                             .bg(theme.sidebar)
                             .children(SettingsTab::ALL.into_iter().map(|tab| {
                                 let selected = active_tab == tab;
-                                Button::new(gpui_kit::ElementId::Name(
-                                    format!("settings-nav-{}", tab.label()).into(),
-                                ))
-                                .small()
-                                .when(selected, |b| b.primary())
-                                .when(!selected, |b| b.ghost())
-                                .icon(Icon::new(tab.icon()).xsmall())
-                                .label(tab.label())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.active_tab = tab;
-                                    this.status_banner = None;
-                                    cx.notify();
-                                }))
+                                h_flex()
+                                    .id(gpui_kit::ElementId::Name(
+                                        format!("settings-nav-{}", tab.label()).into(),
+                                    ))
+                                    .w_full()
+                                    .items_center()
+                                    .justify_start()
+                                    .gap_2p5()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(theme.radius)
+                                    .cursor_pointer()
+                                    .when(selected, |el| {
+                                        el.bg(theme.primary).text_color(theme.primary_foreground)
+                                    })
+                                    .when(!selected, |el| {
+                                        el.text_color(theme.foreground)
+                                            .hover(|s| s.bg(theme.secondary))
+                                    })
+                                    .child(
+                                        Icon::new(tab.icon())
+                                            .xsmall()
+                                            .text_color(if selected {
+                                                theme.primary_foreground
+                                            } else {
+                                                theme.muted_foreground
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .when(selected, |d| d.font_semibold())
+                                            .child(tab.label()),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.active_tab = tab;
+                                        this.status_banner = None;
+                                        cx.notify();
+                                    }))
                             })),
                     )
                     // Right Scrollable Content Pane
                     .child(
-                        div().flex_1().h_full().overflow_y_scrollbar().child(
-                            v_flex()
-                                .w_full()
-                                .p_5()
-                                .gap_4()
-                                .when_some(self.status_banner.clone(), |el, (ok, msg)| {
-                                    el.child(
-                                        h_flex()
-                                            .w_full()
-                                            .p_2p5()
-                                            .justify_between()
-                                            .items_center()
-                                            .rounded(theme.radius)
-                                            .bg(if ok {
-                                                color_green_surface()
-                                            } else {
-                                                color_red_surface()
-                                            })
-                                            .border_1()
-                                            .border_color(if ok {
-                                                color_green()
-                                            } else {
-                                                color_red()
-                                            })
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(if ok {
-                                                        color_green()
-                                                    } else {
-                                                        color_red()
-                                                    })
-                                                    .child(msg),
-                                            )
-                                            .child(
-                                                Button::new("settings-banner-dismiss")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .icon(Icon::new(LucideIcon::X).xsmall())
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.status_banner = None;
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    )
-                                })
-                                .child(body),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .h_full()
+                            .overflow_y_scrollbar()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .p_5()
+                                    .gap_4()
+                                    .when_some(self.status_banner.clone(), |el, (ok, msg)| {
+                                        el.child(
+                                            h_flex()
+                                                .w_full()
+                                                .min_w_0()
+                                                .gap_2()
+                                                .p_2p5()
+                                                .justify_between()
+                                                .items_start()
+                                                .rounded(theme.radius)
+                                                .bg(if ok {
+                                                    color_green_surface()
+                                                } else {
+                                                    color_red_surface()
+                                                })
+                                                .border_1()
+                                                .border_color(if ok {
+                                                    color_green()
+                                                } else {
+                                                    color_red()
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .overflow_x_hidden()
+                                                        .text_xs()
+                                                        .text_color(if ok {
+                                                            color_green()
+                                                        } else {
+                                                            color_red()
+                                                        })
+                                                        .child(msg),
+                                                )
+                                                .child(
+                                                    div().flex_shrink_0().child(
+                                                        Button::new("settings-banner-dismiss")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(Icon::new(LucideIcon::X).xsmall())
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.status_banner = None;
+                                                                cx.notify();
+                                                            })),
+                                                    ),
+                                                ),
+                                        )
+                                    })
+                                    .child(body),
+                            ),
                     ),
             )
             .into_any_element()
@@ -2150,4 +2197,14 @@ fn render_keychain_badge(configured: bool) -> AnyElement {
             "Not configured"
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn general_is_first_settings_tab() {
+        assert_eq!(SettingsTab::ALL[0], SettingsTab::General);
+    }
 }
