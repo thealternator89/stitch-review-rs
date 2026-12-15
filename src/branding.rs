@@ -239,7 +239,7 @@ pub fn apply_window_icon(window: &gpui_kit::Window) {
 
 #[cfg(target_os = "windows")]
 fn apply_windows_window_icon(window: &gpui_kit::Window) {
-    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::{HMODULE, HWND};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
@@ -248,7 +248,7 @@ fn apply_windows_window_icon(window: &gpui_kit::Window) {
         LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SendMessageW, WM_SETICON,
     };
 
-    let Ok(handle) = window.window_handle() else {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
     };
     let RawWindowHandle::Win32(win32) = handle.as_raw() else {
