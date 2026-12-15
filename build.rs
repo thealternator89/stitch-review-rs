@@ -69,8 +69,21 @@ fn validate_strict_semver(raw: &str) -> Result<String, String> {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/stitch-review.rc");
+    println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-env-changed=STITCH_APP_VERSION");
     println!("cargo:rerun-if-env-changed=STITCH_GITHUB_CLIENT_ID");
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let assets_dir = std::path::Path::new("assets");
+        embed_resource::compile(
+            assets_dir.join("stitch-review.rc"),
+            embed_resource::ParamsIncludeDirs([assets_dir]),
+        )
+        .manifest_required()
+        .expect("failed to compile Windows icon resource (assets/stitch-review.rc)");
+    }
 
     let pkg_version =
         std::env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION must be set by Cargo");

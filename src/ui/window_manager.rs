@@ -337,6 +337,7 @@ impl WindowManager {
             gpui_kit::open_window(options, cx, |window, cx| {
                 let theme = Self::current_theme(cx);
                 apply_theme_mode(theme, Some(window), cx);
+                crate::branding::apply_window_icon(window);
                 window.on_window_should_close(cx, move |window, cx| {
                     WindowManager::unregister_popup(window.window_handle(), cx);
                     true
@@ -453,6 +454,7 @@ impl WindowManager {
         if let Ok((handle, view)) = gpui_kit::open_window(options, cx, move |window, cx| {
             let theme = Self::current_theme(cx);
             apply_theme_mode(theme, Some(window), cx);
+            crate::branding::apply_window_icon(window);
             window.on_window_should_close(cx, move |window, cx| {
                 WindowManager::unregister_review_window(&key_for_close, window.window_handle(), cx);
                 true
@@ -504,6 +506,7 @@ impl WindowManager {
         if let Ok((handle, view)) = gpui_kit::open_window(options, cx, move |window, cx| {
             let theme = Self::current_theme(cx);
             apply_theme_mode(theme, Some(window), cx);
+            crate::branding::apply_window_icon(window);
             window.on_window_should_close(cx, move |window, cx| {
                 WindowManager::unregister_settings_window(window.window_handle(), cx);
                 true
@@ -572,6 +575,7 @@ impl WindowManager {
         if let Ok((handle, view)) = gpui_kit::open_window(options, cx, move |window, cx| {
             let theme = Self::current_theme(cx);
             apply_theme_mode(theme, Some(window), cx);
+            crate::branding::apply_window_icon(window);
             window.on_window_should_close(cx, move |window, cx| {
                 WindowManager::unregister_onboarding_window(window.window_handle(), cx);
                 if !flag_for_close.swap(true, Ordering::AcqRel) {
