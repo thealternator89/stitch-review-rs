@@ -60,6 +60,7 @@ pub trait ReviewBackend: Send + Sync {
     async fn enqueue_review(&self, pr: PrMetadata, config: ReviewJobConfig) -> anyhow::Result<()>;
     async fn cancel_review(&self, pr_key: &PrKey) -> anyhow::Result<()>;
     async fn dismiss_error(&self, pr_key: &PrKey) -> anyhow::Result<()>;
+    async fn set_pr_hidden(&self, pr_key: &PrKey, hidden: bool) -> anyhow::Result<()>;
     async fn get_review_progress(
         &self,
         pr_key: &PrKey,

@@ -14,7 +14,7 @@ use crate::domain::{
     PhaseRunStatus, PhaseUsage, PrDiffFile, PrDiffStatus, PrErrorInfo, PrHostType, PrKey,
     PrListItem, PrMetadata, PrReviewerSettingsConfig, PrTab, ReviewComment, ReviewCommentStatus,
     ReviewCommentType, ReviewJobConfig, ReviewPersona, ReviewPhase, ReviewProgressSnapshot,
-    SecretUpdates, UsageTelemetrySummary, WorktreeCheckResult, WorktreeCleanResult,
+    SecretUpdates, UsageTelemetrySummary, WorktreeCheckResult, WorktreeCleanResult, can_hide_pr,
     is_review_stale, is_visible_in_tab, parse_any_pr_url, resolve_billing_multiplier,
     system_cpu_count,
 };
@@ -42,6 +42,7 @@ struct MockState {
     settings: AppSettings,
     auth_status: CopilotAuthStatus,
     cancel_channels: HashMap<PrKey, watch::Sender<bool>>,
+    hidden_prs: HashSet<PrKey>,
     active_sessions: usize,
     demo_started: bool,
     update_snapshot: UpdateSnapshot,
@@ -125,7 +126,7 @@ impl ReviewBackend for MockBackend {
             .prs
             .iter()
             .filter(|rec| is_in_tab(rec, tab))
-            .map(to_pr_list_item)
+            .map(|rec| to_pr_list_item(rec, is_record_hidden(rec, &guard.hidden_prs)))
             .collect();
 
         if tab == PrTab::Active {
@@ -152,7 +153,11 @@ impl ReviewBackend for MockBackend {
         let guard = self.state.read().await;
         let mut counts = HashMap::new();
         for tab in PrTab::ALL {
-            let count = guard.prs.iter().filter(|r| is_in_tab(r, tab)).count();
+            let count = guard
+                .prs
+                .iter()
+                .filter(|r| is_in_tab(r, tab) && !is_record_hidden(r, &guard.hidden_prs))
+                .count();
             counts.insert(tab, count);
         }
         Ok(counts)
@@ -180,9 +185,15 @@ impl ReviewBackend for MockBackend {
         let key = PrKey::new(host_type, &parsed.repo_name, parsed.pr_number.to_string());
         let mut guard = self.state.write().await;
 
+        let unhidden = guard.hidden_prs.remove(&key);
         if let Some(existing) = guard.prs.iter().find(|r| PrKey::from_metadata(&r.metadata) == key)
         {
-            return Ok(to_pr_list_item(existing));
+            let item = to_pr_list_item(existing, false);
+            drop(guard);
+            if unhidden {
+                self.emit(BackendEvent::PrListChanged);
+            }
+            return Ok(item);
         }
 
         let new_rec = MockPrRecord {
@@ -214,7 +225,7 @@ impl ReviewBackend for MockBackend {
             progress: None,
             review: None,
         };
-        let item = to_pr_list_item(&new_rec);
+        let item = to_pr_list_item(&new_rec, false);
         guard.prs.insert(0, new_rec);
         drop(guard);
 
@@ -281,6 +292,7 @@ impl ReviewBackend for MockBackend {
             rec.last_error = None;
             rec.progress = Some(snapshot);
 
+            guard.hidden_prs.remove(&key);
             guard.cancel_channels.insert(key.clone(), cancel_tx);
             compute_worker_status(&guard)
         };
@@ -346,6 +358,30 @@ impl ReviewBackend for MockBackend {
         }
         drop(guard);
         self.emit(BackendEvent::PrListChanged);
+        Ok(())
+    }
+
+    async fn set_pr_hidden(&self, pr_key: &PrKey, hidden: bool) -> anyhow::Result<()> {
+        let key = PrKey::new(pr_key.host_type, &pr_key.repository_name, &pr_key.pr_id);
+        let changed = {
+            let mut guard = self.state.write().await;
+            if hidden {
+                if let Some(rec) = guard
+                    .prs
+                    .iter()
+                    .find(|r| PrKey::from_metadata(&r.metadata) == key)
+                    && !can_hide_pr(rec.state)
+                {
+                    anyhow::bail!("Cannot hide a review that is currently in progress.");
+                }
+                guard.hidden_prs.insert(key)
+            } else {
+                guard.hidden_prs.remove(&key)
+            }
+        };
+        if changed {
+            self.emit(BackendEvent::PrListChanged);
+        }
         Ok(())
     }
 
@@ -1233,7 +1269,11 @@ fn is_in_tab(rec: &MockPrRecord, tab: PrTab) -> bool {
     }
 }
 
-fn to_pr_list_item(rec: &MockPrRecord) -> PrListItem {
+fn is_record_hidden(rec: &MockPrRecord, hidden_prs: &HashSet<PrKey>) -> bool {
+    can_hide_pr(rec.state) && hidden_prs.contains(&PrKey::from_metadata(&rec.metadata))
+}
+
+fn to_pr_list_item(rec: &MockPrRecord, is_hidden: bool) -> PrListItem {
     let is_stale = is_record_stale(rec);
     let (comment_count, posted_count, reviewed_at, viewed_at, reviewed_commit_sha, is_stale) =
         if let Some(ref rev) = rec.review {
@@ -1271,6 +1311,7 @@ fn to_pr_list_item(rec: &MockPrRecord) -> PrListItem {
         viewed_at,
         reviewed_commit_sha,
         is_stale,
+        is_hidden,
     }
 }
 
@@ -1734,6 +1775,7 @@ fn build_initial_mock_state() -> MockState {
             protocol_version: Some("2".into()),
         }),
         cancel_channels: HashMap::new(),
+        hidden_prs: HashSet::new(),
         active_sessions: 1,
         demo_started: false,
         update_snapshot: UpdateSnapshot {
@@ -2314,5 +2356,69 @@ mod tests {
                 .iter()
                 .any(|p| p.metadata.id == "131")
         );
+    }
+
+    #[tokio::test]
+    async fn hide_and_unhide_prs_globally_and_reject_in_progress() {
+        let backend = MockBackend::new();
+
+        // Reviewing (#142) and Pending (#140) cannot be hidden
+        let pr142_key = PrKey::new(PrHostType::Azure, "my-repo", "142");
+        let pr140_key = PrKey::new(PrHostType::Azure, "my-repo", "140");
+        assert!(backend.set_pr_hidden(&pr142_key, true).await.is_err());
+        assert!(backend.set_pr_hidden(&pr140_key, true).await.is_err());
+
+        // Ready (#139) and unviewed Reviewed (#131) can be hidden globally
+        let pr139_key = PrKey::new(PrHostType::Azure, "my-repo", "139");
+        let pr131_key = PrKey::new(PrHostType::Azure, "api-core", "131");
+
+        backend.set_pr_hidden(&pr139_key, true).await.unwrap();
+        backend.set_pr_hidden(&pr131_key, true).await.unwrap();
+
+        let counts = backend.tab_counts().await.unwrap();
+        // Active: #142 and #140 remain (#131 is hidden)
+        assert_eq!(counts[&PrTab::Active], 2);
+        // Assigned: #142, #140, #138 remain (#139 is hidden)
+        assert_eq!(counts[&PrTab::Assigned], 2);
+        // Reviewed: #127 remains (#131 is hidden)
+        assert_eq!(counts[&PrTab::Reviewed], 1);
+        // All: #142, #140, #138 remain (#139 and #131 are hidden)
+        assert_eq!(counts[&PrTab::All], 3);
+
+        // list_prs still returns hidden items with is_hidden = true
+        let all_items = backend.list_prs(PrTab::All).await.unwrap();
+        assert!(all_items.iter().find(|i| i.key == pr139_key).unwrap().is_hidden);
+        assert!(all_items.iter().find(|i| i.key == pr131_key).unwrap().is_hidden);
+
+        // Enqueueing a review on hidden PR #139 unhides it automatically
+        let pr139_meta = all_items
+            .iter()
+            .find(|i| i.key == pr139_key)
+            .unwrap()
+            .metadata
+            .clone();
+        backend
+            .enqueue_review(
+                pr139_meta,
+                ReviewJobConfig {
+                    repo_path: PathBuf::from("/tmp/my-repo"),
+                    enabled_phase_ids: vec!["010-definition-of-done.md".into()],
+                    model_override: "auto".into(),
+                    persona_name: "None".into(),
+                    per_pr_parallelism: 1,
+                    critic_enabled: false,
+                    custom_instructions: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let all_after_enqueue = backend.list_prs(PrTab::All).await.unwrap();
+        assert!(!all_after_enqueue.iter().find(|i| i.key == pr139_key).unwrap().is_hidden);
+
+        // Manual unhide of PR #131 restores it to Active (#142, #140, #139, #131) & Reviewed counts
+        backend.set_pr_hidden(&pr131_key, false).await.unwrap();
+        let counts_restored = backend.tab_counts().await.unwrap();
+        assert_eq!(counts_restored[&PrTab::Active], 4);
+        assert_eq!(counts_restored[&PrTab::Reviewed], 2);
     }
 }

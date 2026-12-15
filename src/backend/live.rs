@@ -13,7 +13,7 @@ use crate::domain::{
     PhaseProgress, PhaseRunStatus, PostPrCommentRequest, PrKey, PrListItem, PrMetadata,
     PrReviewState, PrSearchType, PrTab, ReviewComment, ReviewCommentStatus, ReviewCommentType,
     ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot, SecretUpdates, UsageTelemetrySummary,
-    WorktreeCheckResult, WorktreeCleanResult, default_parallelism, is_review_stale,
+    WorktreeCheckResult, WorktreeCleanResult, can_hide_pr, default_parallelism, is_review_stale,
     is_visible_in_tab, max_parallelism_limit, parse_any_pr_url, system_cpu_count,
 };
 use crate::engine::pipeline::{PipelineExecutor, pr_lookup_identifier};
@@ -378,6 +378,7 @@ fn review_to_list_item(
         viewed_at: review.viewed_at,
         reviewed_commit_sha: Some(review.commit_sha.clone()),
         is_stale,
+        is_hidden: false,
     }
 }
 
@@ -404,6 +405,7 @@ fn remote_pr_to_list_item(
         viewed_at: None,
         reviewed_commit_sha: None,
         is_stale: false,
+        is_hidden: false,
     }
 }
 
@@ -437,6 +439,16 @@ fn apply_overlay(item: &mut PrListItem, overlay: &SchedulerOverlay) {
     } else {
         item.last_error = overlay.errors.get(&item.key).cloned();
     }
+}
+
+fn is_key_hidden(
+    key: &PrKey,
+    hidden_keys: &HashSet<PrKey>,
+    overlay: &SchedulerOverlay,
+) -> bool {
+    hidden_keys.contains(key)
+        && !overlay.active.contains_key(key)
+        && !overlay.pending.contains_key(key)
 }
 
 fn is_remote_pr_visible_in_tab(
@@ -554,9 +566,14 @@ impl ReviewBackend for LiveBackend {
     }
 
     async fn list_prs(&self, tab: PrTab) -> anyhow::Result<Vec<PrListItem>> {
-        let (reviews_res, overlay) =
-            tokio::join!(self.load_reviewed_map(), self.scheduler.snapshot_overlays());
+        let db_hid = self.db.clone();
+        let (reviews_res, hidden_res, overlay) = tokio::join!(
+            self.load_reviewed_map(),
+            tokio::task::spawn_blocking(move || db_hid.list_hidden_pr_keys()),
+            self.scheduler.snapshot_overlays(),
+        );
         let (reviews, reviewed_map) = reviews_res?;
+        let hidden_keys = hidden_res??;
         let cache = self.remote_prs.read().await;
         let remote_lookup = build_remote_lookup(&cache);
 
@@ -623,25 +640,32 @@ impl ReviewBackend for LiveBackend {
 
         for item in &mut items {
             apply_overlay(item, &overlay);
+            item.is_hidden = can_hide_pr(item.state) && hidden_keys.contains(&item.key);
         }
         items.retain(|item| is_visible_in_tab(tab, item.state, item.is_stale));
         Ok(items)
     }
 
     async fn tab_counts(&self) -> anyhow::Result<HashMap<PrTab, usize>> {
-        let db = self.db.clone();
-        let (summaries_res, overlay) = tokio::join!(
-            tokio::task::spawn_blocking(move || db.list_pr_review_summaries()),
+        let db_sum = self.db.clone();
+        let db_hid = self.db.clone();
+        let (summaries_res, hidden_res, overlay) = tokio::join!(
+            tokio::task::spawn_blocking(move || db_sum.list_pr_review_summaries()),
+            tokio::task::spawn_blocking(move || db_hid.list_hidden_pr_keys()),
             self.scheduler.snapshot_overlays(),
         );
         let summaries = summaries_res??;
-        let reviewed_count = summaries.len();
+        let hidden_keys = hidden_res??;
+        let reviewed_count = summaries
+            .iter()
+            .filter(|s| !is_key_hidden(&s.key, &hidden_keys, &overlay))
+            .count();
         let mut active_keys: HashSet<PrKey> = overlay.active.keys().cloned().collect();
         active_keys.extend(overlay.pending.keys().cloned());
         active_keys.extend(
             summaries
                 .iter()
-                .filter(|s| s.viewed_at.is_none())
+                .filter(|s| s.viewed_at.is_none() && !is_key_hidden(&s.key, &hidden_keys, &overlay))
                 .map(|s| s.key.clone()),
         );
         let summary_map: HashMap<PrKey, &PrReviewSummary> =
@@ -652,29 +676,36 @@ impl ReviewBackend for LiveBackend {
             .assigned
             .iter()
             .filter(|pr| {
-                is_remote_pr_visible_in_tab(
-                    PrTab::Assigned,
-                    pr,
-                    cache.list_fetched_at,
-                    &summary_map,
-                    &overlay,
-                )
+                let key = PrKey::from_metadata(pr);
+                !is_key_hidden(&key, &hidden_keys, &overlay)
+                    && is_remote_pr_visible_in_tab(
+                        PrTab::Assigned,
+                        pr,
+                        cache.list_fetched_at,
+                        &summary_map,
+                        &overlay,
+                    )
             })
             .count();
         let created_count = cache
             .created
             .iter()
             .filter(|pr| {
-                is_remote_pr_visible_in_tab(
-                    PrTab::Created,
-                    pr,
-                    cache.list_fetched_at,
-                    &summary_map,
-                    &overlay,
-                )
+                let key = PrKey::from_metadata(pr);
+                !is_key_hidden(&key, &hidden_keys, &overlay)
+                    && is_remote_pr_visible_in_tab(
+                        PrTab::Created,
+                        pr,
+                        cache.list_fetched_at,
+                        &summary_map,
+                        &overlay,
+                    )
             })
             .count();
-        let all_count = merge_all_with_url_resolved(&cache.url_resolved, &cache.all).len();
+        let all_count = merge_all_with_url_resolved(&cache.url_resolved, &cache.all)
+            .into_iter()
+            .filter(|pr| !is_key_hidden(&PrKey::from_metadata(pr), &hidden_keys, &overlay))
+            .count();
         let mut counts = HashMap::new();
         counts.insert(PrTab::Active, active_keys.len());
         counts.insert(PrTab::Assigned, assigned_count);
@@ -892,6 +923,11 @@ impl ReviewBackend for LiveBackend {
             cache.url_fetched_at.insert(key.clone(), now);
         }
 
+        let db_unhide = self.db.clone();
+        let key_unhide = key.clone();
+        let _ = tokio::task::spawn_blocking(move || db_unhide.set_pr_hidden(&key_unhide, false))
+            .await??;
+
         let (reviews_res, overlay) =
             tokio::join!(self.load_reviewed_map(), self.scheduler.snapshot_overlays());
         let (_, reviewed_map) = reviews_res?;
@@ -959,6 +995,10 @@ impl ReviewBackend for LiveBackend {
                 "Git Worktree Base Directory is required. Configure it in Settings -> Concurrency & Git."
             );
         }
+        let db_unhide = self.db.clone();
+        let key_unhide = key.clone();
+        let _ = tokio::task::spawn_blocking(move || db_unhide.set_pr_hidden(&key_unhide, false))
+            .await??;
         self.scheduler
             .enqueue(pr, config, settings, initial_phases)
             .await
@@ -970,6 +1010,23 @@ impl ReviewBackend for LiveBackend {
 
     async fn dismiss_error(&self, pr_key: &PrKey) -> anyhow::Result<()> {
         self.scheduler.dismiss_error(pr_key).await
+    }
+
+    async fn set_pr_hidden(&self, pr_key: &PrKey, hidden: bool) -> anyhow::Result<()> {
+        let key = PrKey::new(pr_key.host_type, &pr_key.repository_name, &pr_key.pr_id);
+        if hidden {
+            let overlay = self.scheduler.snapshot_overlays().await;
+            if overlay.active.contains_key(&key) || overlay.pending.contains_key(&key) {
+                anyhow::bail!("Cannot hide a review that is currently in progress.");
+            }
+        }
+        let db = self.db.clone();
+        let changed =
+            tokio::task::spawn_blocking(move || db.set_pr_hidden(&key, hidden)).await??;
+        if changed {
+            self.emit(BackendEvent::PrListChanged);
+        }
+        Ok(())
     }
 
     async fn get_review_progress(
@@ -2382,6 +2439,7 @@ mod tests {
             viewed_at: None,
             reviewed_commit_sha: Some("abc1234".into()),
             is_stale: true,
+            is_hidden: false,
         };
         let mut overlay = SchedulerOverlay::default();
         overlay.active.insert(key.clone(), Some("Running...".into()));
@@ -2498,6 +2556,149 @@ mod tests {
         let counts_during = backend.tab_counts().await.unwrap();
         assert_eq!(counts_during[&PrTab::Assigned], 1);
         assert_eq!(counts_during[&PrTab::Created], 1);
+
+        gate.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_backend_hides_globally_rejects_in_progress_and_unhides_on_enqueue() {
+        use crate::domain::PrErrorInfo;
+        use crate::engine::scheduler::{JobExecutionContext, JobExecutionOutcome};
+
+        struct BlockingExecutor {
+            gate: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl ReviewJobExecutor for BlockingExecutor {
+            async fn execute(&self, _ctx: JobExecutionContext) -> JobExecutionOutcome {
+                self.gate.notified().await;
+                JobExecutionOutcome::Failed {
+                    error: PrErrorInfo {
+                        message: "cancelled".into(),
+                        is_dirty_repo: false,
+                        occurred_at: Utc::now(),
+                    },
+                }
+            }
+        }
+
+        let dir = temp_dir("hide-global");
+        let phases_dir = dir.join("pr-reviewer");
+        ensure_pr_reviewer_dirs(&phases_dir).unwrap();
+        std::fs::write(
+            phases_dir.join("phases").join("010-security.md"),
+            "---\ntitle: Security Audit\n---\nCheck auth.",
+        )
+        .unwrap();
+
+        let store = Arc::new(SettingsStore::with_backend(
+            dir.join("settings.json"),
+            "stitch-review-test",
+            Arc::new(MemorySecretBackend::new()),
+        ));
+        let db = Arc::new(Database::open_in_memory().unwrap());
+
+        let reviewed_key = PrKey::new(PrHostType::GitHub, "hello-world", "42");
+        let mut review = sample_review(
+            reviewed_key.clone(),
+            "42",
+            "hello-world",
+            PrHostType::GitHub,
+        );
+        review.commit_sha = "abc1234".into();
+        review.metadata.head_commit_sha = Some("def5678".into()); // Stale so it's in Assigned/Created too
+        review.viewed_at = None; // Unviewed so it's in Active too
+        db.save_pr_review(&review).unwrap();
+
+        let ready_key = PrKey::new(PrHostType::GitHub, "hello-world", "99");
+        let ready_pr = PrMetadata {
+            id: "99".into(),
+            title: "Ready PR".into(),
+            description: "Ready".into(),
+            source_branch: "feat".into(),
+            target_branch: "main".into(),
+            author: "Bob".into(),
+            author_unique_name: "bob".into(),
+            repository_name: "hello-world".into(),
+            repository_id: Some("octocat/hello-world".into()),
+            host_type: PrHostType::GitHub,
+            url: Some("https://github.com/octocat/hello-world/pull/99".into()),
+            head_commit_sha: Some("111222".into()),
+            merge_commit_sha: None,
+        };
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let backend = LiveBackend::with_executor(
+            store,
+            db,
+            phases_dir,
+            Arc::new(BlockingExecutor { gate: gate.clone() }),
+        )
+        .unwrap();
+        let mut settings = backend.get_settings().await.unwrap();
+        settings.git_worktree_base_dir = Some(dir.join("worktrees"));
+        backend
+            .save_settings(settings, SecretUpdates::default())
+            .await
+            .unwrap();
+
+        {
+            let mut cache = backend.remote_prs.write().await;
+            cache.assigned = vec![review.metadata.clone(), ready_pr.clone()];
+            cache.created = vec![review.metadata.clone(), ready_pr.clone()];
+            cache.all = vec![review.metadata.clone(), ready_pr.clone()];
+            cache.list_fetched_at = Some(review.reviewed_at + ChronoDuration::seconds(5));
+        }
+
+        // Hide reviewed_key globally -> excluded from tab_counts, marked is_hidden across all tabs
+        backend.set_pr_hidden(&reviewed_key, true).await.unwrap();
+        let counts = backend.tab_counts().await.unwrap();
+        assert_eq!(counts[&PrTab::Active], 0);
+        assert_eq!(counts[&PrTab::Reviewed], 0);
+        assert_eq!(counts[&PrTab::Assigned], 1);
+        assert_eq!(counts[&PrTab::Created], 1);
+        assert_eq!(counts[&PrTab::All], 1);
+
+        for tab in PrTab::ALL {
+            let items = backend.list_prs(tab).await.unwrap();
+            let visible_count = items.iter().filter(|i| !i.is_hidden).count();
+            assert_eq!(counts[&tab], visible_count, "mismatch for {tab:?}");
+            let hidden_item = items.iter().find(|i| i.key == reviewed_key).unwrap();
+            assert!(hidden_item.is_hidden, "expected hidden in {tab:?}");
+        }
+
+        // Enqueuing a review on hidden ready_key automatically unhides it, and hiding in-progress fails
+        backend.set_pr_hidden(&ready_key, true).await.unwrap();
+        assert_eq!(backend.tab_counts().await.unwrap()[&PrTab::All], 0);
+
+        backend
+            .enqueue_review(
+                ready_pr,
+                ReviewJobConfig {
+                    repo_path: dir.clone(),
+                    enabled_phase_ids: vec!["010-security.md".into()],
+                    model_override: "auto".into(),
+                    persona_name: "None".into(),
+                    per_pr_parallelism: 1,
+                    critic_enabled: false,
+                    custom_instructions: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let all_during = backend.list_prs(PrTab::All).await.unwrap();
+        let ready_during = all_during.iter().find(|i| i.key == ready_key).unwrap();
+        assert!(!ready_during.is_hidden);
+        assert!(matches!(
+            ready_during.state,
+            PrReviewState::Reviewing | PrReviewState::Pending
+        ));
+        assert!(backend.set_pr_hidden(&ready_key, true).await.is_err());
 
         gate.notify_waiters();
         tokio::time::sleep(Duration::from_millis(40)).await;

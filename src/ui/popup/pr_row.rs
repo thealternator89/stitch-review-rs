@@ -10,7 +10,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
-use crate::domain::{PrErrorInfo, PrKey, PrListItem, PrMetadata, PrReviewState};
+use crate::domain::{PrErrorInfo, PrKey, PrListItem, PrMetadata, PrReviewState, can_hide_pr};
 use crate::ui::theme::{
     color_amber, color_amber_surface, color_blue, color_blue_surface, color_green,
     color_green_surface, color_red, color_red_surface,
@@ -25,6 +25,7 @@ pub struct PrRowCallbacks {
     pub on_open_results: Rc<dyn Fn(PrListItem, &mut Window, &mut App)>,
     pub on_dismiss_error: Rc<dyn Fn(PrKey, &mut Window, &mut App)>,
     pub on_show_dirty_dialog: Rc<dyn Fn(String, &mut Window, &mut App)>,
+    pub on_set_hidden: Rc<dyn Fn(PrKey, bool, &mut Window, &mut App)>,
 }
 
 pub fn render_pr_row(
@@ -318,7 +319,9 @@ pub fn render_pr_row(
         .gap_2()
         .rounded(theme.radius)
         .border_1()
-        .border_color(if item.state == PrReviewState::Reviewing {
+        .border_color(if item.is_hidden {
+            theme.border
+        } else if item.state == PrReviewState::Reviewing {
             color_blue()
         } else if item.state == PrReviewState::Reviewed && item.is_stale {
             color_amber()
@@ -328,6 +331,7 @@ pub fn render_pr_row(
             theme.border
         })
         .bg(theme.sidebar)
+        .when(item.is_hidden, |el| el.opacity(0.75))
         .when(
             matches!(
                 row_click_state,
@@ -344,7 +348,7 @@ pub fn render_pr_row(
                 })
             },
         )
-        // Top row: PR #ID + repo pill + state pill
+        // Top row: PR #ID + repo pill + state pill + optional hide/unhide button
         .child(
             h_flex()
                 .w_full()
@@ -355,9 +359,11 @@ pub fn render_pr_row(
                     h_flex()
                         .gap_1p5()
                         .items_center()
+                        .flex_1()
                         .min_w_0()
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(theme.primary)
@@ -375,7 +381,42 @@ pub fn render_pr_row(
                                 .child(pr.repository_name.clone()),
                         ),
                 )
-                .child(state_pill),
+                .child({
+                    let mut right = h_flex()
+                        .gap_1()
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(state_pill);
+                    if can_hide_pr(item.state) {
+                        let on_hide = callbacks.on_set_hidden.clone();
+                        let k_hide = key.clone();
+                        let next_hidden = !item.is_hidden;
+                        let btn_id = format!(
+                            "{}-{}-{}-{}",
+                            if item.is_hidden { "unhide" } else { "hide" },
+                            key.host_type.label(),
+                            key.repository_name,
+                            key.pr_id
+                        );
+                        let (icon, tip): (LucideIcon, &'static str) = if item.is_hidden {
+                            (LucideIcon::Eye, "Unhide review")
+                        } else {
+                            (LucideIcon::X, "Hide review")
+                        };
+                        right = right.child(
+                            Button::new(ElementId::Name(btn_id.into()))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(icon).xsmall())
+                                .tooltip(tip)
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    on_hide(k_hide.clone(), next_hidden, window, cx);
+                                }),
+                        );
+                    }
+                    right
+                }),
         )
         // Title
         .child(

@@ -71,6 +71,7 @@ pub struct ToolboxPopupView {
     search_input: Entity<InputState>,
     search_query: String,
     refreshing: bool,
+    show_hidden: bool,
     popup_error: Option<String>,
     screen: PopupScreen,
     list_gen: u64,
@@ -143,6 +144,7 @@ impl ToolboxPopupView {
             search_input,
             search_query: String::new(),
             refreshing: false,
+            show_hidden: false,
             popup_error: None,
             screen: PopupScreen::List,
             list_gen: 0,
@@ -333,9 +335,15 @@ impl ToolboxPopupView {
                         if this.list_gen != req_gen {
                             return;
                         }
+                        if this.active_tab != resolved_tab {
+                            this.show_hidden = false;
+                        }
                         this.active_tab = resolved_tab;
                         this.initial_tab_resolved = true;
                         if let Ok(list) = items {
+                            if !list.iter().any(|i| i.is_hidden) {
+                                this.show_hidden = false;
+                            }
                             this.items = list;
                         }
                         if let Ok(c) = counts {
@@ -871,6 +879,7 @@ impl Render for ToolboxPopupView {
         let e_prog = entity.clone();
         let e_open_rereview = entity.clone();
         let e_err = entity.clone();
+        let e_hide = entity.clone();
         let row_callbacks = PrRowCallbacks {
             on_quick_review: Rc::new(move |pr, window, cx| {
                 e_quick.update(cx, |this, cx| this.handle_quick_review(pr, window, cx));
@@ -938,6 +947,28 @@ impl Render for ToolboxPopupView {
             }),
             on_show_dirty_dialog: Rc::new(|raw_err, window, cx| {
                 open_dirty_repo_dialog(raw_err, window, cx);
+            }),
+            on_set_hidden: Rc::new(move |key, hidden, window, cx| {
+                e_hide.update(cx, |this, cx| {
+                    let backend = this.backend.clone();
+                    let ent = cx.entity().clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            let res = spawn_tokio(async move {
+                                backend.set_pr_hidden(&key, hidden).await
+                            })
+                            .await;
+                            let _ = cx.update(|window, cx| {
+                                ent.update(cx, |this, cx| {
+                                    if let Err(err) = res {
+                                        this.popup_error = Some(err.to_string());
+                                    }
+                                    this.reload_prs(window, cx);
+                                });
+                            });
+                        })
+                        .detach();
+                });
             }),
         };
 
@@ -1327,19 +1358,24 @@ impl Render for ToolboxPopupView {
                             this.initial_tab_resolved = true;
                             if this.active_tab != tab {
                                 this.active_tab = tab;
+                                this.show_hidden = false;
                                 this.reload_prs(window, cx);
                             }
                         }))
                     }))
             })
             // PR List
-            .child(
+            .child({
+                let (visible_items, hidden_items) = partition_hidden_items(&filtered_items);
+                let hidden_count = hidden_items.len();
+                let show_hidden = self.show_hidden;
+
                 div().flex_1().min_h_0().w_full().overflow_y_scrollbar().child(
                     v_flex()
                         .w_full()
                         .p_3()
                         .gap_2()
-                        .when(filtered_items.is_empty(), |el| {
+                        .when(visible_items.is_empty() && hidden_items.is_empty(), |el| {
                             el.child(
                                 div()
                                     .w_full()
@@ -1350,13 +1386,74 @@ impl Render for ToolboxPopupView {
                                     .child("No pull requests match this view."),
                             )
                         })
+                        .when(visible_items.is_empty() && !hidden_items.is_empty() && !show_hidden, |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .py_6()
+                                    .text_center()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("All pull requests in this view are hidden."),
+                            )
+                        })
                         .children(
-                            filtered_items
+                            visible_items
                                 .into_iter()
                                 .map(|item| render_pr_row(item, &row_callbacks, window, cx)),
-                        ),
-                ),
-            )
+                        )
+                        .when(hidden_count > 0, |el| {
+                            let label = format!(
+                                "{hidden_count} hidden {}",
+                                if hidden_count == 1 { "review" } else { "reviews" }
+                            );
+                            let chevron = if show_hidden {
+                                LucideIcon::ChevronDown
+                            } else {
+                                LucideIcon::ChevronRight
+                            };
+                            let action_label = if show_hidden { "Hide" } else { "Show" };
+                            el.child(
+                                h_flex()
+                                    .id("popup-toggle-hidden")
+                                    .w_full()
+                                    .px_3()
+                                    .py_2()
+                                    .gap_2()
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded(theme.radius)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.sidebar)
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.secondary_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_hidden = !this.show_hidden;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(Icon::new(chevron).xsmall())
+                                            .child(Icon::new(LucideIcon::EyeOff).xsmall())
+                                            .child(label),
+                                    )
+                                    .child(div().text_xs().child(action_label)),
+                            )
+                        })
+                        .when(show_hidden, |el| {
+                            el.children(
+                                hidden_items
+                                    .into_iter()
+                                    .map(|item| render_pr_row(item, &row_callbacks, window, cx)),
+                            )
+                        }),
+                )
+            })
             // Update status strip (if an update is available, downloading, or ready)
             .when_some(update_strip, |el, strip| el.child(strip))
             // Bottom status bar
@@ -1424,6 +1521,21 @@ pub(crate) fn visible_popup_tabs(active_count: usize) -> Vec<PrTab> {
         .collect()
 }
 
+pub(crate) fn partition_hidden_items<'a>(
+    items: &[&'a PrListItem],
+) -> (Vec<&'a PrListItem>, Vec<&'a PrListItem>) {
+    let mut visible = Vec::new();
+    let mut hidden = Vec::new();
+    for &item in items {
+        if item.is_hidden {
+            hidden.push(item);
+        } else {
+            visible.push(item);
+        }
+    }
+    (visible, hidden)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1461,5 +1573,42 @@ mod tests {
                 PrTab::Reviewed,
             ]
         );
+    }
+
+    #[test]
+    fn partition_hidden_items_splits_visible_and_hidden_preserving_order() {
+        use crate::domain::{PrHostType, PrMetadata};
+
+        let make_item = |id: &str, is_hidden: bool| PrListItem {
+            key: PrKey::new(PrHostType::Azure, "repo", id),
+            metadata: PrMetadata {
+                id: id.into(),
+                repository_name: "repo".into(),
+                ..Default::default()
+            },
+            state: PrReviewState::Ready,
+            queue_position: None,
+            active_status_snippet: None,
+            last_error: None,
+            comment_count: None,
+            posted_count: None,
+            reviewed_at: None,
+            viewed_at: None,
+            reviewed_commit_sha: None,
+            is_stale: false,
+            is_hidden,
+        };
+
+        let a = make_item("1", false);
+        let b = make_item("2", true);
+        let c = make_item("3", false);
+        let d = make_item("4", true);
+        let refs = vec![&a, &b, &c, &d];
+
+        let (visible, hidden) = partition_hidden_items(&refs);
+        let visible_ids: Vec<&str> = visible.iter().map(|i| i.metadata.id.as_str()).collect();
+        let hidden_ids: Vec<&str> = hidden.iter().map(|i| i.metadata.id.as_str()).collect();
+        assert_eq!(visible_ids, vec!["1", "3"]);
+        assert_eq!(hidden_ids, vec!["2", "4"]);
     }
 }

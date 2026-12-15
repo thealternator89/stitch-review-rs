@@ -79,6 +79,8 @@ pub struct PrListItem {
     pub reviewed_commit_sha: Option<String>,
     #[serde(default)]
     pub is_stale: bool,
+    #[serde(default)]
+    pub is_hidden: bool,
 }
 
 /// Returns `true` when the remote PR's latest commit no longer matches `reviewed_commit_sha`.
@@ -108,6 +110,12 @@ pub fn is_review_stale(reviewed_commit_sha: &str, remote_pr: &PrMetadata) -> boo
         return false;
     }
     true
+}
+
+/// Returns `true` when a PR in `state` is allowed to be hidden.
+/// In-progress reviews (`Reviewing` and `Pending`) cannot be hidden.
+pub fn can_hide_pr(state: PrReviewState) -> bool {
+    !matches!(state, PrReviewState::Reviewing | PrReviewState::Pending)
 }
 
 /// Returns `true` when a PR with `state` and `is_stale` should be shown in `tab`.
@@ -228,5 +236,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn can_hide_pr_disallows_pending_and_reviewing() {
+        assert!(can_hide_pr(PrReviewState::Ready));
+        assert!(can_hide_pr(PrReviewState::Reviewed));
+        assert!(!can_hide_pr(PrReviewState::Pending));
+        assert!(!can_hide_pr(PrReviewState::Reviewing));
     }
 }

@@ -517,6 +517,60 @@ impl Database {
         Ok(deleted.max(0) as usize)
     }
 
+    pub fn set_pr_hidden(&self, key: &PrKey, hidden: bool) -> anyhow::Result<bool> {
+        let norm = PrKey::new(key.host_type, &key.repository_name, &key.pr_id);
+        let guard = self.conn.lock().expect("database mutex poisoned");
+        if hidden {
+            let stmt = prepare(
+                guard.0,
+                "INSERT OR IGNORE INTO hidden_prs (host_type, repository_name, pr_id, hidden_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            bind_text(guard.0, stmt.0, 1, encode_host_type(norm.host_type))?;
+            bind_text(guard.0, stmt.0, 2, &norm.repository_name)?;
+            bind_text(guard.0, stmt.0, 3, &norm.pr_id)?;
+            bind_i64(guard.0, stmt.0, 4, Utc::now().timestamp_millis())?;
+            step_done(guard.0, stmt.0)?;
+        } else {
+            let stmt = prepare(
+                guard.0,
+                "DELETE FROM hidden_prs
+                 WHERE host_type = ?1 AND repository_name = ?2 AND pr_id = ?3",
+            )?;
+            bind_text(guard.0, stmt.0, 1, encode_host_type(norm.host_type))?;
+            bind_text(guard.0, stmt.0, 2, &norm.repository_name)?;
+            bind_text(guard.0, stmt.0, 3, &norm.pr_id)?;
+            step_done(guard.0, stmt.0)?;
+        }
+        let changed = unsafe { sqlite3_changes(guard.0) };
+        Ok(changed > 0)
+    }
+
+    pub fn list_hidden_pr_keys(&self) -> anyhow::Result<HashSet<PrKey>> {
+        let guard = self.conn.lock().expect("database mutex poisoned");
+        let stmt = prepare(
+            guard.0,
+            "SELECT host_type, repository_name, pr_id FROM hidden_prs",
+        )?;
+        let mut keys = HashSet::new();
+        loop {
+            let rc = unsafe { sqlite3_step(stmt.0) };
+            match rc {
+                SQLITE_ROW => {
+                    let host = decode_host_type(&col_text(stmt.0, 0));
+                    let repo = col_text(stmt.0, 1);
+                    let pr_id = col_text(stmt.0, 2);
+                    keys.insert(PrKey::new(host, repo, pr_id));
+                }
+                SQLITE_DONE => break,
+                _ => anyhow::bail!("SQLite query failed: {}", unsafe {
+                    last_sqlite_error(guard.0)
+                }),
+            }
+        }
+        Ok(keys)
+    }
+
     pub fn get_usage_summary(&self) -> anyhow::Result<UsageTelemetrySummary> {
         let guard = self.conn.lock().expect("database mutex poisoned");
 
@@ -621,7 +675,15 @@ fn init_schema(db: *mut sqlite3) -> anyhow::Result<()> {
             multiplier REAL,
             FOREIGN KEY(session_id) REFERENCES usage_sessions(id) ON DELETE CASCADE
         );
-        CREATE INDEX IF NOT EXISTS idx_llm_usages_session_id ON llm_usages(session_id);",
+        CREATE INDEX IF NOT EXISTS idx_llm_usages_session_id ON llm_usages(session_id);
+
+        CREATE TABLE IF NOT EXISTS hidden_prs (
+            host_type TEXT NOT NULL,
+            repository_name TEXT NOT NULL,
+            pr_id TEXT NOT NULL,
+            hidden_at INTEGER NOT NULL,
+            PRIMARY KEY (host_type, repository_name, pr_id)
+        );",
     )?;
     ensure_pr_reviews_viewed_at_column(db)
 }
@@ -1317,5 +1379,58 @@ mod tests {
             s2.viewed_at.map(|dt| dt.timestamp_millis()),
             Some(viewed_ts.timestamp_millis())
         );
+    }
+
+    #[test]
+    fn hidden_prs_roundtrip_idempotency_normalization_and_persistence() {
+        let dir = std::env::temp_dir().join(format!(
+            "stitch_review_hidden_prs_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("hidden.db");
+
+        let azure_mixed = PrKey::new(PrHostType::Azure, " My-Repo ", " 101 ");
+        let azure_norm = PrKey::new(PrHostType::Azure, "my-repo", "101");
+        let github_key = PrKey::new(PrHostType::GitHub, "Octo/Hello-World", "42");
+
+        {
+            let db = Database::open(&db_path).unwrap();
+            assert!(db.list_hidden_pr_keys().unwrap().is_empty());
+
+            // Hide Azure PR with mixed case/whitespace
+            assert!(db.set_pr_hidden(&azure_mixed, true).unwrap());
+            // Idempotent re-hide returns false
+            assert!(!db.set_pr_hidden(&azure_norm, true).unwrap());
+
+            // Hide GitHub PR
+            assert!(db.set_pr_hidden(&github_key, true).unwrap());
+
+            let keys = db.list_hidden_pr_keys().unwrap();
+            assert_eq!(keys.len(), 2);
+            assert!(keys.contains(&azure_norm));
+            assert!(keys.contains(&github_key));
+        }
+
+        // Reopen DB file to verify persistence
+        {
+            let db = Database::open(&db_path).unwrap();
+            let keys = db.list_hidden_pr_keys().unwrap();
+            assert_eq!(keys.len(), 2);
+            assert!(keys.contains(&azure_norm));
+            assert!(keys.contains(&github_key));
+
+            // Unhide Azure PR
+            assert!(db.set_pr_hidden(&azure_norm, false).unwrap());
+            // Idempotent re-unhide returns false
+            assert!(!db.set_pr_hidden(&azure_mixed, false).unwrap());
+
+            let remaining = db.list_hidden_pr_keys().unwrap();
+            assert_eq!(remaining.len(), 1);
+            assert!(remaining.contains(&github_key));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

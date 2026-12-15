@@ -128,7 +128,7 @@ fn main() {
                         let active_jobs = ws.as_ref().map(|w| w.active_jobs).unwrap_or(0);
                         let pending_jobs = ws.as_ref().map(|w| w.queued_jobs).unwrap_or(0);
                         let has_error = items
-                            .map(|list| list.iter().any(|i| i.last_error.is_some()))
+                            .map(|list| list.iter().any(|i| !i.is_hidden && i.last_error.is_some()))
                             .unwrap_or(false);
                         cx.update(|cx| {
                             WindowManager::set_worker_counts(active_jobs, pending_jobs, cx);
