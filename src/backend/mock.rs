@@ -15,7 +15,8 @@ use crate::domain::{
     PrListItem, PrMetadata, PrReviewerSettingsConfig, PrTab, ReviewComment, ReviewCommentStatus,
     ReviewCommentType, ReviewJobConfig, ReviewPersona, ReviewPhase, ReviewProgressSnapshot,
     SecretUpdates, UsageTelemetrySummary, WorktreeCheckResult, WorktreeCleanResult,
-    is_review_stale, parse_any_pr_url, resolve_billing_multiplier, system_cpu_count,
+    is_review_stale, is_visible_in_tab, parse_any_pr_url, resolve_billing_multiplier,
+    system_cpu_count,
 };
 use crate::infrastructure::runtime::runtime;
 use crate::infrastructure::updater::{
@@ -120,21 +121,12 @@ impl ReviewBackend for MockBackend {
 
     async fn list_prs(&self, tab: PrTab) -> anyhow::Result<Vec<PrListItem>> {
         let guard = self.state.read().await;
-        let mut items: Vec<PrListItem> = if tab == PrTab::Active {
-            guard
-                .prs
-                .iter()
-                .filter(|rec| is_in_active_tab(rec))
-                .map(to_pr_list_item)
-                .collect()
-        } else {
-            guard
-                .prs
-                .iter()
-                .filter(|rec| rec.tabs.contains(&tab))
-                .map(to_pr_list_item)
-                .collect()
-        };
+        let mut items: Vec<PrListItem> = guard
+            .prs
+            .iter()
+            .filter(|rec| is_in_tab(rec, tab))
+            .map(to_pr_list_item)
+            .collect();
 
         if tab == PrTab::Active {
             items.sort_by_key(|a| {
@@ -160,11 +152,7 @@ impl ReviewBackend for MockBackend {
         let guard = self.state.read().await;
         let mut counts = HashMap::new();
         for tab in PrTab::ALL {
-            let count = if tab == PrTab::Active {
-                guard.prs.iter().filter(|r| is_in_active_tab(r)).count()
-            } else {
-                guard.prs.iter().filter(|r| r.tabs.contains(&tab)).count()
-            };
+            let count = guard.prs.iter().filter(|r| is_in_tab(r, tab)).count();
             counts.insert(tab, count);
         }
         Ok(counts)
@@ -1229,7 +1217,24 @@ fn is_in_active_tab(rec: &MockPrRecord) -> bool {
         && rec.review.as_ref().is_some_and(|r| r.viewed_at.is_none()))
 }
 
+fn is_record_stale(rec: &MockPrRecord) -> bool {
+    rec.state == crate::domain::PrReviewState::Reviewed
+        && rec
+            .review
+            .as_ref()
+            .is_some_and(|rev| is_review_stale(&rev.commit_sha, &rec.metadata))
+}
+
+fn is_in_tab(rec: &MockPrRecord, tab: PrTab) -> bool {
+    if tab == PrTab::Active {
+        is_in_active_tab(rec)
+    } else {
+        rec.tabs.contains(&tab) && is_visible_in_tab(tab, rec.state, is_record_stale(rec))
+    }
+}
+
 fn to_pr_list_item(rec: &MockPrRecord) -> PrListItem {
+    let is_stale = is_record_stale(rec);
     let (comment_count, posted_count, reviewed_at, viewed_at, reviewed_commit_sha, is_stale) =
         if let Some(ref rev) = rec.review {
             let active: Vec<&ReviewComment> = if rev.critic_ran {
@@ -1241,15 +1246,13 @@ fn to_pr_list_item(rec: &MockPrRecord) -> PrListItem {
                 rev.raw_comments.iter().collect()
             };
             let posted = active.iter().filter(|c| c.posted).count();
-            let stale = rec.state == crate::domain::PrReviewState::Reviewed
-                && is_review_stale(&rev.commit_sha, &rec.metadata);
             (
                 Some(active.len()),
                 Some(posted),
                 Some(rev.reviewed_at),
                 rev.viewed_at,
                 Some(rev.commit_sha.clone()),
-                stale,
+                is_stale,
             )
         } else {
             (None, None, None, None, None, false)
@@ -2029,9 +2032,14 @@ mod tests {
         // PR #142 (Reviewing), #140 (Pending), #131 (unviewed Reviewed)
         assert_eq!(counts[&PrTab::Active], 3);
         assert_eq!(counts[&PrTab::Assigned], 3);
-        assert_eq!(counts[&PrTab::Created], 2);
+        // PR #131 is non-stale Reviewed, so it is hidden from Created (only #138 remains)
+        assert_eq!(counts[&PrTab::Created], 1);
         assert_eq!(counts[&PrTab::All], 5);
         assert_eq!(counts[&PrTab::Reviewed], 2);
+
+        let created = backend.list_prs(PrTab::Created).await.unwrap();
+        let created_ids: Vec<&str> = created.iter().map(|i| i.metadata.id.as_str()).collect();
+        assert_eq!(created_ids, vec!["138"]);
 
         let active = backend.list_prs(PrTab::Active).await.unwrap();
         let ids: Vec<&str> = active.iter().map(|i| i.metadata.id.as_str()).collect();
@@ -2208,6 +2216,12 @@ mod tests {
             .unwrap();
         assert_eq!(after.state, PrReviewState::Reviewed);
 
+        // PR #139 is now a non-stale completed review, so it disappears from Assigned
+        let counts_after = backend.tab_counts().await.unwrap();
+        assert_eq!(counts_after[&PrTab::Assigned], 2);
+        let assigned_after = backend.list_prs(PrTab::Assigned).await.unwrap();
+        assert!(!assigned_after.iter().any(|p| p.key == pr139.key));
+
         let review = backend.get_review_result(&pr139.key).await.unwrap().unwrap();
         let line_comment = review
             .critiqued_comments
@@ -2230,6 +2244,15 @@ mod tests {
             .unwrap();
         assert!(!before.is_stale);
         assert_eq!(before.reviewed_commit_sha.as_deref(), Some("7c31d90a"));
+        assert_eq!(backend.tab_counts().await.unwrap()[&PrTab::Created], 1);
+        assert!(
+            !backend
+                .list_prs(PrTab::Created)
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.metadata.id == "131")
+        );
 
         backend.refresh_prs().await.unwrap();
 
@@ -2242,6 +2265,15 @@ mod tests {
             .unwrap();
         assert!(stale.is_stale);
         assert_eq!(stale.metadata.head_commit_sha.as_deref(), Some("b4e92f1c"));
+        assert_eq!(backend.tab_counts().await.unwrap()[&PrTab::Created], 2);
+        assert!(
+            backend
+                .list_prs(PrTab::Created)
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.metadata.id == "131")
+        );
 
         backend
             .enqueue_review(
@@ -2272,6 +2304,15 @@ mod tests {
         assert_eq!(
             after_rereview.reviewed_commit_sha.as_deref(),
             Some("b4e92f1c")
+        );
+        assert_eq!(backend.tab_counts().await.unwrap()[&PrTab::Created], 1);
+        assert!(
+            !backend
+                .list_prs(PrTab::Created)
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.metadata.id == "131")
         );
     }
 }

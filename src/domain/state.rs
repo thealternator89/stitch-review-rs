@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::comment::ReviewComment;
 use super::copilot::CopilotUsage;
 use super::phase::{PhaseProgress, PhaseRunStatus};
-use super::pr::{PrDiffFile, PrKey, PrMetadata};
+use super::pr::{PrDiffFile, PrKey, PrMetadata, PrTab};
 
 /// Strictly 4 canonical PR states (no Failed or Cancelled state).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -110,6 +110,17 @@ pub fn is_review_stale(reviewed_commit_sha: &str, remote_pr: &PrMetadata) -> boo
     true
 }
 
+/// Returns `true` when a PR with `state` and `is_stale` should be shown in `tab`.
+///
+/// Non-stale completed reviews are hidden from `Assigned` and `Created` so those tabs stay
+/// focused on actionable PRs; if a completed review becomes stale, it reappears.
+pub fn is_visible_in_tab(tab: PrTab, state: PrReviewState, is_stale: bool) -> bool {
+    match tab {
+        PrTab::Assigned | PrTab::Created => state != PrReviewState::Reviewed || is_stale,
+        PrTab::Active | PrTab::All | PrTab::Reviewed => true,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewJobConfig {
@@ -190,5 +201,32 @@ mod tests {
         assert!(!is_review_stale("", &pr_with_shas(Some("abc1234"), None)));
         assert!(!is_review_stale("abc1234", &pr_with_shas(None, Some("mer999"))));
         assert!(!is_review_stale("abc1234", &pr_with_shas(Some("  "), None)));
+    }
+
+    #[test]
+    fn is_visible_in_tab_hides_non_stale_reviewed_only_in_assigned_and_created() {
+        let states = [
+            PrReviewState::Ready,
+            PrReviewState::Pending,
+            PrReviewState::Reviewing,
+            PrReviewState::Reviewed,
+        ];
+        for tab in PrTab::ALL {
+            for state in states {
+                for is_stale in [false, true] {
+                    let expected = match tab {
+                        PrTab::Assigned | PrTab::Created => {
+                            state != PrReviewState::Reviewed || is_stale
+                        }
+                        PrTab::Active | PrTab::All | PrTab::Reviewed => true,
+                    };
+                    assert_eq!(
+                        is_visible_in_tab(tab, state, is_stale),
+                        expected,
+                        "mismatch for tab={tab:?}, state={state:?}, is_stale={is_stale}"
+                    );
+                }
+            }
+        }
     }
 }

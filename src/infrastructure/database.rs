@@ -55,6 +55,14 @@ impl Drop for PreparedStmt {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrReviewSummary {
+    pub key: PrKey,
+    pub commit_sha: String,
+    pub reviewed_at: DateTime<Utc>,
+    pub viewed_at: Option<DateTime<Utc>>,
+}
+
 pub struct Database {
     conn: Mutex<SqliteConn>,
 }
@@ -197,6 +205,7 @@ impl Database {
         Ok(results)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn count_pr_reviews(&self) -> anyhow::Result<usize> {
         let guard = self.conn.lock().expect("database mutex poisoned");
         let stmt = prepare(guard.0, "SELECT COUNT(*) FROM pr_reviews")?;
@@ -232,6 +241,7 @@ impl Database {
         Ok(changed > 0)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn list_unviewed_pr_review_keys(&self) -> anyhow::Result<Vec<PrKey>> {
         let guard = self.conn.lock().expect("database mutex poisoned");
         let stmt = prepare(
@@ -257,6 +267,45 @@ impl Database {
             }
         }
         Ok(keys)
+    }
+
+    pub fn list_pr_review_summaries(&self) -> anyhow::Result<Vec<PrReviewSummary>> {
+        let guard = self.conn.lock().expect("database mutex poisoned");
+        let stmt = prepare(
+            guard.0,
+            "SELECT host_type, repository_name, pr_id, commit_sha, reviewed_at, viewed_at
+             FROM pr_reviews",
+        )?;
+        let mut summaries = Vec::new();
+        loop {
+            let rc = unsafe { sqlite3_step(stmt.0) };
+            match rc {
+                SQLITE_ROW => {
+                    let host = decode_host_type(&col_text(stmt.0, 0));
+                    let repo = col_text(stmt.0, 1);
+                    let pr_id = col_text(stmt.0, 2);
+                    let commit_sha = col_text(stmt.0, 3);
+                    let reviewed_at_ms = col_i64(stmt.0, 4);
+                    let reviewed_at = Utc
+                        .timestamp_millis_opt(reviewed_at_ms)
+                        .single()
+                        .unwrap_or_else(Utc::now);
+                    let viewed_at = col_opt_i64(stmt.0, 5)
+                        .and_then(|ms| Utc.timestamp_millis_opt(ms).single());
+                    summaries.push(PrReviewSummary {
+                        key: PrKey::new(host, repo, pr_id),
+                        commit_sha,
+                        reviewed_at,
+                        viewed_at,
+                    });
+                }
+                SQLITE_DONE => break,
+                _ => anyhow::bail!("SQLite query failed: {}", unsafe {
+                    last_sqlite_error(guard.0)
+                }),
+            }
+        }
+        Ok(summaries)
     }
 
     #[allow(dead_code)]
@@ -1227,5 +1276,46 @@ mod tests {
         assert!(db.list_unviewed_pr_review_keys().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_pr_review_summaries_returns_viewed_and_unviewed_metadata() {
+        let db = Database::open_in_memory().unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+        let mut unviewed = sample_review("301", None, now_ms);
+        unviewed.commit_sha = "sha-301".into();
+        unviewed.viewed_at = None;
+        db.save_pr_review(&unviewed).unwrap();
+
+        let mut viewed = sample_review("302", None, now_ms - 10_000);
+        viewed.key = PrKey::new(PrHostType::GitHub, "other-repo", "302");
+        viewed.metadata.host_type = PrHostType::GitHub;
+        viewed.metadata.repository_name = "other-repo".into();
+        viewed.commit_sha = "sha-302".into();
+        let viewed_ts = Utc::now();
+        viewed.viewed_at = Some(viewed_ts);
+        db.save_pr_review(&viewed).unwrap();
+
+        let summaries = db.list_pr_review_summaries().unwrap();
+        assert_eq!(summaries.len(), 2);
+
+        let s1 = summaries.iter().find(|s| s.key == unviewed.key).unwrap();
+        assert_eq!(s1.commit_sha, "sha-301");
+        assert_eq!(
+            s1.reviewed_at.timestamp_millis(),
+            unviewed.reviewed_at.timestamp_millis()
+        );
+        assert_eq!(s1.viewed_at, None);
+
+        let s2 = summaries.iter().find(|s| s.key == viewed.key).unwrap();
+        assert_eq!(s2.commit_sha, "sha-302");
+        assert_eq!(
+            s2.reviewed_at.timestamp_millis(),
+            viewed.reviewed_at.timestamp_millis()
+        );
+        assert_eq!(
+            s2.viewed_at.map(|dt| dt.timestamp_millis()),
+            Some(viewed_ts.timestamp_millis())
+        );
     }
 }

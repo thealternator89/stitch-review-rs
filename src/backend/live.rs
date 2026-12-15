@@ -14,12 +14,12 @@ use crate::domain::{
     PrReviewState, PrSearchType, PrTab, ReviewComment, ReviewCommentStatus, ReviewCommentType,
     ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot, SecretUpdates, UsageTelemetrySummary,
     WorktreeCheckResult, WorktreeCleanResult, default_parallelism, is_review_stale,
-    max_parallelism_limit, parse_any_pr_url, system_cpu_count,
+    is_visible_in_tab, max_parallelism_limit, parse_any_pr_url, system_cpu_count,
 };
 use crate::engine::pipeline::{PipelineExecutor, pr_lookup_identifier};
 use crate::engine::scheduler::{ReviewJobExecutor, ReviewQueueScheduler, SchedulerOverlay};
 use crate::infrastructure::copilot::CopilotService;
-use crate::infrastructure::database::Database;
+use crate::infrastructure::database::{Database, PrReviewSummary};
 use crate::infrastructure::git::{GitService, extract_file_line_length, resolve_repo_path};
 use crate::infrastructure::github_oauth::{DevicePollResult, GitHubAuthService};
 use crate::infrastructure::notifications::NotificationService;
@@ -439,6 +439,28 @@ fn apply_overlay(item: &mut PrListItem, overlay: &SchedulerOverlay) {
     }
 }
 
+fn is_remote_pr_visible_in_tab(
+    tab: PrTab,
+    pr: &PrMetadata,
+    list_fetched_at: Option<DateTime<Utc>>,
+    reviewed_summaries: &HashMap<PrKey, &PrReviewSummary>,
+    overlay: &SchedulerOverlay,
+) -> bool {
+    let key = PrKey::from_metadata(pr);
+    if overlay.active.contains_key(&key) {
+        return is_visible_in_tab(tab, PrReviewState::Reviewing, false);
+    }
+    if overlay.pending.contains_key(&key) {
+        return is_visible_in_tab(tab, PrReviewState::Pending, false);
+    }
+    let Some(summary) = reviewed_summaries.get(&key) else {
+        return is_visible_in_tab(tab, PrReviewState::Ready, false);
+    };
+    let remote_is_fresh = list_fetched_at.is_none_or(|t| t >= summary.reviewed_at);
+    let is_stale = remote_is_fresh && is_review_stale(&summary.commit_sha, pr);
+    is_visible_in_tab(tab, PrReviewState::Reviewed, is_stale)
+}
+
 fn find_review_comment<'a>(
     review: &'a PersistedPrReview,
     comment_id: &str,
@@ -602,28 +624,61 @@ impl ReviewBackend for LiveBackend {
         for item in &mut items {
             apply_overlay(item, &overlay);
         }
+        items.retain(|item| is_visible_in_tab(tab, item.state, item.is_stale));
         Ok(items)
     }
 
     async fn tab_counts(&self) -> anyhow::Result<HashMap<PrTab, usize>> {
         let db = self.db.clone();
-        let (db_counts_res, overlay) = tokio::join!(
-            tokio::task::spawn_blocking(move || -> anyhow::Result<(usize, Vec<PrKey>)> {
-                Ok((db.count_pr_reviews()?, db.list_unviewed_pr_review_keys()?))
-            }),
+        let (summaries_res, overlay) = tokio::join!(
+            tokio::task::spawn_blocking(move || db.list_pr_review_summaries()),
             self.scheduler.snapshot_overlays(),
         );
-        let (reviewed_count, unviewed_keys) = db_counts_res??;
+        let summaries = summaries_res??;
+        let reviewed_count = summaries.len();
         let mut active_keys: HashSet<PrKey> = overlay.active.keys().cloned().collect();
         active_keys.extend(overlay.pending.keys().cloned());
-        active_keys.extend(unviewed_keys);
+        active_keys.extend(
+            summaries
+                .iter()
+                .filter(|s| s.viewed_at.is_none())
+                .map(|s| s.key.clone()),
+        );
+        let summary_map: HashMap<PrKey, &PrReviewSummary> =
+            summaries.iter().map(|s| (s.key.clone(), s)).collect();
 
         let cache = self.remote_prs.read().await;
+        let assigned_count = cache
+            .assigned
+            .iter()
+            .filter(|pr| {
+                is_remote_pr_visible_in_tab(
+                    PrTab::Assigned,
+                    pr,
+                    cache.list_fetched_at,
+                    &summary_map,
+                    &overlay,
+                )
+            })
+            .count();
+        let created_count = cache
+            .created
+            .iter()
+            .filter(|pr| {
+                is_remote_pr_visible_in_tab(
+                    PrTab::Created,
+                    pr,
+                    cache.list_fetched_at,
+                    &summary_map,
+                    &overlay,
+                )
+            })
+            .count();
         let all_count = merge_all_with_url_resolved(&cache.url_resolved, &cache.all).len();
         let mut counts = HashMap::new();
         counts.insert(PrTab::Active, active_keys.len());
-        counts.insert(PrTab::Assigned, cache.assigned.len());
-        counts.insert(PrTab::Created, cache.created.len());
+        counts.insert(PrTab::Assigned, assigned_count);
+        counts.insert(PrTab::Created, created_count);
         counts.insert(PrTab::All, all_count);
         counts.insert(PrTab::Reviewed, reviewed_count);
         Ok(counts)
@@ -2243,49 +2298,75 @@ mod tests {
             merge_commit_sha: merge_sha.map(ToString::to_string),
         };
 
-        // 1. Stale remote commit with list_fetched_at >= reviewed_at -> stale across All, Assigned, Reviewed, Active
+        // 1. Stale remote commit with list_fetched_at >= reviewed_at -> stale across All, Assigned, Created, Reviewed, Active
         {
             let mut cache = backend.remote_prs.write().await;
             let pr = make_remote("def5678", Some("merge999"));
             cache.all = vec![pr.clone()];
-            cache.assigned = vec![pr];
+            cache.assigned = vec![pr.clone()];
+            cache.created = vec![pr];
             cache.list_fetched_at = Some(reviewed_at + ChronoDuration::seconds(5));
         }
-        for tab in [PrTab::All, PrTab::Assigned, PrTab::Reviewed, PrTab::Active] {
+        let stale_counts = backend.tab_counts().await.unwrap();
+        for tab in [
+            PrTab::All,
+            PrTab::Assigned,
+            PrTab::Created,
+            PrTab::Reviewed,
+            PrTab::Active,
+        ] {
             let items = backend.list_prs(tab).await.unwrap();
+            assert_eq!(stale_counts[&tab], items.len(), "tab_counts mismatch for {tab:?}");
             let item = items.iter().find(|i| i.key == key).unwrap();
             assert!(item.is_stale, "expected stale in {tab:?}");
             assert_eq!(item.reviewed_commit_sha.as_deref(), Some("abc1234"));
         }
 
-        // 2. Matching head SHA -> not stale
+        // 2. Matching head SHA -> not stale; hidden from Assigned/Created, visible in All/Reviewed
         {
             let mut cache = backend.remote_prs.write().await;
             let pr = make_remote("abc1234", Some("merge999"));
             cache.all = vec![pr.clone()];
-            cache.assigned = vec![pr];
+            cache.assigned = vec![pr.clone()];
+            cache.created = vec![pr];
         }
         assert!(!backend.list_prs(PrTab::All).await.unwrap()[0].is_stale);
+        assert!(backend.list_prs(PrTab::Assigned).await.unwrap().is_empty());
+        assert!(backend.list_prs(PrTab::Created).await.unwrap().is_empty());
+        let non_stale_counts = backend.tab_counts().await.unwrap();
+        assert_eq!(non_stale_counts[&PrTab::Assigned], 0);
+        assert_eq!(non_stale_counts[&PrTab::Created], 0);
+        assert_eq!(non_stale_counts[&PrTab::All], 1);
+        assert_eq!(non_stale_counts[&PrTab::Reviewed], 1);
 
-        // 3. Legacy merge SHA match -> not stale
+        // 3. Legacy merge SHA match -> not stale; hidden from Assigned/Created
         {
             let mut cache = backend.remote_prs.write().await;
             let pr = make_remote("other_head", Some("abc1234"));
             cache.all = vec![pr.clone()];
-            cache.assigned = vec![pr];
+            cache.assigned = vec![pr.clone()];
+            cache.created = vec![pr];
         }
         assert!(!backend.list_prs(PrTab::All).await.unwrap()[0].is_stale);
+        assert!(backend.list_prs(PrTab::Assigned).await.unwrap().is_empty());
+        assert!(backend.list_prs(PrTab::Created).await.unwrap().is_empty());
 
         // 4. Timestamp guard: remote list fetched BEFORE reviewed_at -> NOT stale even if SHAs differ
         {
             let mut cache = backend.remote_prs.write().await;
             let pr = make_remote("older_sha", None);
             cache.all = vec![pr.clone()];
-            cache.assigned = vec![pr];
+            cache.assigned = vec![pr.clone()];
+            cache.created = vec![pr];
             cache.list_fetched_at = Some(reviewed_at - ChronoDuration::seconds(10));
         }
         let guarded = backend.list_prs(PrTab::Reviewed).await.unwrap();
         assert!(!guarded[0].is_stale);
+        assert!(backend.list_prs(PrTab::Assigned).await.unwrap().is_empty());
+        assert!(backend.list_prs(PrTab::Created).await.unwrap().is_empty());
+        let guarded_counts = backend.tab_counts().await.unwrap();
+        assert_eq!(guarded_counts[&PrTab::Assigned], 0);
+        assert_eq!(guarded_counts[&PrTab::Created], 0);
 
         // 5. apply_overlay clears is_stale while Pending or Reviewing
         let mut item = PrListItem {
@@ -2308,6 +2389,118 @@ mod tests {
         assert_eq!(item.state, PrReviewState::Reviewing);
         assert!(!item.is_stale);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn non_stale_reviewed_pr_reappears_in_assigned_and_created_when_rereview_is_active() {
+        use crate::domain::PrErrorInfo;
+        use crate::engine::scheduler::{JobExecutionContext, JobExecutionOutcome};
+
+        struct BlockingExecutor {
+            gate: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl ReviewJobExecutor for BlockingExecutor {
+            async fn execute(&self, _ctx: JobExecutionContext) -> JobExecutionOutcome {
+                self.gate.notified().await;
+                JobExecutionOutcome::Failed {
+                    error: PrErrorInfo {
+                        message: "cancelled".into(),
+                        is_dirty_repo: false,
+                        occurred_at: Utc::now(),
+                    },
+                }
+            }
+        }
+
+        let dir = temp_dir("rereview-visibility");
+        let phases_dir = dir.join("pr-reviewer");
+        ensure_pr_reviewer_dirs(&phases_dir).unwrap();
+        std::fs::write(
+            phases_dir.join("phases").join("010-security.md"),
+            "---\ntitle: Security Audit\n---\nCheck auth.",
+        )
+        .unwrap();
+
+        let store = Arc::new(SettingsStore::with_backend(
+            dir.join("settings.json"),
+            "stitch-review-test",
+            Arc::new(MemorySecretBackend::new()),
+        ));
+        let db = Arc::new(Database::open_in_memory().unwrap());
+
+        let key = PrKey::new(PrHostType::GitHub, "hello-world", "42");
+        let mut review = sample_review(key.clone(), "42", "hello-world", PrHostType::GitHub);
+        review.commit_sha = "abc1234".into();
+        review.metadata.head_commit_sha = Some("abc1234".into());
+        review.viewed_at = Some(Utc::now());
+        db.save_pr_review(&review).unwrap();
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let backend = LiveBackend::with_executor(
+            store,
+            db,
+            phases_dir,
+            Arc::new(BlockingExecutor { gate: gate.clone() }),
+        )
+        .unwrap();
+        let mut settings = backend.get_settings().await.unwrap();
+        settings.git_worktree_base_dir = Some(dir.join("worktrees"));
+        backend
+            .save_settings(settings, SecretUpdates::default())
+            .await
+            .unwrap();
+
+        {
+            let mut cache = backend.remote_prs.write().await;
+            let pr = review.metadata.clone();
+            cache.assigned = vec![pr.clone()];
+            cache.created = vec![pr.clone()];
+            cache.all = vec![pr];
+            cache.list_fetched_at = Some(review.reviewed_at + ChronoDuration::seconds(5));
+        }
+
+        // Non-stale reviewed PR is hidden from Assigned & Created before re-review
+        assert!(backend.list_prs(PrTab::Assigned).await.unwrap().is_empty());
+        assert!(backend.list_prs(PrTab::Created).await.unwrap().is_empty());
+        let counts_before = backend.tab_counts().await.unwrap();
+        assert_eq!(counts_before[&PrTab::Assigned], 0);
+        assert_eq!(counts_before[&PrTab::Created], 0);
+
+        // Enqueue re-review -> PR becomes Reviewing/Pending and reappears in Assigned & Created
+        backend
+            .enqueue_review(
+                review.metadata.clone(),
+                ReviewJobConfig {
+                    repo_path: dir.clone(),
+                    enabled_phase_ids: vec!["010-security.md".into()],
+                    model_override: "auto".into(),
+                    persona_name: "None".into(),
+                    per_pr_parallelism: 1,
+                    critic_enabled: false,
+                    custom_instructions: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let assigned_during = backend.list_prs(PrTab::Assigned).await.unwrap();
+        let created_during = backend.list_prs(PrTab::Created).await.unwrap();
+        assert_eq!(assigned_during.len(), 1);
+        assert_eq!(created_during.len(), 1);
+        assert!(matches!(
+            assigned_during[0].state,
+            PrReviewState::Reviewing | PrReviewState::Pending
+        ));
+        let counts_during = backend.tab_counts().await.unwrap();
+        assert_eq!(counts_during[&PrTab::Assigned], 1);
+        assert_eq!(counts_during[&PrTab::Created], 1);
+
+        gate.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(40)).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
