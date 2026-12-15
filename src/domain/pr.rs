@@ -199,6 +199,15 @@ pub struct PrMetadata {
     pub merge_commit_sha: Option<String>,
 }
 
+impl PrMetadata {
+    /// Returns the PR's web URL if it is a valid `http` or `https` URL.
+    pub fn web_url(&self) -> Option<&str> {
+        let trimmed = self.url.as_deref()?.trim();
+        let parsed = Url::parse(trimmed).ok()?;
+        matches!(parsed.scheme(), "http" | "https").then_some(trimmed)
+    }
+}
+
 /// Author key used for remembering author -> persona mappings.
 pub fn pr_author_key(pr: &PrMetadata) -> String {
     let unique = pr.author_unique_name.trim();
@@ -317,5 +326,35 @@ mod tests {
         assert_eq!(vs.pr_number, 131);
 
         assert!(parse_any_pr_url("https://example.com/not-a-pr").is_none());
+    }
+
+    #[test]
+    fn web_url_validates_http_and_https_schemes() {
+        let mut pr = PrMetadata::default();
+        assert_eq!(pr.web_url(), None);
+
+        pr.url = Some("   ".to_string());
+        assert_eq!(pr.web_url(), None);
+
+        pr.url = Some("not a url".to_string());
+        assert_eq!(pr.web_url(), None);
+
+        pr.url = Some("file:///etc/passwd".to_string());
+        assert_eq!(pr.web_url(), None);
+
+        pr.url = Some("javascript:alert(1)".to_string());
+        assert_eq!(pr.web_url(), None);
+
+        pr.url = Some("  https://github.com/octocat/hello-world/pull/42  ".to_string());
+        assert_eq!(
+            pr.web_url(),
+            Some("https://github.com/octocat/hello-world/pull/42")
+        );
+
+        pr.url = Some("http://dev.azure.com/org/proj/_git/repo/pullrequest/1".to_string());
+        assert_eq!(
+            pr.web_url(),
+            Some("http://dev.azure.com/org/proj/_git/repo/pullrequest/1")
+        );
     }
 }

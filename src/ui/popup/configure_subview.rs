@@ -138,32 +138,52 @@ pub fn render_configure_subview(
                     .gap_3()
                     // PR summary
                     .child(
-                        v_flex()
+                        h_flex()
                             .w_full()
                             .p_2p5()
-                            .gap_1()
+                            .gap_2()
+                            .items_start()
+                            .justify_between()
                             .rounded(theme.radius)
                             .bg(theme.sidebar)
                             .border_1()
                             .border_color(theme.border)
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(theme.foreground)
-                                    .child(draft.pr.title.clone()),
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme.foreground)
+                                            .child(draft.pr.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!(
+                                                "{} · {} -> {}",
+                                                draft.pr.repository_name,
+                                                draft.pr.source_branch,
+                                                draft.pr.target_branch
+                                            )),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!(
-                                        "{} · {} -> {}",
-                                        draft.pr.repository_name,
-                                        draft.pr.source_branch,
-                                        draft.pr.target_branch
-                                    )),
-                            ),
+                            .when_some(draft.pr.web_url().map(ToString::to_string), |el, url| {
+                                el.child(
+                                    Button::new("cfg-open-browser")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(LucideIcon::ExternalLink).xsmall())
+                                        .tooltip("Open in Browser")
+                                        .on_click(move |_, _, cx| {
+                                            cx.open_url(&url);
+                                        }),
+                                )
+                            }),
                     )
                     .when(!worktree_base_dir_configured, |el| {
                         el.child(

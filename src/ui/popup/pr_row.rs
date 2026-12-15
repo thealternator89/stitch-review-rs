@@ -460,9 +460,35 @@ pub fn render_pr_row(
                         .text_color(theme.muted_foreground)
                         .truncate()
                         .flex_1()
+                        .min_w_0()
                         .child(format!("{} -> {}", pr.author, pr.target_branch)),
                 )
-                .child(actions),
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .flex_shrink_0()
+                        .when_some(pr.web_url().map(ToString::to_string), |el, url| {
+                            let btn_id = format!(
+                                "open-web-{}-{}-{}",
+                                key.host_type.label(),
+                                key.repository_name,
+                                key.pr_id
+                            );
+                            el.child(
+                                Button::new(ElementId::Name(btn_id.into()))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(LucideIcon::ExternalLink).xsmall())
+                                    .tooltip("Open in Browser")
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.open_url(&url);
+                                    }),
+                            )
+                        })
+                        .child(actions),
+                ),
         );
 
     if let Some(ref err) = item.last_error {
