@@ -30,7 +30,7 @@ use crate::infrastructure::copilot::{
 use crate::infrastructure::database::Database;
 use crate::infrastructure::git::{GitService, extract_file_context};
 use crate::infrastructure::phase_loader::{
-    filter_phase_files, load_config_from_dir, load_phases_from_dir,
+    filter_phase_files, load_critic_instruction_from_dir, load_phases_from_dir,
 };
 use crate::infrastructure::providers::confluence::extract_urls;
 use crate::infrastructure::providers::{
@@ -972,8 +972,7 @@ impl ReviewJobExecutor for PipelineExecutor {
 
                 let _ = ctx.progress_tx.send(JobProgressUpdate::CriticStarted);
 
-                let disk_cfg = load_config_from_dir(&self.phases_dir);
-                let critic_instruction = disk_cfg.critic_instruction.unwrap_or_default();
+                let critic_instruction = load_critic_instruction_from_dir(&self.phases_dir);
 
                 let mut tools = vec![create_report_intent_tool()];
                 if let Some(ref provider) = code_provider

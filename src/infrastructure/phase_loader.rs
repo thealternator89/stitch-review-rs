@@ -52,35 +52,46 @@ pub fn open_directory_in_os(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Creates a starter `config.json`, `templates/standard-phase.md`, and 3 review phases
-/// if `phases/` has no existing `.md` files. Never overwrites existing files.
+fn is_phase_markdown_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Some(file_name) = path.file_name().map(|n| n.to_string_lossy()) else {
+        return false;
+    };
+    if file_name.starts_with('_') || file_name.starts_with('.') {
+        return false;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+}
+
+/// Creates a starter `config.json`, `templates/standard-phase.md`, `phases/_critic.md`, and 3 review phases
+/// if `phases/` has no existing phase `.md` files (ignoring files starting with `_` or `.`). Never overwrites existing files.
 pub fn create_starter_phases_in_dir(root_dir: &Path) -> anyhow::Result<Vec<String>> {
     ensure_pr_reviewer_dirs(root_dir)?;
     let phases_dir = root_dir.join("phases");
     let has_existing_md = std::fs::read_dir(&phases_dir)
         .with_context(|| format!("failed to read phases directory {}", phases_dir.display()))?
         .filter_map(Result::ok)
-        .any(|entry| {
-            let path = entry.path();
-            path.is_file()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-        });
+        .any(|entry| is_phase_markdown_file(&entry.path()));
 
     if has_existing_md {
         return Ok(Vec::new());
     }
 
-    let starter_files: [(&str, &str); 5] = [
+    let starter_files: [(&str, &str); 6] = [
         (
             "config.json",
             r#"{
-  "groups": ["Core", "Security", "Quality"],
-  "criticInstruction": "Keep actionable correctness, security, and maintainability findings. Reject stylistic nitpicks, speculative edge cases with no real impact, and comments already raised in existing PR threads."
+  "groups": ["Core", "Security", "Quality"]
 }
 "#,
+        ),
+        (
+            "phases/_critic.md",
+            "Keep actionable correctness, security, and maintainability findings. Reject stylistic nitpicks, speculative edge cases with no real impact, and comments already raised in existing PR threads.\n",
         ),
         (
             "templates/standard-phase.md",
@@ -158,6 +169,27 @@ Check the changed lines for:
     }
 
     Ok(created)
+}
+
+pub fn load_critic_instruction_from_dir(root_dir: &Path) -> String {
+    let critic_path = root_dir.join("phases").join("_critic.md");
+    if critic_path.is_file() {
+        match std::fs::read_to_string(&critic_path) {
+            Ok(raw) => {
+                let (_ignored_fm, body) = parse_frontmatter(&raw);
+                return body;
+            }
+            Err(err) => {
+                eprintln!(
+                    "Warning: failed to read {}: {err}; falling back to config.json",
+                    critic_path.display()
+                );
+            }
+        }
+    }
+    load_config_from_dir(root_dir)
+        .critic_instruction
+        .unwrap_or_default()
 }
 
 pub fn load_config_from_dir(root_dir: &Path) -> PrReviewerDiskConfig {
@@ -386,14 +418,7 @@ pub fn load_phases_from_dir(root_dir: &Path) -> anyhow::Result<Vec<ReviewPhase>>
     {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let is_md = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("md"));
-        if !is_md {
+        if !is_phase_markdown_file(&path) {
             continue;
         }
 
@@ -679,6 +704,10 @@ Review body here.\r\n";
         std::fs::write(phases_dir.join("005-sec-a.md"), "---\ngroup: Security\n---\nSA").unwrap();
         std::fs::write(phases_dir.join("050-ungrouped.md"), "No frontmatter").unwrap();
         std::fs::write(phases_dir.join("ignored.txt"), "Not markdown").unwrap();
+        std::fs::write(phases_dir.join("_critic.md"), "Critic prompt").unwrap();
+        std::fs::write(phases_dir.join("_helper.md"), "Helper prompt").unwrap();
+        std::fs::write(phases_dir.join(".hidden.md"), "Hidden prompt").unwrap();
+        std::fs::write(phases_dir.join(".DS_Store"), "Junk").unwrap();
 
         let loaded = load_phases_from_dir(&dir).unwrap();
         let ids: Vec<&str> = loaded.iter().map(|p| p.id.as_str()).collect();
@@ -745,8 +774,9 @@ Review body here.\r\n";
     fn creates_starter_phases_when_empty_and_preserves_existing() {
         let dir = temp_dir("starter");
         let created = create_starter_phases_in_dir(&dir).unwrap();
-        assert_eq!(created.len(), 5);
+        assert_eq!(created.len(), 6);
         assert!(dir.join("config.json").is_file());
+        assert!(dir.join("phases/_critic.md").is_file());
         assert!(dir.join("templates/standard-phase.md").is_file());
         assert!(dir.join("phases/010-correctness.md").is_file());
         assert!(dir.join("phases/020-security.md").is_file());
@@ -763,10 +793,70 @@ Review body here.\r\n";
             ]
         );
         assert!(loaded.iter().all(|p| p.template_error.is_none()));
+        assert!(
+            load_critic_instruction_from_dir(&dir).contains("Keep actionable correctness")
+        );
 
         // Calling again when phases exist is a no-op
         let second = create_starter_phases_in_dir(&dir).unwrap();
         assert!(second.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn creates_starter_phases_when_only_underscored_or_dot_files_exist() {
+        let dir = temp_dir("starter_with_critic");
+        ensure_pr_reviewer_dirs(&dir).unwrap();
+        let custom_critic = "Custom critic instructions";
+        std::fs::write(dir.join("phases/_critic.md"), custom_critic).unwrap();
+        std::fs::write(dir.join("phases/.hidden.md"), "Hidden").unwrap();
+
+        let created = create_starter_phases_in_dir(&dir).unwrap();
+        assert_eq!(created.len(), 5);
+        assert!(!created.contains(&"phases/_critic.md".to_string()));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("phases/_critic.md")).unwrap(),
+            custom_critic
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_critic_instruction_prefers_file_ignores_frontmatter_and_falls_back_to_config() {
+        let dir = temp_dir("critic");
+        ensure_pr_reviewer_dirs(&dir).unwrap();
+
+        // Neither _critic.md nor config.json criticInstruction -> empty string
+        assert_eq!(load_critic_instruction_from_dir(&dir), "");
+
+        // Missing _critic.md -> falls back to config.json
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"criticInstruction": "From config.json"}"#,
+        )
+        .unwrap();
+        assert_eq!(load_critic_instruction_from_dir(&dir), "From config.json");
+
+        // Present _critic.md overrides config.json and ignores frontmatter (e.g. template)
+        std::fs::write(
+            dir.join("phases/_critic.md"),
+            "\u{feff}---\r\ntemplate: nonexistent.md\r\ntitle: Ignored\r\n---\r\nLine 1\r\n\r\n---\r\n\r\nLine 2\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load_critic_instruction_from_dir(&dir),
+            "Line 1\n\n---\n\nLine 2"
+        );
+
+        // Empty or frontmatter-only _critic.md still overrides config.json (does not fall back)
+        std::fs::write(
+            dir.join("phases/_critic.md"),
+            "---\ntemplate: missing.md\n---\n   \n",
+        )
+        .unwrap();
+        assert_eq!(load_critic_instruction_from_dir(&dir), "");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

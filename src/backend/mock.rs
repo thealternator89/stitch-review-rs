@@ -768,6 +768,7 @@ impl ReviewBackend for MockBackend {
         ];
         Ok(vec![
             "config.json".into(),
+            "phases/_critic.md".into(),
             "templates/standard-phase.md".into(),
             "phases/010-correctness.md".into(),
             "phases/020-security.md".into(),

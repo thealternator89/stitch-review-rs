@@ -31,7 +31,7 @@ Note that Stitch Review can be slower than Stitch at reviewing a single PR if yo
   - **Review Progress**: Watch overall completion percentage and live per-phase status (`Pending`, `Running` with live tool/intent status, `Completed`, `Skipped`) and Critic progress.
 
 ### Customizable Multi-Phase Reviews & AI Critic
-- **On-Disk Phases & Templates (`~/.stitch/pr-reviewer/`)**: Define review phases as Markdown files with YAML frontmatter (`title`, `group`, `include`/`exclude` globs, `attach`, `model`, `template`), wrap prompts with `<%content%>` templates, and control group ordering and Critic instructions in `config.json`.
+- **On-Disk Phases & Templates (`~/.stitch/pr-reviewer/`)**: Define review phases as Markdown files with YAML frontmatter (`title`, `group`, `include`/`exclude` globs, `attach`, `model`, `template`; files starting with `_` or `.` are excluded), wrap prompts with `<%content%>` templates, define plain Markdown Critic instructions in `phases/_critic.md` (frontmatter ignored), and control group ordering (and fallback `criticInstruction`) in `config.json`.
 - **Personas & Per-Author Memory**: Configure up to 5 custom review personas in Settings and automatically remember the last persona used per PR author.
 - **AI Critic Pass**: Evaluates draft phase comments against existing PR threads and Critic instructions to approve, edit, merge, reject, or convert findings into replies on existing threads.
 
@@ -94,6 +94,7 @@ On first launch, open **Settings** from the tray icon or popup header to:
 ~/.stitch/pr-reviewer/
 ├── config.json
 ├── phases/
+│   ├── _critic.md
 │   ├── 010-definition-of-done.md
 │   ├── 020-security.md
 │   └── 030-style.md
@@ -101,13 +102,15 @@ On first launch, open **Settings** from the tray icon or popup header to:
     └── standard-phase.md
 ```
 
-Example `config.json`:
+Example `config.json` (`criticInstruction` is optional and used as a fallback if `phases/_critic.md` is missing):
 ```json
 {
   "groups": ["Security", "Performance", "Style"],
   "criticInstruction": "Keep actionable correctness and security feedback; reject purely cosmetic nitpicks."
 }
 ```
+
+Files in `phases/` starting with `_` or `.` (such as `phases/_critic.md`) are excluded from review phase discovery. `phases/_critic.md` is read as plain Markdown (any YAML frontmatter is ignored, and templates cannot be applied).
 
 Example `phases/020-security.md`:
 ```markdown

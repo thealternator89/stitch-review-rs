@@ -1825,13 +1825,13 @@ impl OnboardingWizardWindow {
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("We can create 3 starter phases, a shared prompt template, and a default Critic config so you can start reviewing right away."),
+                                .child("We can create 3 starter phases, a Critic prompt, a shared prompt template, and a default config so you can start reviewing right away."),
                         )
                         .child(
                             Checkbox::new("wiz-create-starter-cb")
                                 .small()
                                 .checked(self.create_starter_phases)
-                                .label("Create starter phases, template, and config.json on Finish")
+                                .label("Create starter phases, Critic prompt, template, and config.json on Finish")
                                 .on_click(cx.listener(|this, next, _, cx| {
                                     this.create_starter_phases = *next;
                                     cx.notify();
@@ -1847,6 +1847,7 @@ impl OnboardingWizardWindow {
                                 .child("• phases/010-correctness.md (Core)")
                                 .child("• phases/020-security.md (Security)")
                                 .child("• phases/030-maintainability.md (Quality)")
+                                .child("• phases/_critic.md (AI Critic)")
                                 .child("• templates/standard-phase.md")
                                 .child("• config.json"),
                         )
@@ -1915,7 +1916,13 @@ impl OnboardingWizardWindow {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("• phases/*.md: Each file is a review phase with YAML frontmatter (title, group, include/exclude file globs, attach: [\"description\", \"story\"], template, model) and Markdown instructions."),
+                            .child("• phases/*.md: Each file (excluding files starting with _ or .) is a review phase with YAML frontmatter (title, group, include/exclude file globs, attach: [\"description\", \"story\"], template, model) and Markdown instructions."),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("• phases/_critic.md: Plain Markdown instructions for the AI Critic (any frontmatter is ignored; falls back to \"criticInstruction\" in config.json if missing)."),
                     )
                     .child(
                         div()
@@ -1927,7 +1934,7 @@ impl OnboardingWizardWindow {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("• config.json: Controls phase group ordering (\"groups\") and AI Critic rules (\"criticInstruction\")."),
+                            .child("• config.json: Controls phase group ordering (\"groups\") and optional fallback AI Critic rules (\"criticInstruction\")."),
                     )
                     .child(
                         h_flex().pt_1().child(
