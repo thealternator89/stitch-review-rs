@@ -17,9 +17,10 @@ use gpui_kit::{
 
 use crate::backend::{BackendEvent, ReviewBackend};
 use crate::domain::{
-    PersistedPrReview, PrErrorInfo, PrKey, PrReviewState, ReviewComment, ReviewCommentStatus,
-    ReviewJobConfig, ThemeMode, default_parallelism, lookup_remembered_author_persona,
-    pr_author_key, resolve_effective_parallelism, system_cpu_count,
+    CopilotUsage, PersistedPrReview, PrErrorInfo, PrKey, PrReviewState, ReviewComment,
+    ReviewCommentStatus, ReviewJobConfig, ThemeMode, default_parallelism,
+    lookup_remembered_author_persona, pr_author_key, resolve_effective_parallelism,
+    system_cpu_count,
 };
 use crate::infrastructure::git::resolve_repo_path;
 use crate::infrastructure::runtime::spawn_tokio;
@@ -754,12 +755,7 @@ impl Render for ReviewResultsWindow {
                                 .bg(theme.secondary)
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(format!(
-                                    "{} in / {} out tok · ${:.3}",
-                                    review.usage.input_tokens,
-                                    review.usage.output_tokens,
-                                    review.usage.cost
-                                )),
+                                .child(format_usage_badge(&review.usage)),
                         )
                         .child(
                             h_flex()
@@ -991,5 +987,59 @@ impl Render for ReviewResultsWindow {
         );
 
         root.into_any_element()
+    }
+}
+
+fn format_usage_badge(usage: &CopilotUsage) -> String {
+    let cache_pct = if usage.input_tokens == 0 {
+        0
+    } else {
+        ((usage.cache_read_tokens as f64 / usage.input_tokens as f64) * 100.0)
+            .clamp(0.0, 100.0)
+            .round() as u64
+    };
+    format!(
+        "{} in / {} out tok · {}% from cache",
+        usage.input_tokens, usage.output_tokens, cache_pct
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_usage_badge_displays_cache_percentage() {
+        let usage = CopilotUsage {
+            input_tokens: 24_810,
+            output_tokens: 3_190,
+            cache_read_tokens: 12_400,
+            cost: 0.068,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_usage_badge(&usage),
+            "24810 in / 3190 out tok · 50% from cache"
+        );
+    }
+
+    #[test]
+    fn format_usage_badge_handles_zero_input_and_clamps() {
+        let zero_usage = CopilotUsage::default();
+        assert_eq!(
+            format_usage_badge(&zero_usage),
+            "0 in / 0 out tok · 0% from cache"
+        );
+
+        let over_usage = CopilotUsage {
+            input_tokens: 100,
+            output_tokens: 25,
+            cache_read_tokens: 150,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_usage_badge(&over_usage),
+            "100 in / 25 out tok · 100% from cache"
+        );
     }
 }
