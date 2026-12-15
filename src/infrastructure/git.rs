@@ -1,6 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::domain::{
@@ -47,6 +48,7 @@ async fn run_git(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
 pub struct FetchedPrCommit {
     pub checkout_sha: String,
     pub head_sha: String,
+    pub fetched_merge: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +61,8 @@ pub struct VerifiedRepoPath {
 #[derive(Debug, Clone, Default)]
 pub struct GitService {
     active_worktrees: Arc<Mutex<HashSet<PathBuf>>>,
+    repo_locks: Arc<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
+    fetch_seq: Arc<AtomicU64>,
 }
 
 impl GitService {
@@ -68,6 +72,15 @@ impl GitService {
 
     fn canonical_or_raw(path: &Path) -> PathBuf {
         std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    fn repo_lock(&self, repo_root: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let key = Self::canonical_or_raw(repo_root);
+        let mut guard = self.repo_locks.lock().expect("repo_locks mutex poisoned");
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     #[allow(dead_code)]
@@ -173,22 +186,39 @@ impl GitService {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub async fn fetch_pr_commit(
+    async fn fetch_pr_commit_locked(
         &self,
         repo: &Path,
         pr_number: u64,
     ) -> anyhow::Result<FetchedPrCommit> {
-        let merge_ref = format!("refs/pull/{pr_number}/merge");
-        let fetched_merge = run_git(repo, &["fetch", "origin", &merge_ref]).await.is_ok();
-        if !fetched_merge {
-            let head_ref = format!("refs/pull/{pr_number}/head");
-            run_git(repo, &["fetch", "origin", &head_ref]).await?;
+        let seq = self.fetch_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let temp_ref = format!(
+            "refs/stitch-review/tmp/pr-{pr_number}-{}-{seq}",
+            std::process::id()
+        );
+        let merge_refspec = format!("+refs/pull/{pr_number}/merge:{temp_ref}");
+        let head_refspec = format!("+refs/pull/{pr_number}/head:{temp_ref}");
+
+        let fetched_merge = run_git(
+            repo,
+            &["fetch", "--no-write-fetch-head", "origin", &merge_refspec],
+        )
+        .await
+        .is_ok();
+        if !fetched_merge
+            && let Err(err) = run_git(
+                repo,
+                &["fetch", "--no-write-fetch-head", "origin", &head_refspec],
+            )
+            .await
+        {
+            let _ = run_git(repo, &["update-ref", "-d", &temp_ref]).await;
+            return Err(err);
         }
-        let checkout_sha = run_git(repo, &["rev-parse", "FETCH_HEAD"])
-            .await?
-            .trim()
-            .to_string();
+
+        let rev_res = run_git(repo, &["rev-parse", &temp_ref]).await;
+        let _ = run_git(repo, &["update-ref", "-d", &temp_ref]).await;
+        let checkout_sha = rev_res?.trim().to_string();
 
         let head_sha = if fetched_merge {
             let parents = run_git(repo, &["log", "-1", "--format=%P", &checkout_sha])
@@ -206,7 +236,19 @@ impl GitService {
         Ok(FetchedPrCommit {
             checkout_sha,
             head_sha,
+            fetched_merge,
         })
+    }
+
+    #[allow(dead_code)]
+    pub async fn fetch_pr_commit(
+        &self,
+        repo: &Path,
+        pr_number: u64,
+    ) -> anyhow::Result<FetchedPrCommit> {
+        let lock = self.repo_lock(repo);
+        let _guard = lock.lock().await;
+        self.fetch_pr_commit_locked(repo, pr_number).await
     }
 
     #[allow(dead_code)]
@@ -215,9 +257,33 @@ impl GitService {
         repo: &Path,
         pr_number: u64,
     ) -> anyhow::Result<FetchedPrCommit> {
-        let fetched = self.fetch_pr_commit(repo, pr_number).await?;
-        run_git(repo, &["checkout", "FETCH_HEAD"]).await?;
+        let lock = self.repo_lock(repo);
+        let _guard = lock.lock().await;
+        let fetched = self.fetch_pr_commit_locked(repo, pr_number).await?;
+        run_git(repo, &["checkout", &fetched.checkout_sha]).await?;
         Ok(fetched)
+    }
+
+    #[allow(dead_code)]
+    pub async fn fetch_target_branch(&self, repo_root: &Path, target_branch: &str) {
+        let mut branch = target_branch.trim();
+        if let Some(stripped) = branch.strip_prefix("refs/heads/") {
+            branch = stripped;
+        }
+        if let Some(stripped) = branch.strip_prefix("origin/") {
+            branch = stripped;
+        }
+        if branch.is_empty() {
+            return;
+        }
+        let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+        let lock = self.repo_lock(repo_root);
+        let _guard = lock.lock().await;
+        let _ = run_git(
+            repo_root,
+            &["fetch", "--no-write-fetch-head", "origin", &refspec],
+        )
+        .await;
     }
 
     #[allow(dead_code)]
@@ -238,12 +304,22 @@ impl GitService {
     }
 
     #[allow(dead_code)]
-    pub async fn get_diff_target(&self, repo: &Path, target_branch: &str) -> anyhow::Result<String> {
-        let parents = run_git(repo, &["log", "-1", "--format=%P", "HEAD"]).await?;
-        if parents.split_whitespace().count() > 1 {
-            return Ok("HEAD~1".to_string());
+    pub async fn get_diff_target(
+        &self,
+        repo: &Path,
+        target_branch: &str,
+        is_pr_merge_commit: bool,
+    ) -> anyhow::Result<String> {
+        if is_pr_merge_commit {
+            let parents = run_git(repo, &["log", "-1", "--format=%P", "HEAD"]).await?;
+            if parents.split_whitespace().count() > 1 {
+                return Ok("HEAD~1".to_string());
+            }
         }
-        let trimmed = target_branch.trim();
+        let mut trimmed = target_branch.trim();
+        if let Some(stripped) = trimmed.strip_prefix("refs/heads/") {
+            trimmed = stripped;
+        }
         if trimmed.is_empty() {
             Ok("main".to_string())
         } else {
@@ -256,32 +332,51 @@ impl GitService {
         &self,
         repo: &Path,
         target_branch: &str,
+        is_pr_merge_commit: bool,
     ) -> anyhow::Result<Vec<PrDiffFile>> {
-        let target = self.get_diff_target(repo, target_branch).await?;
-        let triple = format!("{target}...HEAD");
-        let output = match run_git(repo, &["diff", "--name-status", &triple]).await {
-            Ok(out) => out,
-            Err(first_err) => {
-                let double = format!("{target}..HEAD");
-                match run_git(repo, &["diff", "--name-status", &double]).await {
-                    Ok(out) => out,
-                    Err(_) if target != "HEAD~1" && !target.starts_with("origin/") => {
-                        let remote_triple = format!("origin/{target}...HEAD");
-                        match run_git(repo, &["diff", "--name-status", &remote_triple]).await {
-                            Ok(out) => out,
-                            Err(_) => {
-                                let remote_double = format!("origin/{target}..HEAD");
-                                run_git(repo, &["diff", "--name-status", &remote_double])
-                                    .await
-                                    .map_err(|_| first_err)?
-                            }
-                        }
+        let target = self
+            .get_diff_target(repo, target_branch, is_pr_merge_commit)
+            .await?;
+        let candidates = if target == "HEAD~1" || target.starts_with("origin/") {
+            vec![format!("{target}...HEAD"), format!("{target}..HEAD")]
+        } else {
+            vec![
+                format!("origin/{target}...HEAD"),
+                format!("origin/{target}..HEAD"),
+                format!("{target}...HEAD"),
+                format!("{target}..HEAD"),
+            ]
+        };
+
+        let mut first_err: Option<anyhow::Error> = None;
+        for range in candidates {
+            match run_git(repo, &["diff", "--name-status", &range]).await {
+                Ok(out) => return Ok(parse_diff_name_status(&out)),
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
                     }
-                    Err(second_err) => return Err(second_err),
                 }
             }
-        };
-        Ok(parse_diff_name_status(&output))
+        }
+        Err(first_err.expect("candidates is non-empty"))
+    }
+
+    async fn remove_worktree_locked(
+        &self,
+        repo_root: &Path,
+        worktree_path: &Path,
+    ) -> anyhow::Result<()> {
+        self.unregister_active_worktree(worktree_path);
+        let wt_str = worktree_path.to_string_lossy().into_owned();
+        let remove_res = run_git(repo_root, &["worktree", "remove", "--force", &wt_str]).await;
+        if remove_res.is_err() || worktree_path.exists() {
+            if worktree_path.exists() {
+                tokio::fs::remove_dir_all(worktree_path).await?;
+            }
+            let _ = run_git(repo_root, &["worktree", "prune"]).await;
+        }
+        Ok(())
     }
 
     #[allow(dead_code)]
@@ -291,11 +386,13 @@ impl GitService {
         worktree_path: &Path,
         commit_or_ref: &str,
     ) -> anyhow::Result<()> {
+        let lock = self.repo_lock(repo_root);
+        let _guard = lock.lock().await;
         if let Some(parent) = worktree_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
         if worktree_path.exists() {
-            let _ = self.remove_worktree(repo_root, worktree_path).await;
+            let _ = self.remove_worktree_locked(repo_root, worktree_path).await;
         }
         let wt_str = worktree_path.to_string_lossy().into_owned();
         run_git(
@@ -313,16 +410,9 @@ impl GitService {
         repo_root: &Path,
         worktree_path: &Path,
     ) -> anyhow::Result<()> {
-        self.unregister_active_worktree(worktree_path);
-        let wt_str = worktree_path.to_string_lossy().into_owned();
-        let remove_res = run_git(repo_root, &["worktree", "remove", "--force", &wt_str]).await;
-        if remove_res.is_err() || worktree_path.exists() {
-            if worktree_path.exists() {
-                tokio::fs::remove_dir_all(worktree_path).await?;
-            }
-            let _ = run_git(repo_root, &["worktree", "prune"]).await;
-        }
-        Ok(())
+        let lock = self.repo_lock(repo_root);
+        let _guard = lock.lock().await;
+        self.remove_worktree_locked(repo_root, worktree_path).await
     }
 
     #[allow(dead_code)]
@@ -412,6 +502,17 @@ impl GitService {
                 continue;
             }
             let parent_repo = infer_parent_repo_from_worktree(&dir);
+            let repo_lock = parent_repo
+                .as_ref()
+                .filter(|repo_root| repo_root.is_dir())
+                .map(|repo_root| self.repo_lock(repo_root));
+            let _repo_guard = match repo_lock {
+                Some(ref lock) => Some(lock.lock().await),
+                None => None,
+            };
+            if self.is_active_worktree(&dir) {
+                continue;
+            }
             let mut removed_via_git = false;
 
             if let Some(ref repo_root) = parent_repo
@@ -893,7 +994,7 @@ X\tsrc/other.txt
             .await
             .unwrap();
 
-        let diffs = git.get_diff_files(&wt_active, "main").await.unwrap();
+        let diffs = git.get_diff_files(&wt_active, "main", false).await.unwrap();
         assert!(diffs.iter().any(|d| d.path == "src/lib.rs" && d.status == PrDiffStatus::Modified));
         assert!(diffs.iter().any(|d| d.path == "src/extra.rs" && d.status == PrDiffStatus::Added));
 
@@ -1053,14 +1154,153 @@ X\tsrc/other.txt
         run_git_sync(&clone_dir, &["checkout", "main"]);
 
         let git = GitService::new();
+        let wt_base = root.join("worktrees");
         let fetched_head = git.fetch_pr_commit(&clone_dir, 10).await.unwrap();
+        assert!(!fetched_head.fetched_merge);
         assert_eq!(fetched_head.checkout_sha, pr_head_merge_sha);
         assert_eq!(fetched_head.head_sha, pr_head_merge_sha);
 
+        let wt_head = GitService::build_worktree_path(&wt_base, "local-repo", 10, "job-head");
+        git.add_worktree(&clone_dir, &wt_head, &fetched_head.checkout_sha)
+            .await
+            .unwrap();
+        let head_diffs = git
+            .get_diff_files(&wt_head, "main", fetched_head.fetched_merge)
+            .await
+            .unwrap();
+        assert_eq!(head_diffs.len(), 1);
+        assert_eq!(head_diffs[0].path, "feat.txt");
+        git.remove_worktree(&clone_dir, &wt_head).await.unwrap();
+
         let fetched_merge = git.fetch_pr_commit(&clone_dir, 11).await.unwrap();
+        assert!(fetched_merge.fetched_merge);
         assert_eq!(fetched_merge.checkout_sha, synthetic_merge_sha);
         assert_eq!(fetched_merge.head_sha, pr_head_merge_sha);
 
+        let wt_merge = GitService::build_worktree_path(&wt_base, "local-repo", 11, "job-merge");
+        git.add_worktree(&clone_dir, &wt_merge, &fetched_merge.checkout_sha)
+            .await
+            .unwrap();
+        let merge_diffs = git
+            .get_diff_files(&wt_merge, "main", fetched_merge.fetched_merge)
+            .await
+            .unwrap();
+        assert_eq!(merge_diffs.len(), 1);
+        assert_eq!(merge_diffs[0].path, "feat.txt");
+        git.remove_worktree(&clone_dir, &wt_merge).await.unwrap();
+
+        let leftover_refs = run_git_sync(&clone_dir, &["for-each-ref", "refs/stitch-review"]);
+        assert!(
+            leftover_refs.is_empty(),
+            "expected no leftover temporary refs, found: {leftover_refs}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn get_diff_files_prefers_fresh_origin_target_over_stale_local_branch() {
+        let root = temp_dir("stale_local_target");
+        let origin = root.join("origin.git");
+        let clone_dir = root.join("local-repo");
+        let second_clone = root.join("second-repo");
+        let wt_base = root.join("worktrees");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&wt_base).unwrap();
+
+        run_git_sync(&origin, &["init", "--bare", "-b", "main"]);
+        run_git_sync(
+            &root,
+            &[
+                "clone",
+                origin.to_str().unwrap(),
+                clone_dir.to_str().unwrap(),
+            ],
+        );
+        run_git_sync(&clone_dir, &["checkout", "-b", "main"]);
+        std::fs::write(clone_dir.join("base.txt"), "base\n").unwrap();
+        run_git_sync(&clone_dir, &["add", "."]);
+        run_git_sync(
+            &clone_dir,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "base",
+            ],
+        );
+        run_git_sync(&clone_dir, &["push", "-u", "origin", "main"]);
+
+        // Second clone advances origin/main and pushes PR #77 from the new main,
+        // leaving clone_dir's local `main` stale.
+        run_git_sync(
+            &root,
+            &[
+                "clone",
+                origin.to_str().unwrap(),
+                second_clone.to_str().unwrap(),
+            ],
+        );
+        run_git_sync(&second_clone, &["checkout", "main"]);
+        std::fs::write(second_clone.join("upstream_only.txt"), "upstream\n").unwrap();
+        run_git_sync(&second_clone, &["add", "."]);
+        run_git_sync(
+            &second_clone,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "advance origin/main",
+            ],
+        );
+        run_git_sync(&second_clone, &["push", "origin", "main"]);
+
+        run_git_sync(&second_clone, &["checkout", "-b", "feat/pr77"]);
+        std::fs::write(second_clone.join("pr77_only.txt"), "pr77\n").unwrap();
+        run_git_sync(&second_clone, &["add", "."]);
+        run_git_sync(
+            &second_clone,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "pr 77",
+            ],
+        );
+        run_git_sync(&second_clone, &["push", "origin", "HEAD:refs/pull/77/head"]);
+
+        let git = GitService::new();
+        let fetched = git.fetch_pr_commit(&clone_dir, 77).await.unwrap();
+        assert!(!fetched.fetched_merge);
+        git.fetch_target_branch(&clone_dir, "main").await;
+
+        let wt = GitService::build_worktree_path(&wt_base, "local-repo", 77, "job-77");
+        git.add_worktree(&clone_dir, &wt, &fetched.checkout_sha)
+            .await
+            .unwrap();
+        let diffs = git
+            .get_diff_files(&wt, "main", fetched.fetched_merge)
+            .await
+            .unwrap();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].path, "pr77_only.txt");
+
+        git.remove_worktree(&clone_dir, &wt).await.unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -373,6 +373,10 @@ pub async fn checkout_pr_with_progress(
         .await
         .map_err(|e| CheckoutError::Other(e.to_string()))?;
 
+    if !fetched.fetched_merge {
+        git.fetch_target_branch(&repo_root, target_branch).await;
+    }
+
     check_cancelled(cancel_rx)?;
     let repo_slug = if !pr.repository_name.trim().is_empty() {
         GitService::sanitize_name(&pr.repository_name, "repo")
@@ -400,7 +404,10 @@ pub async fn checkout_pr_with_progress(
     }
 
     emit_snippet(progress_tx, "Computing changed files...");
-    let diff_files = match git.get_diff_files(&worktree_path, target_branch).await {
+    let diff_files = match git
+        .get_diff_files(&worktree_path, target_branch, fetched.fetched_merge)
+        .await
+    {
         Ok(files) => files,
         Err(err) => {
             cleanup_checkout(git, &cleanup).await;
@@ -1441,6 +1448,226 @@ mod tests {
             }
             other => panic!("expected CheckoutError::Other, got {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn concurrent_checkouts_on_same_repo_isolate_commits_and_worktrees() {
+        use std::sync::Arc;
+        use tokio::task::JoinSet;
+
+        let root = temp_dir("concurrent_checkouts");
+        let origin = root.join("origin.git");
+        let clone_dir = root.join("demo");
+        let wt_base = root.join("worktrees");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&wt_base).unwrap();
+
+        run_git_sync(&origin, &["init", "--bare", "-b", "main"]);
+        run_git_sync(
+            &root,
+            &[
+                "clone",
+                origin.to_str().unwrap(),
+                clone_dir.to_str().unwrap(),
+            ],
+        );
+        run_git_sync(&clone_dir, &["checkout", "-b", "main"]);
+        std::fs::create_dir_all(clone_dir.join("src")).unwrap();
+        std::fs::write(clone_dir.join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+        run_git_sync(&clone_dir, &["add", "."]);
+        run_git_sync(
+            &clone_dir,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+        run_git_sync(&clone_dir, &["push", "-u", "origin", "main"]);
+        let base_main_sha = run_git_sync(&clone_dir, &["rev-parse", "main"]);
+
+        // Create 6 PRs on the same repo (alternating merge refs and head refs).
+        let mut expected_shas: HashMap<u64, String> = HashMap::new();
+        for pr_num in 101u64..=106 {
+            run_git_sync(&clone_dir, &["checkout", "--detach", &base_main_sha]);
+            let branch = format!("feat/pr-{pr_num}");
+            run_git_sync(&clone_dir, &["checkout", "-b", &branch]);
+            std::fs::write(
+                clone_dir.join(format!("src/pr_{pr_num}.rs")),
+                format!("pub const PR: u64 = {pr_num};\n"),
+            )
+            .unwrap();
+            run_git_sync(&clone_dir, &["add", "."]);
+            run_git_sync(
+                &clone_dir,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-m",
+                    &format!("pr {pr_num}"),
+                ],
+            );
+            let head_sha = run_git_sync(&clone_dir, &["rev-parse", "HEAD"]);
+            expected_shas.insert(pr_num, head_sha);
+
+            if pr_num % 2 == 0 {
+                run_git_sync(&clone_dir, &["checkout", "--detach", &base_main_sha]);
+                run_git_sync(
+                    &clone_dir,
+                    &[
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.com",
+                        "-c",
+                        "commit.gpgsign=false",
+                        "merge",
+                        "--no-ff",
+                        &branch,
+                        "-m",
+                        &format!("merge pr {pr_num}"),
+                    ],
+                );
+                run_git_sync(
+                    &clone_dir,
+                    &["push", "origin", &format!("HEAD:refs/pull/{pr_num}/merge")],
+                );
+            } else {
+                run_git_sync(
+                    &clone_dir,
+                    &["push", "origin", &format!("HEAD:refs/pull/{pr_num}/head")],
+                );
+            }
+        }
+        run_git_sync(&clone_dir, &["checkout", "main"]);
+
+        let git = Arc::new(GitService::new());
+        let settings = AppSettings {
+            git_worktree_base_dir: Some(wt_base.clone()),
+            ..Default::default()
+        };
+
+        for round in 0..2 {
+            let mut join_set = JoinSet::new();
+
+            // Simulate an external `git fetch origin main` clobbering .git/FETCH_HEAD concurrently.
+            let fetch_repo = clone_dir.clone();
+            join_set.spawn(async move {
+                let _ = tokio::process::Command::new("git")
+                    .current_dir(&fetch_repo)
+                    .args(["fetch", "origin", "main"])
+                    .output()
+                    .await;
+                None::<(u64, CheckoutResult)>
+            });
+
+            for pr_num in 101u64..=106 {
+                let git = git.clone();
+                let clone_dir = clone_dir.clone();
+                let settings = settings.clone();
+                join_set.spawn(async move {
+                    let pr = PrMetadata {
+                        id: pr_num.to_string(),
+                        title: format!("PR {pr_num}"),
+                        target_branch: "main".into(),
+                        repository_name: "demo".into(),
+                        host_type: PrHostType::GitHub,
+                        ..Default::default()
+                    };
+                    let (_cancel_tx, cancel_rx) = watch::channel(false);
+                    let (prog_tx, _prog_rx) = mpsc::unbounded_channel();
+                    let job_id = format!("job-r{round}-{pr_num}");
+                    let res = checkout_pr_with_progress(
+                        &git,
+                        &clone_dir,
+                        &pr,
+                        &job_id,
+                        &settings,
+                        None,
+                        &cancel_rx,
+                        &prog_tx,
+                    )
+                    .await
+                    .unwrap();
+                    Some((pr_num, res))
+                });
+            }
+
+            let mut results = Vec::new();
+            while let Some(joined) = join_set.join_next().await {
+                if let Some(pair) = joined.unwrap() {
+                    results.push(pair);
+                }
+            }
+            assert_eq!(results.len(), 6);
+
+            let mut cleanups = Vec::new();
+            for (pr_num, checkout) in results {
+                assert_eq!(
+                    checkout.commit_sha, expected_shas[&pr_num],
+                    "commit_sha mismatch for PR #{pr_num}"
+                );
+                assert_eq!(
+                    checkout.diff_files.len(),
+                    1,
+                    "expected 1 diff file for PR #{pr_num}, got {:?}",
+                    checkout.diff_files
+                );
+                let expected_rel = format!("src/pr_{pr_num}.rs");
+                assert_eq!(checkout.diff_files[0].path, expected_rel);
+
+                let content = std::fs::read_to_string(
+                    checkout.effective_repo_path.join(&expected_rel),
+                )
+                .unwrap();
+                assert_eq!(content, format!("pub const PR: u64 = {pr_num};\n"));
+
+                for other in 101u64..=106 {
+                    if other != pr_num {
+                        assert!(
+                            !checkout
+                                .effective_repo_path
+                                .join(format!("src/pr_{other}.rs"))
+                                .exists(),
+                            "worktree for PR #{pr_num} unexpectedly contained PR #{other}'s file"
+                        );
+                    }
+                }
+                cleanups.push(checkout);
+            }
+
+            let mut cleanup_set = JoinSet::new();
+            for checkout in cleanups {
+                let git = git.clone();
+                cleanup_set.spawn(async move {
+                    cleanup_checkout(&git, &checkout.cleanup).await;
+                    checkout.effective_repo_path
+                });
+            }
+            while let Some(joined) = cleanup_set.join_next().await {
+                let wt_path = joined.unwrap();
+                assert!(!wt_path.exists(), "worktree {} still exists", wt_path.display());
+            }
+        }
+
+        let leftover_refs = run_git_sync(&clone_dir, &["for-each-ref", "refs/stitch-review"]);
+        assert!(
+            leftover_refs.is_empty(),
+            "expected no leftover temporary refs, found: {leftover_refs}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
