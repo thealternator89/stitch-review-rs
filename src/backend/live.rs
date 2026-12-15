@@ -13,8 +13,10 @@ use crate::domain::{
     PhaseProgress, PhaseRunStatus, PostPrCommentRequest, PrKey, PrListItem, PrMetadata,
     PrReviewState, PrSearchType, PrTab, ReviewComment, ReviewCommentStatus, ReviewCommentType,
     ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot, SecretUpdates, UsageTelemetrySummary,
-    WorktreeCheckResult, WorktreeCleanResult, can_hide_pr, default_parallelism, is_review_stale,
-    is_visible_in_tab, max_parallelism_limit, parse_any_pr_url, system_cpu_count,
+    WorktreeCheckResult, WorktreeCleanResult, can_hide_pr, default_parallelism,
+    is_phase_model_missing, is_review_stale, is_visible_in_tab, lookup_remembered_author_persona,
+    max_parallelism_limit, parse_any_pr_url, pr_author_key, resolve_effective_parallelism,
+    system_cpu_count,
 };
 use crate::engine::pipeline::{PipelineExecutor, pr_lookup_identifier};
 use crate::engine::scheduler::{ReviewJobExecutor, ReviewQueueScheduler, SchedulerOverlay};
@@ -50,6 +52,12 @@ struct RemotePrCache {
     url_fetched_at: HashMap<PrKey, DateTime<Utc>>,
 }
 
+#[derive(Debug, Default)]
+struct AssignedPrTracker {
+    initialized: bool,
+    seen: HashSet<PrKey>,
+}
+
 pub struct LiveBackend {
     settings_store: Arc<SettingsStore>,
     db: Arc<Database>,
@@ -59,6 +67,8 @@ pub struct LiveBackend {
     git: Arc<GitService>,
     copilot: Arc<CopilotService>,
     scheduler: Arc<ReviewQueueScheduler>,
+    notifications: NotificationService,
+    assigned_tracker: Arc<tokio::sync::Mutex<AssignedPrTracker>>,
     remote_prs: Arc<RwLock<RemotePrCache>>,
     oauth_cancel_tx: Arc<tokio::sync::Mutex<Option<watch::Sender<bool>>>>,
     auto_poll_tx: watch::Sender<Option<u64>>,
@@ -154,7 +164,7 @@ impl LiveBackend {
         let scheduler = Arc::new(ReviewQueueScheduler::new(
             initial_g,
             sleep_guard,
-            notifications,
+            notifications.clone(),
             executor,
             events_tx.clone(),
             rt_handle,
@@ -180,6 +190,8 @@ impl LiveBackend {
             git,
             copilot,
             scheduler,
+            notifications,
+            assigned_tracker: Arc::new(tokio::sync::Mutex::new(AssignedPrTracker::default())),
             remote_prs: Arc::new(RwLock::new(RemotePrCache::default())),
             oauth_cancel_tx: Arc::new(tokio::sync::Mutex::new(None)),
             auto_poll_tx,
@@ -284,6 +296,150 @@ impl LiveBackend {
             .map(|r| (r.key.clone(), r.clone()))
             .collect();
         Ok((reviews, map))
+    }
+
+    async fn reset_assigned_tracker(&self) {
+        let mut tracker = self.assigned_tracker.lock().await;
+        tracker.initialized = false;
+        tracker.seen.clear();
+    }
+
+    async fn process_assigned_prs_for_auto_review(
+        &self,
+        assigned: &[PrMetadata],
+        reviewed_map: &HashMap<PrKey, PersistedPrReview>,
+    ) {
+        let newly_assigned: Vec<PrMetadata> = {
+            let mut tracker = self.assigned_tracker.lock().await;
+            if !tracker.initialized {
+                for pr in assigned {
+                    tracker.seen.insert(PrKey::from_metadata(pr));
+                }
+                tracker.initialized = true;
+                return;
+            }
+            assigned
+                .iter()
+                .filter(|pr| tracker.seen.insert(PrKey::from_metadata(pr)))
+                .cloned()
+                .collect()
+        };
+
+        if newly_assigned.is_empty() {
+            return;
+        }
+
+        let settings = self.cached_settings.read().await.clone();
+        if !settings.auto_review_enabled {
+            return;
+        }
+
+        let db = self.db.clone();
+        let hidden_keys: HashSet<PrKey> =
+            match tokio::task::spawn_blocking(move || db.list_hidden_pr_keys()).await {
+                Ok(Ok(keys)) => keys,
+                Ok(Err(err)) => {
+                    eprintln!("Warning: failed to load hidden PR keys for auto-review: {err}");
+                    HashSet::new()
+                }
+                Err(err) => {
+                    eprintln!("Warning: failed to join hidden PR keys task: {err}");
+                    HashSet::new()
+                }
+            };
+        let overlay = self.scheduler.snapshot_overlays().await;
+
+        let eligible: Vec<PrMetadata> = newly_assigned
+            .into_iter()
+            .filter(|pr| {
+                let key = PrKey::from_metadata(pr);
+                !reviewed_map.contains_key(&key)
+                    && !hidden_keys.contains(&key)
+                    && !overlay.active.contains_key(&key)
+                    && !overlay.pending.contains_key(&key)
+            })
+            .collect();
+
+        if eligible.is_empty() {
+            return;
+        }
+
+        let phases_dir = self.phases_dir.clone();
+        let phases = match tokio::task::spawn_blocking(move || load_phases_from_dir(&phases_dir)).await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(err)) => {
+                eprintln!("Warning: failed to load phases for auto-review: {err}");
+                Vec::new()
+            }
+            Err(err) => {
+                eprintln!("Warning: failed to join phase loader task: {err}");
+                Vec::new()
+            }
+        };
+
+        let needs_models = phases.iter().any(|p| {
+            p.mode.runs_in_auto()
+                && p.template_error.is_none()
+                && p.model.as_deref().is_some_and(|m| !m.trim().is_empty())
+        });
+        let models = if needs_models {
+            self.list_models().await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let auto_phase_ids: Vec<String> = phases
+            .iter()
+            .filter(|p| {
+                p.mode.runs_in_auto()
+                    && p.template_error.is_none()
+                    && !is_phase_model_missing(p, &models, false)
+            })
+            .map(|p| p.id.clone())
+            .collect();
+
+        let cpu = system_cpu_count();
+        let global_g = Self::clamped_global_parallelism(&settings);
+        let per_pr = resolve_effective_parallelism(
+            settings.per_pr_parallelism,
+            settings.max_parallelism,
+            cpu,
+        )
+        .min(global_g)
+        .max(1);
+
+        for pr in eligible {
+            let repo_path = settings
+                .git_worktree_base_dir
+                .is_some()
+                .then(|| resolve_repo_path(&settings, &pr.repository_name))
+                .flatten();
+
+            if let Some(repo_path) = repo_path
+                && !auto_phase_ids.is_empty()
+            {
+                let config = ReviewJobConfig {
+                    repo_path,
+                    enabled_phase_ids: auto_phase_ids.clone(),
+                    model_override: settings.copilot_model.clone(),
+                    persona_name: lookup_remembered_author_persona(&settings, &pr_author_key(&pr)),
+                    per_pr_parallelism: per_pr,
+                    critic_enabled: settings.pr_reviewer.critic_enabled,
+                    custom_instructions: String::new(),
+                    is_auto: true,
+                };
+                match self.enqueue_review(pr.clone(), config).await {
+                    Ok(()) => self.notifications.notify_pr_assigned(&pr, true),
+                    Err(err) => {
+                        eprintln!("Warning: auto-review enqueue failed for PR #{}: {err}", pr.id);
+                        self.notifications.notify_pr_assigned(&pr, false);
+                    }
+                }
+            } else {
+                self.notifications.notify_pr_assigned(&pr, false);
+            }
+        }
     }
 }
 
@@ -879,6 +1035,7 @@ impl ReviewBackend for LiveBackend {
         }
 
         let fetched_at = Utc::now();
+        let assigned_for_auto = assigned_opt.clone();
         let mut cache = self.remote_prs.write().await;
         if let Some(assigned) = assigned_opt {
             cache.assigned = assigned;
@@ -893,6 +1050,10 @@ impl ReviewBackend for LiveBackend {
         drop(cache);
 
         self.emit(BackendEvent::PrListChanged);
+        if let Some(assigned) = assigned_for_auto {
+            self.process_assigned_prs_for_auto_review(&assigned, &reviewed_map)
+                .await;
+        }
         Ok(())
     }
 
@@ -1158,6 +1319,8 @@ impl ReviewBackend for LiveBackend {
             cache.created.clear();
             cache.all.clear();
             cache.list_fetched_at = None;
+            drop(cache);
+            self.reset_assigned_tracker().await;
         }
         let _ = self.auto_poll_tx.send_replace(saved.auto_poll_interval_secs);
         self.emit(BackendEvent::SettingsChanged(saved));
@@ -1202,6 +1365,7 @@ impl ReviewBackend for LiveBackend {
         self.scheduler.set_global_parallelism(next_g);
         let ws = self.scheduler.worker_status().await;
         *self.cached_settings.write().await = saved.clone();
+        self.reset_assigned_tracker().await;
         let _ = self.auto_poll_tx.send_replace(saved.auto_poll_interval_secs);
 
         self.copilot.stop().await;
@@ -2000,6 +2164,7 @@ mod tests {
             per_pr_parallelism: 1,
             critic_enabled: true,
             custom_instructions: String::new(),
+            is_auto: false,
         };
 
         // Enqueue fails cleanly when git_worktree_base_dir is unset
@@ -2288,6 +2453,7 @@ mod tests {
                     per_pr_parallelism: 1,
                     critic_enabled: false,
                     custom_instructions: String::new(),
+                    is_auto: false,
                 },
             )
             .await
@@ -2539,6 +2705,7 @@ mod tests {
                     per_pr_parallelism: 1,
                     critic_enabled: false,
                     custom_instructions: String::new(),
+                    is_auto: false,
                 },
             )
             .await
@@ -2685,6 +2852,7 @@ mod tests {
                     per_pr_parallelism: 1,
                     critic_enabled: false,
                     custom_instructions: String::new(),
+                    is_auto: false,
                 },
             )
             .await
@@ -2702,6 +2870,190 @@ mod tests {
 
         gate.notify_waiters();
         tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_review_baselines_first_refresh_and_filters_modes_and_seen_prs() {
+        use crate::engine::scheduler::{JobExecutionContext, JobExecutionOutcome};
+
+        fn make_pr(repo: &str, id: &str, title: &str) -> PrMetadata {
+            PrMetadata {
+                id: id.into(),
+                title: title.into(),
+                repository_name: repo.into(),
+                host_type: PrHostType::Azure,
+                ..Default::default()
+            }
+        }
+
+        type EnqueuedRecord = (String, Vec<String>, bool);
+
+        struct CaptureExecutor {
+            gate: Arc<tokio::sync::Notify>,
+            enqueued: Arc<tokio::sync::Mutex<Vec<EnqueuedRecord>>>,
+        }
+
+        #[async_trait]
+        impl ReviewJobExecutor for CaptureExecutor {
+            async fn execute(&self, ctx: JobExecutionContext) -> JobExecutionOutcome {
+                self.enqueued.lock().await.push((
+                    ctx.pr.id.clone(),
+                    ctx.config.enabled_phase_ids.clone(),
+                    ctx.config.is_auto,
+                ));
+                self.gate.notified().await;
+                JobExecutionOutcome::Cancelled {
+                    message: "cancelled in test".into(),
+                }
+            }
+        }
+
+        let dir = temp_dir("auto-review");
+        let phases_dir = dir.join("phases-root");
+        let phases_sub = phases_dir.join("phases");
+        let repo_dir = dir.join("my-repo");
+        let worktree_dir = dir.join("worktrees");
+        std::fs::create_dir_all(&phases_sub).unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&worktree_dir).unwrap();
+
+        std::fs::write(
+            phases_sub.join("010-all.md"),
+            "---\ntitle: All\n---\nBody",
+        )
+        .unwrap();
+        std::fs::write(
+            phases_sub.join("020-auto.md"),
+            "---\ntitle: Auto\nmode: auto\n---\nBody",
+        )
+        .unwrap();
+        std::fs::write(
+            phases_sub.join("030-manual.md"),
+            "---\ntitle: Manual\nmode: manual\n---\nBody",
+        )
+        .unwrap();
+
+        let store = Arc::new(SettingsStore::with_backend(
+            dir.join("settings.json"),
+            "test-svc",
+            Arc::new(MemorySecretBackend::default()),
+        ));
+        let mut settings = AppSettings {
+            auto_review_enabled: false,
+            git_worktree_base_dir: Some(worktree_dir.clone()),
+            ..Default::default()
+        };
+        settings
+            .repo_paths
+            .insert("my-repo".into(), repo_dir.clone());
+        store
+            .save_with_secrets(settings.clone(), SecretUpdates::default())
+            .unwrap();
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let reviewed_pr = make_pr("my-repo", "100", "Already Reviewed");
+        let reviewed_key = PrKey::from_metadata(&reviewed_pr);
+        let reviewed_record = PersistedPrReview {
+            key: reviewed_key.clone(),
+            metadata: reviewed_pr.clone(),
+            commit_sha: "old-sha".into(),
+            diff_files: vec![],
+            phase_progress: vec![],
+            raw_comments: vec![],
+            critiqued_comments: vec![],
+            dismissed_ids: HashSet::new(),
+            usage: Default::default(),
+            usage_session_id: None,
+            critic_ran: false,
+            reviewed_at: Utc::now(),
+            viewed_at: None,
+        };
+        db.save_pr_review(&reviewed_record).unwrap();
+
+        let hidden_pr = make_pr("my-repo", "101", "Hidden PR");
+        db.set_pr_hidden(&PrKey::from_metadata(&hidden_pr), true)
+            .unwrap();
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let enqueued = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let backend = LiveBackend::with_executor(
+            store.clone(),
+            db,
+            phases_dir,
+            Arc::new(CaptureExecutor {
+                gate: gate.clone(),
+                enqueued: enqueued.clone(),
+            }),
+        )
+        .unwrap();
+
+        let baseline_pr = make_pr("my-repo", "10", "Baseline PR");
+        // 1. First refresh seeds baseline; nothing is queued even if enabled later.
+        backend
+            .process_assigned_prs_for_auto_review(std::slice::from_ref(&baseline_pr), &HashMap::new())
+            .await;
+        assert!(enqueued.lock().await.is_empty());
+
+        // Enable auto-review and process a PR seen while disabled -> still not queued.
+        let seen_while_off = make_pr("my-repo", "11", "Seen While Off");
+        backend
+            .process_assigned_prs_for_auto_review(
+                &[baseline_pr.clone(), seen_while_off.clone()],
+                &HashMap::new(),
+            )
+            .await;
+        settings.auto_review_enabled = true;
+        backend
+            .save_settings(settings.clone(), SecretUpdates::default())
+            .await
+            .unwrap();
+
+        let mut reviewed_map = HashMap::new();
+        reviewed_map.insert(reviewed_key, reviewed_record);
+
+        let new_match = make_pr("my-repo", "200", "New Matching PR");
+        let new_unknown_repo = make_pr("unknown-repo", "201", "Unknown Repo PR");
+        backend
+            .process_assigned_prs_for_auto_review(
+                &[
+                    baseline_pr.clone(),
+                    seen_while_off.clone(),
+                    reviewed_pr,
+                    hidden_pr,
+                    new_unknown_repo.clone(),
+                    new_match.clone(),
+                ],
+                &reviewed_map,
+            )
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        {
+            let recorded = enqueued.lock().await;
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0, "200");
+            assert_eq!(recorded[0].1, vec!["010-all.md", "020-auto.md"]);
+            assert!(recorded[0].2);
+        }
+
+        // Cancel PR 200 and re-process -> seen set prevents automatic retry.
+        backend
+            .cancel_review(&PrKey::from_metadata(&new_match))
+            .await
+            .unwrap();
+        gate.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        backend
+            .process_assigned_prs_for_auto_review(
+                &[baseline_pr, seen_while_off, new_unknown_repo, new_match],
+                &reviewed_map,
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(enqueued.lock().await.len(), 1);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

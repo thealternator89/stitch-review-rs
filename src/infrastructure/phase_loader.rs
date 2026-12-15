@@ -5,7 +5,7 @@ use std::process::Command;
 use anyhow::Context as _;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
-use crate::domain::{PrDiffFile, PrReviewerDiskConfig, ReviewPhase};
+use crate::domain::{PhaseMode, PrDiffFile, PrReviewerDiskConfig, ReviewPhase};
 use crate::infrastructure::settings::home_dir;
 
 pub fn default_pr_reviewer_dir() -> PathBuf {
@@ -424,6 +424,24 @@ pub fn load_phases_from_dir(root_dir: &Path) -> anyhow::Result<Vec<ReviewPhase>>
             .and_then(|v| v.first())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let mode = match fm
+            .get("mode")
+            .and_then(|v| v.first())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_mode) => match PhaseMode::parse_frontmatter(raw_mode) {
+                Some(m) => m,
+                None => {
+                    eprintln!(
+                        "Warning: unrecognized phase mode '{raw_mode}' in {}; defaulting to 'all'",
+                        path.display()
+                    );
+                    PhaseMode::All
+                }
+            },
+            None => PhaseMode::All,
+        };
         let template = fm
             .get("template")
             .and_then(|v| v.first())
@@ -449,6 +467,7 @@ pub fn load_phases_from_dir(root_dir: &Path) -> anyhow::Result<Vec<ReviewPhase>>
             template,
             template_error,
             model,
+            mode,
         });
     }
 
@@ -748,6 +767,55 @@ Review body here.\r\n";
         // Calling again when phases exist is a no-op
         let second = create_starter_phases_in_dir(&dir).unwrap();
         assert!(second.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_phase_mode_frontmatter_and_defaults_invalid_or_missing_to_all() {
+        let dir = temp_dir("mode");
+        let phases_dir = dir.join("phases");
+        std::fs::create_dir_all(&phases_dir).unwrap();
+
+        std::fs::write(
+            phases_dir.join("010-default.md"),
+            "---\ntitle: Default\n---\nBody",
+        )
+        .unwrap();
+        std::fs::write(
+            phases_dir.join("020-auto.md"),
+            "---\ntitle: Auto\nmode: auto\n---\nBody",
+        )
+        .unwrap();
+        std::fs::write(
+            phases_dir.join("030-manual.md"),
+            "---\ntitle: Manual\nmode: MANUAL\n---\nBody",
+        )
+        .unwrap();
+        std::fs::write(
+            phases_dir.join("040-all.md"),
+            "---\ntitle: All\nmode: all\n---\nBody",
+        )
+        .unwrap();
+        std::fs::write(
+            phases_dir.join("050-invalid.md"),
+            "---\ntitle: Invalid\nmode: bogus\n---\nBody",
+        )
+        .unwrap();
+
+        let loaded = load_phases_from_dir(&dir).unwrap();
+        let modes: Vec<(&str, PhaseMode)> =
+            loaded.iter().map(|p| (p.id.as_str(), p.mode)).collect();
+        assert_eq!(
+            modes,
+            vec![
+                ("010-default.md", PhaseMode::All),
+                ("020-auto.md", PhaseMode::Auto),
+                ("030-manual.md", PhaseMode::Manual),
+                ("040-all.md", PhaseMode::All),
+                ("050-invalid.md", PhaseMode::All),
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

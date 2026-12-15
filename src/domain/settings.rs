@@ -156,6 +156,7 @@ pub struct AppSettings {
     pub per_pr_parallelism: Option<usize>,
     pub default_repos_dir: Option<PathBuf>,
     pub auto_poll_interval_secs: Option<u64>,
+    pub auto_review_enabled: bool,
     pub pr_reviewer: PrReviewerSettingsConfig,
     pub repo_paths: HashMap<String, PathBuf>,
     pub author_personas: HashMap<String, String>,
@@ -181,6 +182,7 @@ impl Default for AppSettings {
             per_pr_parallelism: None,
             default_repos_dir: None,
             auto_poll_interval_secs: None,
+            auto_review_enabled: false,
             pr_reviewer: PrReviewerSettingsConfig::default(),
             repo_paths: HashMap::new(),
             author_personas: HashMap::new(),
@@ -355,5 +357,20 @@ mod tests {
         let explicit_true: AppSettings =
             serde_json::from_str(r#"{"onboardingCompleted": true}"#).unwrap();
         assert!(explicit_true.onboarding_completed);
+    }
+
+    #[test]
+    fn auto_review_enabled_defaults_false_and_round_trips() {
+        assert!(!AppSettings::default().auto_review_enabled);
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.auto_review_enabled);
+
+        let enabled = AppSettings {
+            auto_review_enabled: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&enabled).unwrap();
+        let decoded: AppSettings = serde_json::from_str(&json).unwrap();
+        assert!(decoded.auto_review_enabled);
     }
 }

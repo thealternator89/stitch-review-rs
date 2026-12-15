@@ -11,6 +11,42 @@ pub struct PrReviewerDiskConfig {
     pub critic_instruction: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PhaseMode {
+    #[default]
+    All,
+    Auto,
+    Manual,
+}
+
+impl PhaseMode {
+    pub fn runs_in_auto(self) -> bool {
+        matches!(self, Self::All | Self::Auto)
+    }
+
+    pub fn runs_in_manual(self) -> bool {
+        matches!(self, Self::All | Self::Manual)
+    }
+
+    pub fn badge_label(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Auto => Some("Auto"),
+            Self::Manual => Some("Manual"),
+        }
+    }
+
+    pub fn parse_frontmatter(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "auto" => Some(Self::Auto),
+            "manual" => Some(Self::Manual),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewPhase {
@@ -24,6 +60,8 @@ pub struct ReviewPhase {
     pub template: Option<String>,
     pub template_error: Option<String>,
     pub model: Option<String>,
+    #[serde(default)]
+    pub mode: PhaseMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,5 +214,25 @@ mod tests {
         assert_eq!(groups[1].selectable_count, 1);
         assert!(groups[1].all_checked);
         assert!(!groups[1].some_checked);
+    }
+
+    #[test]
+    fn phase_mode_helpers_and_frontmatter_parsing() {
+        assert!(PhaseMode::All.runs_in_auto());
+        assert!(PhaseMode::All.runs_in_manual());
+        assert_eq!(PhaseMode::All.badge_label(), None);
+
+        assert!(PhaseMode::Auto.runs_in_auto());
+        assert!(!PhaseMode::Auto.runs_in_manual());
+        assert_eq!(PhaseMode::Auto.badge_label(), Some("Auto"));
+
+        assert!(!PhaseMode::Manual.runs_in_auto());
+        assert!(PhaseMode::Manual.runs_in_manual());
+        assert_eq!(PhaseMode::Manual.badge_label(), Some("Manual"));
+
+        assert_eq!(PhaseMode::parse_frontmatter("all"), Some(PhaseMode::All));
+        assert_eq!(PhaseMode::parse_frontmatter(" AUTO "), Some(PhaseMode::Auto));
+        assert_eq!(PhaseMode::parse_frontmatter("Manual"), Some(PhaseMode::Manual));
+        assert_eq!(PhaseMode::parse_frontmatter("unknown"), None);
     }
 }

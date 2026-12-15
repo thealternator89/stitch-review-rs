@@ -273,38 +273,43 @@ impl ReviewResultsWindow {
                     let enabled_phase_ids: Vec<String> = phases
                         .into_iter()
                         .filter(|p| {
-                            p.template_error.is_none()
+                            p.mode.runs_in_manual()
+                                && p.template_error.is_none()
                                 && !crate::domain::is_phase_model_missing(p, &models, false)
                         })
                         .map(|p| p.id)
                         .collect();
-                    let cpu = system_cpu_count();
-                    let g = settings
-                        .global_parallelism
-                        .unwrap_or_else(|| default_parallelism(cpu))
+                    if !enabled_phase_ids.is_empty() {
+                        let cpu = system_cpu_count();
+                        let g = settings
+                            .global_parallelism
+                            .unwrap_or_else(|| default_parallelism(cpu))
+                            .max(1);
+                        let p = resolve_effective_parallelism(
+                            settings.per_pr_parallelism,
+                            settings.max_parallelism,
+                            cpu,
+                        )
+                        .min(g)
                         .max(1);
-                    let p = resolve_effective_parallelism(
-                        settings.per_pr_parallelism,
-                        settings.max_parallelism,
-                        cpu,
-                    )
-                    .min(g)
-                    .max(1);
-                    let config = ReviewJobConfig {
-                        repo_path,
-                        enabled_phase_ids,
-                        model_override: settings.copilot_model.clone(),
-                        persona_name: lookup_remembered_author_persona(
-                            &settings,
-                            &pr_author_key(&pr),
-                        ),
-                        per_pr_parallelism: p,
-                        critic_enabled: settings.pr_reviewer.critic_enabled,
-                        custom_instructions: String::new(),
-                    };
-                    let _ = spawn_tokio(async move { backend_enqueue.enqueue_review(pr, config).await })
-                        .await;
-                    return;
+                        let config = ReviewJobConfig {
+                            repo_path,
+                            enabled_phase_ids,
+                            model_override: settings.copilot_model.clone(),
+                            persona_name: lookup_remembered_author_persona(
+                                &settings,
+                                &pr_author_key(&pr),
+                            ),
+                            per_pr_parallelism: p,
+                            critic_enabled: settings.pr_reviewer.critic_enabled,
+                            custom_instructions: String::new(),
+                            is_auto: false,
+                        };
+                        let _ =
+                            spawn_tokio(async move { backend_enqueue.enqueue_review(pr, config).await })
+                                .await;
+                        return;
+                    }
                 }
 
                 let _ = cx.update(|_, cx| {

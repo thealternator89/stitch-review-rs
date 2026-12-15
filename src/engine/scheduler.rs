@@ -506,7 +506,7 @@ impl ReviewQueueScheduler {
                 critic_status_text: None,
             };
 
-            state.pending_queue.push_back(QueuedJob {
+            let queued_job = QueuedJob {
                 job_id,
                 pr_key,
                 pr,
@@ -515,7 +515,14 @@ impl ReviewQueueScheduler {
                 cancel_tx,
                 cancel_rx,
                 snapshot,
-            });
+            };
+            if !queued_job.config.is_auto
+                && let Some(pos) = state.pending_queue.iter().position(|q| q.config.is_auto)
+            {
+                state.pending_queue.insert(pos, queued_job);
+            } else {
+                state.pending_queue.push_back(queued_job);
+            }
             self.inner.emit_worker_status_if_changed_locked(&mut state);
         }
 
@@ -827,6 +834,7 @@ mod tests {
             per_pr_parallelism: p,
             critic_enabled: false,
             custom_instructions: String::new(),
+            is_auto: false,
         }
     }
 
@@ -1101,5 +1109,132 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn scheduler_prioritizes_manual_jobs_ahead_of_pending_auto_jobs() {
+        struct OrderExecutor {
+            gate: Arc<tokio::sync::Notify>,
+            release_blocker: AtomicBool,
+            order: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl ReviewJobExecutor for OrderExecutor {
+            async fn execute(&self, mut ctx: JobExecutionContext) -> JobExecutionOutcome {
+                let _permit = ctx.session_pool.acquire(&mut ctx.cancel_rx).await.unwrap();
+                let id = ctx.pr.id.clone();
+                self.order.lock().await.push(id.clone());
+                if id == "blocker" && !self.release_blocker.load(Ordering::Acquire) {
+                    self.gate.notified().await;
+                }
+                JobExecutionOutcome::Completed {
+                    active_comment_count: 0,
+                }
+            }
+        }
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let executor = Arc::new(OrderExecutor {
+            gate: gate.clone(),
+            release_blocker: AtomicBool::new(false),
+            order: order.clone(),
+        });
+        let (tx, _rx) = broadcast::channel(64);
+        let scheduler = ReviewQueueScheduler::new(
+            1,
+            SleepGuardManager::noop(),
+            NotificationService::disabled(),
+            executor.clone(),
+            tx,
+            Handle::current(),
+        );
+
+        let settings = AppSettings::default();
+        // Start a blocker job so subsequent jobs queue up in pending_queue.
+        scheduler
+            .enqueue(
+                make_pr("repo", "blocker"),
+                make_config("/tmp/repo", 1),
+                settings.clone(),
+                make_phases(),
+            )
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if order.lock().await.iter().any(|id| id == "blocker") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut auto_cfg_1 = make_config("/tmp/repo", 1);
+        auto_cfg_1.is_auto = true;
+        let mut auto_cfg_2 = make_config("/tmp/repo", 1);
+        auto_cfg_2.is_auto = true;
+
+        scheduler
+            .enqueue(
+                make_pr("repo", "auto-1"),
+                auto_cfg_1,
+                settings.clone(),
+                make_phases(),
+            )
+            .await
+            .unwrap();
+        scheduler
+            .enqueue(
+                make_pr("repo", "auto-2"),
+                auto_cfg_2,
+                settings.clone(),
+                make_phases(),
+            )
+            .await
+            .unwrap();
+        scheduler
+            .enqueue(
+                make_pr("repo", "manual-1"),
+                make_config("/tmp/repo", 1),
+                settings.clone(),
+                make_phases(),
+            )
+            .await
+            .unwrap();
+        scheduler
+            .enqueue(
+                make_pr("repo", "manual-2"),
+                make_config("/tmp/repo", 1),
+                settings,
+                make_phases(),
+            )
+            .await
+            .unwrap();
+
+        executor.release_blocker.store(true, Ordering::Release);
+        gate.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ws = scheduler.worker_status().await;
+                if ws.active_jobs == 0 && ws.queued_jobs == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let recorded = order.lock().await.clone();
+        assert_eq!(
+            recorded,
+            vec!["blocker", "manual-1", "manual-2", "auto-1", "auto-2"]
+        );
     }
 }

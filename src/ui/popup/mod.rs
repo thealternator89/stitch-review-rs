@@ -367,7 +367,8 @@ impl ToolboxPopupView {
                 .phases
                 .iter()
                 .filter(|p| {
-                    p.template_error.is_none()
+                    p.mode.runs_in_manual()
+                        && p.template_error.is_none()
                         && !is_phase_model_missing(p, &self.models, self.models_loading)
                 })
                 .map(|p| p.id.clone())
@@ -402,6 +403,7 @@ impl ToolboxPopupView {
                 per_pr_parallelism: per_pr,
                 critic_enabled: self.settings.pr_reviewer.critic_enabled,
                 custom_instructions: String::new(),
+                is_auto: false,
             };
 
             let backend = self.backend.clone();
@@ -448,7 +450,8 @@ impl ToolboxPopupView {
             .phases
             .iter()
             .filter(|p| {
-                p.template_error.is_none()
+                p.mode.runs_in_manual()
+                    && p.template_error.is_none()
                     && !is_phase_model_missing(p, &self.models, self.models_loading)
             })
             .map(|p| p.id.clone())
@@ -691,6 +694,7 @@ impl ToolboxPopupView {
             per_pr_parallelism: draft.per_pr_parallelism,
             critic_enabled: draft.critic_enabled,
             custom_instructions: draft.instructions_input.read(cx).value().to_string(),
+            is_auto: false,
         };
 
         let backend = self.backend.clone();

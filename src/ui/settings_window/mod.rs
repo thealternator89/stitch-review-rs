@@ -1895,17 +1895,84 @@ impl SettingsWindow {
                         ),
                     ),
             )
-            // Auto-Poll Interval
+            // Auto-Review & Background Auto-Poll Interval
             .child(
                 v_flex()
                     .w_full()
                     .p_4()
-                    .gap_2p5()
+                    .gap_3()
                     .rounded(theme.radius)
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.sidebar)
-                    .child(div().text_sm().font_semibold().child("Background Auto-Poll Interval"))
+                    .child(div().text_sm().font_semibold().child("Auto-Review & Background Polling"))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .w_full()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("Auto-review newly assigned PRs"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Automatically queue newly assigned PRs when a local repo matches, and send a desktop notification. Phases with mode: manual are skipped."),
+                                    ),
+                            )
+                            .child(
+                                div().flex_shrink_0().child(
+                                    Switch::new("general-auto-review-switch")
+                                        .checked(self.settings.auto_review_enabled)
+                                        .on_change(cx.listener(|this, checked, _, cx| {
+                                            this.settings.auto_review_enabled = *checked;
+                                            if *checked
+                                                && this.settings.auto_poll_interval_secs.is_none()
+                                            {
+                                                this.settings.auto_poll_interval_secs = Some(300);
+                                            }
+                                            this.persist_settings_only(cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                            ),
+                    )
+                    .when(
+                        self.settings.auto_review_enabled
+                            && self.settings.auto_poll_interval_secs.is_none(),
+                        |col| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(color_amber())
+                                    .child("Background Auto-Poll is Off — new PRs will only be detected when you manually refresh."),
+                            )
+                        },
+                    )
+                    .when(
+                        self.settings.auto_review_enabled
+                            && self.settings.git_worktree_base_dir.is_none(),
+                        |col| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(color_amber())
+                                    .child("Set a Git Worktree Base Directory in Concurrency & Git so auto-reviews can be queued."),
+                            )
+                        },
+                    )
+                    .child(div().h(px(1.)).w_full().bg(theme.border))
+                    .child(div().text_xs().font_semibold().child("Background Auto-Poll Interval"))
                     .child(
                         h_flex().gap_2().flex_wrap().children(
                             poll_options.into_iter().map(|(secs, label)| {

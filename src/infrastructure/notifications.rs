@@ -195,6 +195,19 @@ impl NotificationService {
         let body = format!("{}: {}", pr.repository_name, error_message);
         self.show(title, body);
     }
+
+    pub fn notify_pr_assigned(&self, pr: &PrMetadata, queued_for_auto_review: bool) {
+        let title = format!("New PR Assigned — PR #{}", pr.id);
+        let body = if queued_for_auto_review {
+            format!("{} ({}) — queued for auto-review.", pr.repository_name, pr.title)
+        } else {
+            format!(
+                "{} ({}) — open Stitch Review to configure and review.",
+                pr.repository_name, pr.title
+            )
+        };
+        self.show(title, body);
+    }
 }
 
 #[cfg(test)]

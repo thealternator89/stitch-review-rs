@@ -10,7 +10,7 @@ use tokio::sync::{RwLock, broadcast, watch};
 use crate::backend::{BackendEvent, ConnectorKind, ReviewBackend, WorkerPoolStatus};
 use crate::domain::{
     AppSettings, CodeContextLine, CopilotAuthInfo, CopilotAuthSource, CopilotAuthStatus,
-    CopilotModelInfo, CopilotUsage, GitHubLoginState, PersistedPrReview, PhaseProgress,
+    CopilotModelInfo, CopilotUsage, GitHubLoginState, PersistedPrReview, PhaseMode, PhaseProgress,
     PhaseRunStatus, PhaseUsage, PrDiffFile, PrDiffStatus, PrErrorInfo, PrHostType, PrKey,
     PrListItem, PrMetadata, PrReviewerSettingsConfig, PrTab, ReviewComment, ReviewCommentStatus,
     ReviewCommentType, ReviewJobConfig, ReviewPersona, ReviewPhase, ReviewProgressSnapshot,
@@ -103,6 +103,7 @@ impl MockBackend {
                 per_pr_parallelism: 2,
                 critic_enabled: true,
                 custom_instructions: String::new(),
+                is_auto: false,
             };
 
             run_mock_pipeline(state, tx, key, config, cancel_rx, 1).await;
@@ -736,6 +737,7 @@ impl ReviewBackend for MockBackend {
                 template: Some("standard-phase.md".into()),
                 template_error: None,
                 model: None,
+                mode: PhaseMode::All,
             },
             ReviewPhase {
                 id: "020-security.md".into(),
@@ -748,6 +750,7 @@ impl ReviewBackend for MockBackend {
                 template: Some("standard-phase.md".into()),
                 template_error: None,
                 model: None,
+                mode: PhaseMode::All,
             },
             ReviewPhase {
                 id: "030-maintainability.md".into(),
@@ -760,6 +763,7 @@ impl ReviewBackend for MockBackend {
                 template: Some("standard-phase.md".into()),
                 template_error: None,
                 model: None,
+                mode: PhaseMode::All,
             },
         ];
         Ok(vec![
@@ -1437,6 +1441,7 @@ fn build_initial_mock_state() -> MockState {
             template: Some("standard-phase.md".into()),
             template_error: None,
             model: None,
+            mode: PhaseMode::All,
         },
         ReviewPhase {
             id: "020-security-audit.md".into(),
@@ -1449,6 +1454,7 @@ fn build_initial_mock_state() -> MockState {
             template: None,
             template_error: None,
             model: Some("claude-sonnet-4".into()),
+            mode: PhaseMode::Manual,
         },
         ReviewPhase {
             id: "025-legacy-check.md".into(),
@@ -1461,6 +1467,7 @@ fn build_initial_mock_state() -> MockState {
             template: None,
             template_error: None,
             model: Some("deprecated-model-v0".into()),
+            mode: PhaseMode::All,
         },
         ReviewPhase {
             id: "030-performance.md".into(),
@@ -1473,6 +1480,7 @@ fn build_initial_mock_state() -> MockState {
             template: None,
             template_error: None,
             model: None,
+            mode: PhaseMode::All,
         },
         ReviewPhase {
             id: "040-style-guide.md".into(),
@@ -1485,6 +1493,7 @@ fn build_initial_mock_state() -> MockState {
             template: None,
             template_error: None,
             model: None,
+            mode: PhaseMode::Auto,
         },
         ReviewPhase {
             id: "050-broken-template.md".into(),
@@ -1499,6 +1508,7 @@ fn build_initial_mock_state() -> MockState {
                 "Template \"missing.md\" is missing the required <%content%> placeholder.".into(),
             ),
             model: None,
+            mode: PhaseMode::All,
         },
     ];
 
@@ -2115,6 +2125,7 @@ mod tests {
                     per_pr_parallelism: 1,
                     critic_enabled: false,
                     custom_instructions: String::new(),
+                    is_auto: false,
                 },
             )
             .await
@@ -2153,6 +2164,7 @@ mod tests {
                     per_pr_parallelism: 1,
                     critic_enabled: false,
                     custom_instructions: "trigger dirty repo failure".into(),
+                    is_auto: false,
                 },
             )
             .await
@@ -2242,6 +2254,7 @@ mod tests {
                     per_pr_parallelism: 1,
                     critic_enabled: true,
                     custom_instructions: String::new(),
+                    is_auto: false,
                 },
             )
             .await
@@ -2328,6 +2341,7 @@ mod tests {
                     per_pr_parallelism: 1,
                     critic_enabled: false,
                     custom_instructions: String::new(),
+                    is_auto: false,
                 },
             )
             .await
@@ -2408,6 +2422,7 @@ mod tests {
                     per_pr_parallelism: 1,
                     critic_enabled: false,
                     custom_instructions: String::new(),
+                    is_auto: false,
                 },
             )
             .await

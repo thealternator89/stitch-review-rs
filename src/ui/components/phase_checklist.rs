@@ -130,25 +130,11 @@ pub fn render_phase_checklist(
                                 on_toggle_phase(phase_id.clone(), *next, window, cx);
                             }),
                     )
-                    .when_some(
-                        phase
-                            .model
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty()),
-                        |el, model_id| {
-                            if missing_model {
-                                el.child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(4.))
-                                        .bg(color_red_surface())
-                                        .text_xs()
-                                        .text_color(color_red())
-                                        .child(format!("Model not available: {model_id}")),
-                                )
-                            } else {
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .when_some(phase.mode.badge_label(), |el, mode_label| {
                                 el.child(
                                     div()
                                         .px_1p5()
@@ -157,10 +143,41 @@ pub fn render_phase_checklist(
                                         .bg(theme.secondary)
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child(model_id.to_string()),
+                                        .child(mode_label),
                                 )
-                            }
-                        },
+                            })
+                            .when_some(
+                                phase
+                                    .model
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty()),
+                                |el, model_id| {
+                                    if missing_model {
+                                        el.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(4.))
+                                                .bg(color_red_surface())
+                                                .text_xs()
+                                                .text_color(color_red())
+                                                .child(format!("Model not available: {model_id}")),
+                                        )
+                                    } else {
+                                        el.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(4.))
+                                                .bg(theme.secondary)
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(model_id.to_string()),
+                                        )
+                                    }
+                                },
+                            ),
                     ),
             );
 

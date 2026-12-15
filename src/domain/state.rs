@@ -139,6 +139,8 @@ pub struct ReviewJobConfig {
     pub per_pr_parallelism: usize,
     pub critic_enabled: bool,
     pub custom_instructions: String,
+    #[serde(default)]
+    pub is_auto: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
