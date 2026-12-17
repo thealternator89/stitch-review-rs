@@ -1600,6 +1600,7 @@ mod tests {
             viewed_at: None,
             reviewed_commit_sha: None,
             is_stale: false,
+            is_finished: false,
             is_hidden,
         };
 

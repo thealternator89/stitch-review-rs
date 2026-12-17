@@ -7,7 +7,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, TitleBar, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
+    WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -400,6 +401,39 @@ impl ReviewResultsWindow {
             })
             .detach();
     }
+
+    fn set_finished(&mut self, finished: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ref mut rev) = self.review {
+            let now = chrono::Utc::now();
+            rev.finished_at = finished.then_some(now);
+            if finished && rev.viewed_at.is_none() {
+                rev.viewed_at = Some(now);
+            }
+            cx.notify();
+        }
+
+        let key = self.pr_key.clone();
+        let backend = self.backend.clone();
+        let entity = cx.entity().clone();
+        window
+            .spawn(cx, async move |cx| {
+                let res =
+                    spawn_tokio(async move { backend.set_review_finished(&key, finished).await })
+                        .await;
+                let _ = cx.update(|window, cx| {
+                    entity.update(cx, |this, cx| match res {
+                        Ok(updated) => {
+                            this.review = Some(updated);
+                            cx.notify();
+                        }
+                        Err(_) => {
+                            this.reload_review(window, cx);
+                        }
+                    });
+                });
+            })
+            .detach();
+    }
 }
 
 impl Render for ReviewResultsWindow {
@@ -727,6 +761,31 @@ impl Render for ReviewResultsWindow {
                                         )
                                     },
                                 )
+                                .when(
+                                    !self.is_stale
+                                        && self.live_state == PrReviewState::Reviewed
+                                        && review.finished_at.is_some(),
+                                    |el| {
+                                        el.child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(px(999.))
+                                                .bg(theme.secondary)
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme.muted_foreground)
+                                                .child(
+                                                    Icon::new(LucideIcon::CircleCheck)
+                                                        .xsmall()
+                                                        .text_color(theme.muted_foreground),
+                                                )
+                                                .child("Finished"),
+                                        )
+                                    },
+                                )
                                 .child(
                                     div()
                                         .text_xs()
@@ -801,6 +860,36 @@ impl Render for ReviewResultsWindow {
                                             );
                                         }),
                                 )
+                                .child({
+                                    let is_finished =
+                                        review.finished_at.is_some() && !self.is_stale;
+                                    let finished_disabled =
+                                        self.is_stale || self.live_state != PrReviewState::Reviewed;
+                                    let tooltip = if self.is_stale {
+                                        "Re-review before marking finished"
+                                    } else if self.live_state != PrReviewState::Reviewed {
+                                        "Wait for re-review to finish"
+                                    } else if is_finished {
+                                        "Move review back to the Reviewed tab"
+                                    } else {
+                                        "Mark review as finished and hide from Reviewed tab"
+                                    };
+                                    Button::new("rw-finished")
+                                        .small()
+                                        .when(!is_finished, |b| b.outline())
+                                        .when(is_finished, |b| b.ghost())
+                                        .disabled(finished_disabled)
+                                        .icon(Icon::new(LucideIcon::CircleCheck).xsmall())
+                                        .label(if is_finished {
+                                            "Unfinish"
+                                        } else {
+                                            "Finished"
+                                        })
+                                        .tooltip(tooltip)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.set_finished(!is_finished, window, cx);
+                                        }))
+                                })
                                 .child(
                                     Button::new("rw-rereview")
                                         .primary()

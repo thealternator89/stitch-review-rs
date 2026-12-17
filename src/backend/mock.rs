@@ -433,6 +433,39 @@ impl ReviewBackend for MockBackend {
         Ok(())
     }
 
+    async fn set_review_finished(
+        &self,
+        pr_key: &PrKey,
+        finished: bool,
+    ) -> anyhow::Result<PersistedPrReview> {
+        let updated = {
+            let mut guard = self.state.write().await;
+            let rec = guard
+                .prs
+                .iter_mut()
+                .find(|r| PrKey::from_metadata(&r.metadata) == *pr_key)
+                .ok_or_else(|| anyhow::anyhow!("PR not found"))?;
+            let review = rec
+                .review
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("No persisted review found"))?;
+            let now = Utc::now();
+            if finished {
+                review.finished_at = Some(now);
+                if review.viewed_at.is_none() {
+                    review.viewed_at = Some(now);
+                }
+            } else {
+                review.finished_at = None;
+            }
+            review.clone()
+        };
+
+        self.emit(BackendEvent::PrListChanged);
+        self.emit(BackendEvent::ReviewResultUpdated(pr_key.clone()));
+        Ok(updated)
+    }
+
     async fn post_comment(
         &self,
         pr_key: &PrKey,
@@ -1207,6 +1240,7 @@ async fn run_mock_pipeline(
                 critic_ran: config.critic_enabled,
                 reviewed_at: Utc::now(),
                 viewed_at: None,
+                finished_at: None,
             });
             rec.state = crate::domain::PrReviewState::Reviewed;
             rec.tabs.insert(PrTab::Reviewed);
@@ -1255,7 +1289,10 @@ fn is_in_active_tab(rec: &MockPrRecord) -> bool {
         rec.state,
         crate::domain::PrReviewState::Reviewing | crate::domain::PrReviewState::Pending
     ) || (rec.state == crate::domain::PrReviewState::Reviewed
-        && rec.review.as_ref().is_some_and(|r| r.viewed_at.is_none()))
+        && rec
+            .review
+            .as_ref()
+            .is_some_and(|r| r.viewed_at.is_none() && r.finished_at.is_none()))
 }
 
 fn is_record_stale(rec: &MockPrRecord) -> bool {
@@ -1266,11 +1303,21 @@ fn is_record_stale(rec: &MockPrRecord) -> bool {
             .is_some_and(|rev| is_review_stale(&rev.commit_sha, &rec.metadata))
 }
 
+fn is_record_finished(rec: &MockPrRecord) -> bool {
+    rec.state == crate::domain::PrReviewState::Reviewed
+        && !is_record_stale(rec)
+        && rec
+            .review
+            .as_ref()
+            .is_some_and(|rev| rev.finished_at.is_some())
+}
+
 fn is_in_tab(rec: &MockPrRecord, tab: PrTab) -> bool {
     if tab == PrTab::Active {
         is_in_active_tab(rec)
     } else {
-        rec.tabs.contains(&tab) && is_visible_in_tab(tab, rec.state, is_record_stale(rec))
+        rec.tabs.contains(&tab)
+            && is_visible_in_tab(tab, rec.state, is_record_stale(rec), is_record_finished(rec))
     }
 }
 
@@ -1280,6 +1327,7 @@ fn is_record_hidden(rec: &MockPrRecord, hidden_prs: &HashSet<PrKey>) -> bool {
 
 fn to_pr_list_item(rec: &MockPrRecord, is_hidden: bool) -> PrListItem {
     let is_stale = is_record_stale(rec);
+    let is_finished = is_record_finished(rec);
     let (comment_count, posted_count, reviewed_at, viewed_at, reviewed_commit_sha, is_stale) =
         if let Some(ref rev) = rec.review {
             let active: Vec<&ReviewComment> = if rev.critic_ran {
@@ -1316,6 +1364,7 @@ fn to_pr_list_item(rec: &MockPrRecord, is_hidden: bool) -> PrListItem {
         viewed_at,
         reviewed_commit_sha,
         is_stale,
+        is_finished,
         is_hidden,
     }
 }
@@ -2009,6 +2058,7 @@ fn build_rich_reviewed_pr(
         critic_ran: true,
         reviewed_at,
         viewed_at: None,
+        finished_at: None,
     }
 }
 
@@ -2070,6 +2120,7 @@ fn build_second_reviewed_pr(
         critic_ran: true,
         reviewed_at,
         viewed_at: Some(reviewed_at + ChronoDuration::minutes(15)),
+        finished_at: None,
     }
 }
 
@@ -2436,5 +2487,78 @@ mod tests {
         let counts_restored = backend.tab_counts().await.unwrap();
         assert_eq!(counts_restored[&PrTab::Active], 4);
         assert_eq!(counts_restored[&PrTab::Reviewed], 2);
+    }
+
+    #[tokio::test]
+    async fn finished_review_hidden_from_reviewed_but_shown_in_all_and_overridden_by_stale() {
+        let backend = MockBackend::new();
+        let pr131_key = PrKey::new(PrHostType::Azure, "api-core", "131");
+
+        // Mark PR #131 finished -> removed from Reviewed & Active, still in All as is_finished
+        let finished = backend.set_review_finished(&pr131_key, true).await.unwrap();
+        assert!(finished.finished_at.is_some());
+        assert!(finished.viewed_at.is_some());
+
+        let counts = backend.tab_counts().await.unwrap();
+        assert_eq!(counts[&PrTab::Reviewed], 1);
+        assert_eq!(counts[&PrTab::Active], 2);
+        assert_eq!(counts[&PrTab::All], 5);
+
+        let reviewed_ids: Vec<String> = backend
+            .list_prs(PrTab::Reviewed)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| i.metadata.id)
+            .collect();
+        assert_eq!(reviewed_ids, vec!["127"]);
+
+        let all_131 = backend
+            .list_prs(PrTab::All)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|i| i.key == pr131_key)
+            .unwrap();
+        assert!(all_131.is_finished);
+        assert!(!all_131.is_stale);
+
+        // Refreshing pushes a new commit SHA to PR #131 -> staleness takes precedence over finished
+        backend.refresh_prs().await.unwrap();
+        let stale_counts = backend.tab_counts().await.unwrap();
+        assert_eq!(stale_counts[&PrTab::Reviewed], 2);
+        assert_eq!(stale_counts[&PrTab::Created], 2);
+
+        let all_131_stale = backend
+            .list_prs(PrTab::All)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|i| i.key == pr131_key)
+            .unwrap();
+        assert!(all_131_stale.is_stale);
+        assert!(!all_131_stale.is_finished);
+
+        // Re-reviewing PR #131 resets finished_at to None
+        backend
+            .enqueue_review(
+                all_131_stale.metadata,
+                ReviewJobConfig {
+                    repo_path: PathBuf::from("/tmp/api-core"),
+                    enabled_phase_ids: vec!["010-definition-of-done.md".into()],
+                    model_override: "auto".into(),
+                    persona_name: "None".into(),
+                    per_pr_parallelism: 1,
+                    critic_enabled: false,
+                    custom_instructions: String::new(),
+                    is_auto: false,
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+
+        let after_rereview = backend.get_review_result(&pr131_key).await.unwrap().unwrap();
+        assert_eq!(after_rereview.finished_at, None);
     }
 }

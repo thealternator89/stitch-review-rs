@@ -80,6 +80,8 @@ pub struct PrListItem {
     #[serde(default)]
     pub is_stale: bool,
     #[serde(default)]
+    pub is_finished: bool,
+    #[serde(default)]
     pub is_hidden: bool,
 }
 
@@ -118,14 +120,21 @@ pub fn can_hide_pr(state: PrReviewState) -> bool {
     !matches!(state, PrReviewState::Reviewing | PrReviewState::Pending)
 }
 
-/// Returns `true` when a PR with `state` and `is_stale` should be shown in `tab`.
+/// Returns `true` when a PR with `state`, `is_stale`, and `is_finished` should be shown in `tab`.
 ///
 /// Non-stale completed reviews are hidden from `Assigned` and `Created` so those tabs stay
-/// focused on actionable PRs; if a completed review becomes stale, it reappears.
-pub fn is_visible_in_tab(tab: PrTab, state: PrReviewState, is_stale: bool) -> bool {
+/// focused on actionable PRs; non-stale finished reviews are hidden from `Reviewed` (Completed).
+/// If a completed review becomes stale, staleness takes precedence and it reappears.
+pub fn is_visible_in_tab(
+    tab: PrTab,
+    state: PrReviewState,
+    is_stale: bool,
+    is_finished: bool,
+) -> bool {
     match tab {
         PrTab::Assigned | PrTab::Created => state != PrReviewState::Reviewed || is_stale,
-        PrTab::Active | PrTab::All | PrTab::Reviewed => true,
+        PrTab::Reviewed => state != PrReviewState::Reviewed || is_stale || !is_finished,
+        PrTab::Active | PrTab::All => true,
     }
 }
 
@@ -160,6 +169,8 @@ pub struct PersistedPrReview {
     pub reviewed_at: DateTime<Utc>,
     #[serde(default)]
     pub viewed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub finished_at: Option<DateTime<Utc>>,
 }
 
 #[cfg(test)]
@@ -214,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn is_visible_in_tab_hides_non_stale_reviewed_only_in_assigned_and_created() {
+    fn is_visible_in_tab_handles_stale_and_finished_precedence() {
         let states = [
             PrReviewState::Ready,
             PrReviewState::Pending,
@@ -224,17 +235,22 @@ mod tests {
         for tab in PrTab::ALL {
             for state in states {
                 for is_stale in [false, true] {
-                    let expected = match tab {
-                        PrTab::Assigned | PrTab::Created => {
-                            state != PrReviewState::Reviewed || is_stale
-                        }
-                        PrTab::Active | PrTab::All | PrTab::Reviewed => true,
-                    };
-                    assert_eq!(
-                        is_visible_in_tab(tab, state, is_stale),
-                        expected,
-                        "mismatch for tab={tab:?}, state={state:?}, is_stale={is_stale}"
-                    );
+                    for is_finished in [false, true] {
+                        let expected = match tab {
+                            PrTab::Assigned | PrTab::Created => {
+                                state != PrReviewState::Reviewed || is_stale
+                            }
+                            PrTab::Reviewed => {
+                                state != PrReviewState::Reviewed || is_stale || !is_finished
+                            }
+                            PrTab::Active | PrTab::All => true,
+                        };
+                        assert_eq!(
+                            is_visible_in_tab(tab, state, is_stale, is_finished),
+                            expected,
+                            "mismatch for tab={tab:?}, state={state:?}, is_stale={is_stale}, is_finished={is_finished}"
+                        );
+                    }
                 }
             }
         }

@@ -534,6 +534,7 @@ fn review_to_list_item(
         viewed_at: review.viewed_at,
         reviewed_commit_sha: Some(review.commit_sha.clone()),
         is_stale,
+        is_finished: review.finished_at.is_some() && !is_stale,
         is_hidden: false,
     }
 }
@@ -561,6 +562,7 @@ fn remote_pr_to_list_item(
         viewed_at: None,
         reviewed_commit_sha: None,
         is_stale: false,
+        is_finished: false,
         is_hidden: false,
     }
 }
@@ -586,12 +588,14 @@ fn apply_overlay(item: &mut PrListItem, overlay: &SchedulerOverlay) {
         item.active_status_snippet = snippet.clone();
         item.last_error = None;
         item.is_stale = false;
+        item.is_finished = false;
     } else if let Some((pos, snippet)) = overlay.pending.get(&item.key) {
         item.state = PrReviewState::Pending;
         item.queue_position = Some(*pos);
         item.active_status_snippet = Some(snippet.clone());
         item.last_error = None;
         item.is_stale = false;
+        item.is_finished = false;
     } else {
         item.last_error = overlay.errors.get(&item.key).cloned();
     }
@@ -616,17 +620,18 @@ fn is_remote_pr_visible_in_tab(
 ) -> bool {
     let key = PrKey::from_metadata(pr);
     if overlay.active.contains_key(&key) {
-        return is_visible_in_tab(tab, PrReviewState::Reviewing, false);
+        return is_visible_in_tab(tab, PrReviewState::Reviewing, false, false);
     }
     if overlay.pending.contains_key(&key) {
-        return is_visible_in_tab(tab, PrReviewState::Pending, false);
+        return is_visible_in_tab(tab, PrReviewState::Pending, false, false);
     }
     let Some(summary) = reviewed_summaries.get(&key) else {
-        return is_visible_in_tab(tab, PrReviewState::Ready, false);
+        return is_visible_in_tab(tab, PrReviewState::Ready, false, false);
     };
     let remote_is_fresh = list_fetched_at.is_none_or(|t| t >= summary.reviewed_at);
     let is_stale = remote_is_fresh && is_review_stale(&summary.commit_sha, pr);
-    is_visible_in_tab(tab, PrReviewState::Reviewed, is_stale)
+    let is_finished = summary.finished_at.is_some() && !is_stale;
+    is_visible_in_tab(tab, PrReviewState::Reviewed, is_stale, is_finished)
 }
 
 fn find_review_comment<'a>(
@@ -755,7 +760,10 @@ impl ReviewBackend for LiveBackend {
                         ));
                     }
                 }
-                for review in reviews.iter().filter(|r| r.viewed_at.is_none()) {
+                for review in reviews
+                    .iter()
+                    .filter(|r| r.viewed_at.is_none() && r.finished_at.is_none())
+                {
                     if seen.insert(review.key.clone()) {
                         active_items.push(review_to_list_item(
                             review,
@@ -798,7 +806,7 @@ impl ReviewBackend for LiveBackend {
             apply_overlay(item, &overlay);
             item.is_hidden = can_hide_pr(item.state) && hidden_keys.contains(&item.key);
         }
-        items.retain(|item| is_visible_in_tab(tab, item.state, item.is_stale));
+        items.retain(|item| is_visible_in_tab(tab, item.state, item.is_stale, item.is_finished));
         Ok(items)
     }
 
@@ -812,22 +820,41 @@ impl ReviewBackend for LiveBackend {
         );
         let summaries = summaries_res??;
         let hidden_keys = hidden_res??;
+        let cache = self.remote_prs.read().await;
+        let remote_lookup = build_remote_lookup(&cache);
         let reviewed_count = summaries
             .iter()
-            .filter(|s| !is_key_hidden(&s.key, &hidden_keys, &overlay))
+            .filter(|s| {
+                if is_key_hidden(&s.key, &hidden_keys, &overlay) {
+                    return false;
+                }
+                if overlay.active.contains_key(&s.key) || overlay.pending.contains_key(&s.key) {
+                    return true;
+                }
+                let remote = remote_lookup.get(&s.key).copied();
+                let remote_is_fresh =
+                    remote.is_some_and(|(_, ts)| ts.is_none_or(|t| t >= s.reviewed_at));
+                let is_stale =
+                    remote_is_fresh && is_review_stale(&s.commit_sha, remote.unwrap().0);
+                let is_finished = s.finished_at.is_some() && !is_stale;
+                is_visible_in_tab(PrTab::Reviewed, PrReviewState::Reviewed, is_stale, is_finished)
+            })
             .count();
         let mut active_keys: HashSet<PrKey> = overlay.active.keys().cloned().collect();
         active_keys.extend(overlay.pending.keys().cloned());
         active_keys.extend(
             summaries
                 .iter()
-                .filter(|s| s.viewed_at.is_none() && !is_key_hidden(&s.key, &hidden_keys, &overlay))
+                .filter(|s| {
+                    s.viewed_at.is_none()
+                        && s.finished_at.is_none()
+                        && !is_key_hidden(&s.key, &hidden_keys, &overlay)
+                })
                 .map(|s| s.key.clone()),
         );
         let summary_map: HashMap<PrKey, &PrReviewSummary> =
             summaries.iter().map(|s| (s.key.clone(), s)).collect();
 
-        let cache = self.remote_prs.read().await;
         let assigned_count = cache
             .assigned
             .iter()
@@ -1217,6 +1244,22 @@ impl ReviewBackend for LiveBackend {
             self.emit(BackendEvent::ReviewResultUpdated(pr_key.clone()));
         }
         Ok(())
+    }
+
+    async fn set_review_finished(
+        &self,
+        pr_key: &PrKey,
+        finished: bool,
+    ) -> anyhow::Result<PersistedPrReview> {
+        let db = self.db.clone();
+        let key = pr_key.clone();
+        let updated = tokio::task::spawn_blocking(move || {
+            db.set_pr_review_finished(&key, finished, Utc::now())
+        })
+        .await??;
+        self.emit(BackendEvent::PrListChanged);
+        self.emit(BackendEvent::ReviewResultUpdated(pr_key.clone()));
+        Ok(updated)
     }
 
     async fn post_comment(
@@ -1918,6 +1961,7 @@ mod tests {
             critic_ran: true,
             reviewed_at: Utc::now(),
             viewed_at: None,
+            finished_at: None,
         }
     }
 
@@ -2605,6 +2649,7 @@ mod tests {
             viewed_at: None,
             reviewed_commit_sha: Some("abc1234".into()),
             is_stale: true,
+            is_finished: false,
             is_hidden: false,
         };
         let mut overlay = SchedulerOverlay::default();
@@ -2968,6 +3013,7 @@ mod tests {
             critic_ran: false,
             reviewed_at: Utc::now(),
             viewed_at: None,
+            finished_at: None,
         };
         db.save_pr_review(&reviewed_record).unwrap();
 
@@ -3053,6 +3099,82 @@ mod tests {
             .await;
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(enqueued.lock().await.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn finished_review_hidden_from_reviewed_until_stale_and_restored_on_unfinish() {
+        let dir = temp_dir("finished");
+        let phases_dir = dir.join("pr-reviewer");
+        ensure_pr_reviewer_dirs(&phases_dir).unwrap();
+        let store = Arc::new(SettingsStore::with_backend(
+            dir.join("settings.json"),
+            "stitch-review-test",
+            Arc::new(MemorySecretBackend::new()),
+        ));
+        let db = Arc::new(Database::open_in_memory().unwrap());
+
+        let key = PrKey::new(PrHostType::Azure, "my-repo", "501");
+        let mut review = sample_review(key.clone(), "501", "my-repo", PrHostType::Azure);
+        review.commit_sha = "sha-old".into();
+        review.metadata.head_commit_sha = Some("sha-old".into());
+        review.viewed_at = None;
+        db.save_pr_review(&review).unwrap();
+
+        let backend = LiveBackend::with_components(store, db, phases_dir).unwrap();
+        {
+            let mut cache = backend.remote_prs.write().await;
+            cache.all.push(review.metadata.clone());
+            cache.list_fetched_at = Some(Utc::now() + chrono::Duration::seconds(5));
+        }
+
+        assert_eq!(backend.tab_counts().await.unwrap()[&PrTab::Reviewed], 1);
+        assert_eq!(backend.tab_counts().await.unwrap()[&PrTab::Active], 1);
+
+        // Mark finished -> hidden from Reviewed and Active, still visible in All as Finished
+        let finished = backend.set_review_finished(&key, true).await.unwrap();
+        assert!(finished.finished_at.is_some());
+        assert!(finished.viewed_at.is_some());
+
+        let counts = backend.tab_counts().await.unwrap();
+        assert_eq!(counts[&PrTab::Reviewed], 0);
+        assert_eq!(counts[&PrTab::Active], 0);
+        assert_eq!(counts[&PrTab::All], 1);
+        assert!(backend.list_prs(PrTab::Reviewed).await.unwrap().is_empty());
+
+        let all_items = backend.list_prs(PrTab::All).await.unwrap();
+        assert_eq!(all_items.len(), 1);
+        assert!(all_items[0].is_finished);
+        assert!(!all_items[0].is_stale);
+
+        // Remote pushes new commit -> staleness takes precedence over finished
+        {
+            let mut cache = backend.remote_prs.write().await;
+            cache.all[0].head_commit_sha = Some("sha-new".into());
+            cache.list_fetched_at = Some(Utc::now() + chrono::Duration::seconds(10));
+        }
+        let stale_counts = backend.tab_counts().await.unwrap();
+        assert_eq!(stale_counts[&PrTab::Reviewed], 1);
+        let reviewed_stale = backend.list_prs(PrTab::Reviewed).await.unwrap();
+        assert_eq!(reviewed_stale.len(), 1);
+        assert!(reviewed_stale[0].is_stale);
+        assert!(!reviewed_stale[0].is_finished);
+
+        let all_stale = backend.list_prs(PrTab::All).await.unwrap();
+        assert!(all_stale[0].is_stale);
+        assert!(!all_stale[0].is_finished);
+
+        // Back to matching commit & unfinish -> visible in Reviewed and not finished
+        {
+            let mut cache = backend.remote_prs.write().await;
+            cache.all[0].head_commit_sha = Some("sha-old".into());
+        }
+        let unfinished = backend.set_review_finished(&key, false).await.unwrap();
+        assert!(unfinished.finished_at.is_none());
+        assert_eq!(backend.tab_counts().await.unwrap()[&PrTab::Reviewed], 1);
+        let all_unfinished = backend.list_prs(PrTab::All).await.unwrap();
+        assert!(!all_unfinished[0].is_finished);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

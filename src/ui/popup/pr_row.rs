@@ -112,6 +112,24 @@ pub fn render_pr_row(
                             .child("Stale"),
                     )
                     .into_any_element()
+            } else if item.is_finished {
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(999.))
+                    .bg(theme.secondary)
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        Icon::new(LucideIcon::CircleCheck)
+                            .xsmall()
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child("Finished")
+                    .into_any_element()
             } else {
                 div()
                     .px_2()
@@ -325,7 +343,10 @@ pub fn render_pr_row(
             color_blue()
         } else if item.state == PrReviewState::Reviewed && item.is_stale {
             color_amber()
-        } else if item.state == PrReviewState::Reviewed && item.viewed_at.is_none() {
+        } else if item.state == PrReviewState::Reviewed
+            && item.viewed_at.is_none()
+            && !item.is_finished
+        {
             color_green()
         } else {
             theme.border

@@ -61,6 +61,7 @@ pub struct PrReviewSummary {
     pub commit_sha: String,
     pub reviewed_at: DateTime<Utc>,
     pub viewed_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
 }
 
 pub struct Database {
@@ -142,6 +143,7 @@ impl Database {
         let critic_ran = i64::from(review.critic_ran);
         let reviewed_at = review.reviewed_at.timestamp_millis();
         let viewed_at = review.viewed_at.map(|dt| dt.timestamp_millis());
+        let finished_at = review.finished_at.map(|dt| dt.timestamp_millis());
 
         let guard = self.conn.lock().expect("database mutex poisoned");
         let stmt = prepare(
@@ -150,8 +152,8 @@ impl Database {
                 host_type, repository_name, pr_id, pr_metadata_json, commit_sha,
                 diff_files_json, phase_progress_json, raw_comments_json,
                 critiqued_comments_json, dismissed_ids_json, usage_json,
-                usage_session_id, critic_ran, reviewed_at, viewed_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                usage_session_id, critic_ran, reviewed_at, viewed_at, finished_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         )?;
 
         bind_text(guard.0, stmt.0, 1, host_str)?;
@@ -169,6 +171,7 @@ impl Database {
         bind_i64(guard.0, stmt.0, 13, critic_ran)?;
         bind_i64(guard.0, stmt.0, 14, reviewed_at)?;
         bind_opt_i64(guard.0, stmt.0, 15, viewed_at)?;
+        bind_opt_i64(guard.0, stmt.0, 16, finished_at)?;
 
         step_done(guard.0, stmt.0)?;
         Ok(())
@@ -186,7 +189,7 @@ impl Database {
             "SELECT host_type, repository_name, pr_id, pr_metadata_json, commit_sha,
                     diff_files_json, phase_progress_json, raw_comments_json,
                     critiqued_comments_json, dismissed_ids_json, usage_json,
-                    usage_session_id, critic_ran, reviewed_at, viewed_at
+                    usage_session_id, critic_ran, reviewed_at, viewed_at, finished_at
              FROM pr_reviews
              ORDER BY reviewed_at DESC",
         )?;
@@ -241,6 +244,57 @@ impl Database {
         Ok(changed > 0)
     }
 
+    pub fn set_pr_review_finished(
+        &self,
+        key: &PrKey,
+        finished: bool,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<PersistedPrReview> {
+        let norm = PrKey::new(key.host_type, &key.repository_name, &key.pr_id);
+        let guard = self.conn.lock().expect("database mutex poisoned");
+        exec_sql(guard.0, "BEGIN IMMEDIATE TRANSACTION;")?;
+        let result = (|| {
+            if finished {
+                let stmt = prepare(
+                    guard.0,
+                    "UPDATE pr_reviews
+                     SET finished_at = ?1, viewed_at = COALESCE(viewed_at, ?1)
+                     WHERE host_type = ?2 AND repository_name = ?3 AND pr_id = ?4",
+                )?;
+                bind_i64(guard.0, stmt.0, 1, now.timestamp_millis())?;
+                bind_text(guard.0, stmt.0, 2, encode_host_type(norm.host_type))?;
+                bind_text(guard.0, stmt.0, 3, &norm.repository_name)?;
+                bind_text(guard.0, stmt.0, 4, &norm.pr_id)?;
+                step_done(guard.0, stmt.0)?;
+            } else {
+                let stmt = prepare(
+                    guard.0,
+                    "UPDATE pr_reviews
+                     SET finished_at = NULL
+                     WHERE host_type = ?1 AND repository_name = ?2 AND pr_id = ?3",
+                )?;
+                bind_text(guard.0, stmt.0, 1, encode_host_type(norm.host_type))?;
+                bind_text(guard.0, stmt.0, 2, &norm.repository_name)?;
+                bind_text(guard.0, stmt.0, 3, &norm.pr_id)?;
+                step_done(guard.0, stmt.0)?;
+            }
+
+            get_pr_review_locked(guard.0, &norm)?
+                .ok_or_else(|| anyhow::anyhow!("No persisted review found for PR #{}", norm.pr_id))
+        })();
+
+        match result {
+            Ok(rev) => {
+                exec_sql(guard.0, "COMMIT;")?;
+                Ok(rev)
+            }
+            Err(err) => {
+                let _ = exec_sql(guard.0, "ROLLBACK;");
+                Err(err)
+            }
+        }
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn list_unviewed_pr_review_keys(&self) -> anyhow::Result<Vec<PrKey>> {
         let guard = self.conn.lock().expect("database mutex poisoned");
@@ -273,7 +327,7 @@ impl Database {
         let guard = self.conn.lock().expect("database mutex poisoned");
         let stmt = prepare(
             guard.0,
-            "SELECT host_type, repository_name, pr_id, commit_sha, reviewed_at, viewed_at
+            "SELECT host_type, repository_name, pr_id, commit_sha, reviewed_at, viewed_at, finished_at
              FROM pr_reviews",
         )?;
         let mut summaries = Vec::new();
@@ -292,11 +346,14 @@ impl Database {
                         .unwrap_or_else(Utc::now);
                     let viewed_at = col_opt_i64(stmt.0, 5)
                         .and_then(|ms| Utc.timestamp_millis_opt(ms).single());
+                    let finished_at = col_opt_i64(stmt.0, 6)
+                        .and_then(|ms| Utc.timestamp_millis_opt(ms).single());
                     summaries.push(PrReviewSummary {
                         key: PrKey::new(host, repo, pr_id),
                         commit_sha,
                         reviewed_at,
                         viewed_at,
+                        finished_at,
                     });
                 }
                 SQLITE_DONE => break,
@@ -649,6 +706,7 @@ fn init_schema(db: *mut sqlite3) -> anyhow::Result<()> {
             critic_ran INTEGER NOT NULL,
             reviewed_at INTEGER NOT NULL,
             viewed_at INTEGER,
+            finished_at INTEGER,
             PRIMARY KEY (host_type, repository_name, pr_id)
         );
         CREATE INDEX IF NOT EXISTS idx_pr_reviews_reviewed_at ON pr_reviews(reviewed_at DESC);
@@ -685,18 +743,22 @@ fn init_schema(db: *mut sqlite3) -> anyhow::Result<()> {
             PRIMARY KEY (host_type, repository_name, pr_id)
         );",
     )?;
-    ensure_pr_reviews_viewed_at_column(db)
+    ensure_pr_reviews_columns(db)
 }
 
-fn ensure_pr_reviews_viewed_at_column(db: *mut sqlite3) -> anyhow::Result<()> {
+fn ensure_pr_reviews_columns(db: *mut sqlite3) -> anyhow::Result<()> {
     let stmt = prepare(db, "PRAGMA table_info(pr_reviews);")?;
     let mut has_viewed_at = false;
+    let mut has_finished_at = false;
     loop {
         let rc = unsafe { sqlite3_step(stmt.0) };
         match rc {
             SQLITE_ROW => {
-                if col_text(stmt.0, 1) == "viewed_at" {
+                let col_name = col_text(stmt.0, 1);
+                if col_name == "viewed_at" {
                     has_viewed_at = true;
+                } else if col_name == "finished_at" {
+                    has_finished_at = true;
                 }
             }
             SQLITE_DONE => break,
@@ -712,6 +774,9 @@ fn ensure_pr_reviews_viewed_at_column(db: *mut sqlite3) -> anyhow::Result<()> {
              UPDATE pr_reviews SET viewed_at = reviewed_at WHERE viewed_at IS NULL;",
         )?;
     }
+    if !has_finished_at {
+        exec_sql(db, "ALTER TABLE pr_reviews ADD COLUMN finished_at INTEGER;")?;
+    }
     Ok(())
 }
 
@@ -722,7 +787,7 @@ fn get_pr_review_locked(db: *mut sqlite3, key: &PrKey) -> anyhow::Result<Option<
         "SELECT host_type, repository_name, pr_id, pr_metadata_json, commit_sha,
                 diff_files_json, phase_progress_json, raw_comments_json,
                 critiqued_comments_json, dismissed_ids_json, usage_json,
-                usage_session_id, critic_ran, reviewed_at, viewed_at
+                usage_session_id, critic_ran, reviewed_at, viewed_at, finished_at
          FROM pr_reviews
          WHERE host_type = ?1 AND repository_name = ?2 AND pr_id = ?3",
     )?;
@@ -754,6 +819,7 @@ fn read_pr_review_row(stmt: *mut sqlite3_stmt) -> anyhow::Result<PersistedPrRevi
     let critic_ran = col_i64(stmt, 12) != 0;
     let reviewed_at_ms = col_i64(stmt, 13);
     let viewed_at = col_opt_i64(stmt, 14).and_then(|ms| Utc.timestamp_millis_opt(ms).single());
+    let finished_at = col_opt_i64(stmt, 15).and_then(|ms| Utc.timestamp_millis_opt(ms).single());
 
     let host_type = decode_host_type(&host_str);
     let metadata: PrMetadata = serde_json::from_str(&metadata_json)?;
@@ -782,6 +848,7 @@ fn read_pr_review_row(stmt: *mut sqlite3_stmt) -> anyhow::Result<PersistedPrRevi
         critic_ran,
         reviewed_at,
         viewed_at,
+        finished_at,
     })
 }
 
@@ -1099,6 +1166,7 @@ mod tests {
             critic_ran: true,
             reviewed_at: Utc.timestamp_millis_opt(reviewed_at_ms).unwrap(),
             viewed_at: None,
+            finished_at: None,
         }
     }
 
@@ -1335,9 +1403,42 @@ mod tests {
         let key = PrKey::new(PrHostType::Azure, "my-repo", "401");
         let loaded = db.get_pr_review(&key).unwrap().unwrap();
         assert_eq!(loaded.viewed_at, Some(loaded.reviewed_at));
+        assert_eq!(loaded.finished_at, None);
         assert!(db.list_unviewed_pr_review_keys().unwrap().is_empty());
 
+        let finished_ts = Utc.timestamp_millis_opt(1_700_000_999_000).unwrap();
+        let after_finish = db.set_pr_review_finished(&key, true, finished_ts).unwrap();
+        assert_eq!(after_finish.finished_at, Some(finished_ts));
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finished_at_roundtrip_sets_viewed_toggles_and_resets_on_rereview() {
+        let db = Database::open_in_memory().unwrap();
+        let rev = sample_review("305", None, 1_700_000_000_000);
+        db.save_pr_review(&rev).unwrap();
+
+        let ts = Utc.timestamp_millis_opt(1_700_000_500_000).unwrap();
+        let finished = db.set_pr_review_finished(&rev.key, true, ts).unwrap();
+        assert_eq!(finished.finished_at, Some(ts));
+        assert_eq!(finished.viewed_at, Some(ts));
+
+        let unfinished = db.set_pr_review_finished(&rev.key, false, ts).unwrap();
+        assert_eq!(unfinished.finished_at, None);
+        assert_eq!(unfinished.viewed_at, Some(ts));
+
+        let ts2 = Utc.timestamp_millis_opt(1_700_000_700_000).unwrap();
+        db.set_pr_review_finished(&rev.key, true, ts2).unwrap();
+        assert_eq!(
+            db.get_pr_review(&rev.key).unwrap().unwrap().finished_at,
+            Some(ts2)
+        );
+
+        // Re-review saves with finished_at = None again
+        let rev2 = sample_review("305", None, 1_700_001_000_000);
+        db.save_pr_review(&rev2).unwrap();
+        assert_eq!(db.get_pr_review(&rev.key).unwrap().unwrap().finished_at, None);
     }
 
     #[test]
@@ -1355,7 +1456,9 @@ mod tests {
         viewed.metadata.repository_name = "other-repo".into();
         viewed.commit_sha = "sha-302".into();
         let viewed_ts = Utc::now();
+        let finished_ts = viewed_ts + chrono::Duration::seconds(30);
         viewed.viewed_at = Some(viewed_ts);
+        viewed.finished_at = Some(finished_ts);
         db.save_pr_review(&viewed).unwrap();
 
         let summaries = db.list_pr_review_summaries().unwrap();
@@ -1368,6 +1471,7 @@ mod tests {
             unviewed.reviewed_at.timestamp_millis()
         );
         assert_eq!(s1.viewed_at, None);
+        assert_eq!(s1.finished_at, None);
 
         let s2 = summaries.iter().find(|s| s.key == viewed.key).unwrap();
         assert_eq!(s2.commit_sha, "sha-302");
@@ -1378,6 +1482,10 @@ mod tests {
         assert_eq!(
             s2.viewed_at.map(|dt| dt.timestamp_millis()),
             Some(viewed_ts.timestamp_millis())
+        );
+        assert_eq!(
+            s2.finished_at.map(|dt| dt.timestamp_millis()),
+            Some(finished_ts.timestamp_millis())
         );
     }
 
