@@ -18,8 +18,8 @@ use gpui_kit::{
 
 use crate::backend::{BackendEvent, ReviewBackend};
 use crate::domain::{
-    CopilotUsage, PersistedPrReview, PrErrorInfo, PrKey, PrReviewState, ReviewComment,
-    ReviewCommentStatus, ReviewJobConfig, ThemeMode, default_parallelism,
+    CommentPostEdit, CopilotUsage, PersistedPrReview, PrErrorInfo, PrKey, PrReviewState,
+    ReviewComment, ReviewCommentStatus, ReviewJobConfig, ThemeMode, default_parallelism,
     lookup_remembered_author_persona, pr_author_key, resolve_effective_parallelism,
     system_cpu_count,
 };
@@ -325,12 +325,12 @@ impl ReviewResultsWindow {
     fn post_comment(
         &mut self,
         comment_id: String,
-        edited_text: Option<String>,
+        edit: Option<CommentPostEdit>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.posting_comment_ids.insert(comment_id.clone());
-        if edited_text.is_some() {
+        if edit.is_some() {
             let entry = self.comment_revisions.entry(comment_id.clone()).or_insert(0);
             *entry += 1;
         }
@@ -342,7 +342,7 @@ impl ReviewResultsWindow {
         window
             .spawn(cx, async move |cx| {
                 let res = spawn_tokio(async move {
-                    backend.post_comment(&key, &comment_id, edited_text).await
+                    backend.post_comment(&key, &comment_id, edit).await
                 })
                 .await;
                 let _ = cx.update(|_, cx| {
@@ -941,6 +941,10 @@ impl Render for ReviewResultsWindow {
         let e_edit = entity.clone();
         let e_post = entity.clone();
 
+        let edit_pr_key = self.pr_key.clone();
+        let edit_commit_sha = review.commit_sha.clone();
+        let edit_backend = self.backend.clone();
+
         let callbacks = CommentCardCallbacks {
             on_dismiss: Rc::new(move |id, window, cx| {
                 e_dismiss.update(cx, |this, cx| this.set_dismissed(id, true, window, cx));
@@ -952,10 +956,13 @@ impl Render for ReviewResultsWindow {
                 let cid = comment.id.clone();
                 let e_sub = e_edit.clone();
                 open_edit_comment_dialog(
+                    edit_pr_key.clone(),
+                    edit_commit_sha.clone(),
                     &comment,
-                    Rc::new(move |new_text, window, cx| {
+                    edit_backend.clone(),
+                    Rc::new(move |edit, window, cx| {
                         e_sub.update(cx, |this, cx| {
-                            this.post_comment(cid.clone(), Some(new_text), window, cx);
+                            this.post_comment(cid.clone(), Some(edit), window, cx);
                         });
                     }),
                     window,

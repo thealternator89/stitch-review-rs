@@ -16,8 +16,8 @@ use libsqlite3_sys::{
 };
 
 use crate::domain::{
-    CopilotUsage, PersistedPrReview, PhaseProgress, PrDiffFile, PrHostType, PrKey, PrMetadata,
-    ReviewComment, UsageTelemetrySummary,
+    CommentLocationOverride, CopilotUsage, PersistedPrReview, PhaseProgress, PrDiffFile,
+    PrHostType, PrKey, PrMetadata, ReviewComment, ReviewCommentType, UsageTelemetrySummary,
 };
 use crate::infrastructure::settings::default_data_local_dir;
 
@@ -371,6 +371,7 @@ impl Database {
         key: &PrKey,
         comment_id: &str,
         edited_text: Option<&str>,
+        location_override: Option<&CommentLocationOverride>,
     ) -> anyhow::Result<PersistedPrReview> {
         let guard = self.conn.lock().expect("database mutex poisoned");
         exec_sql(guard.0, "BEGIN IMMEDIATE TRANSACTION;")?;
@@ -386,10 +387,7 @@ impl Database {
             {
                 if c.id == comment_id {
                     target_sig = Some((c.comment.clone(), c.file.clone(), c.line));
-                    if let Some(text) = edited_text {
-                        c.comment = text.to_string();
-                    }
-                    c.posted = true;
+                    apply_posted_mutation(c, edited_text, location_override);
                 }
             }
 
@@ -400,10 +398,7 @@ impl Database {
                     .chain(review.raw_comments.iter_mut())
                 {
                     if !c.posted && c.comment == orig_text && c.file == file && c.line == line {
-                        if let Some(text) = edited_text {
-                            c.comment = text.to_string();
-                        }
-                        c.posted = true;
+                        apply_posted_mutation(c, edited_text, location_override);
                     }
                 }
             }
@@ -685,6 +680,31 @@ impl Database {
             total_cost,
         })
     }
+}
+
+fn apply_posted_mutation(
+    c: &mut ReviewComment,
+    edited_text: Option<&str>,
+    location_override: Option<&CommentLocationOverride>,
+) {
+    if let Some(text) = edited_text {
+        c.comment = text.to_string();
+    }
+    match location_override {
+        Some(CommentLocationOverride::MoveLine { line, code_lines }) => {
+            c.line = Some(*line);
+            c.code_lines = code_lines.clone();
+        }
+        Some(CommentLocationOverride::DetachToGeneral) => {
+            c.comment_type = ReviewCommentType::General;
+            c.file = None;
+            c.line = None;
+            c.context = None;
+            c.code_lines = None;
+        }
+        None => {}
+    }
+    c.posted = true;
 }
 
 fn init_schema(db: *mut sqlite3) -> anyhow::Result<()> {
@@ -1221,7 +1241,7 @@ mod tests {
         );
 
         let posted = db
-            .mark_comment_posted(&rev.key, "c1", Some("Edited text"))
+            .mark_comment_posted(&rev.key, "c1", Some("Edited text"), None)
             .unwrap();
         assert!(posted.critiqued_comments[0].posted);
         assert_eq!(posted.critiqued_comments[0].comment, "Edited text");
@@ -1241,6 +1261,72 @@ mod tests {
         db.save_pr_review(&rev2).unwrap();
         assert_eq!(db.count_pr_reviews().unwrap(), 1);
         assert_eq!(db.get_pr_review(&rev.key).unwrap().unwrap().commit_sha, "def5678");
+    }
+
+    #[test]
+    fn mark_comment_posted_persists_line_move_and_detach_across_counterparts() {
+        let db = Database::open_in_memory().unwrap();
+        let now_ms = 1_700_000_000_000i64;
+
+        // 1. Line move preserves file, updates line/code_lines/target_line_length on both counterparts.
+        let rev_move = sample_review("301", None, now_ms);
+        db.save_pr_review(&rev_move).unwrap();
+        let moved_lines = vec![
+            CodeContextLine {
+                line: 24,
+                text: "let before = 1;".into(),
+                is_target: false,
+            },
+            CodeContextLine {
+                line: 25,
+                text: "let target = \"🚀\";".into(),
+                is_target: true,
+            },
+        ];
+        let move_override = CommentLocationOverride::MoveLine {
+            line: 25,
+            code_lines: Some(moved_lines.clone()),
+        };
+        let after_move = db
+            .mark_comment_posted(&rev_move.key, "c1", None, Some(&move_override))
+            .unwrap();
+        for c in [&after_move.critiqued_comments[0], &after_move.raw_comments[0]] {
+            assert!(c.posted);
+            assert_eq!(c.comment, "Check UTF-16 offset");
+            assert_eq!(c.comment_type, ReviewCommentType::Line);
+            assert_eq!(c.file.as_deref(), Some("src/lib.rs"));
+            assert_eq!(c.line, Some(25));
+            assert_eq!(c.code_lines.as_ref(), Some(&moved_lines));
+            assert_eq!(c.target_line_length(), Some(18));
+        }
+
+        // 2. Detach to general clears file/line/context/code_lines on both counterparts.
+        let rev_detach = sample_review("302", None, now_ms);
+        db.save_pr_review(&rev_detach).unwrap();
+        let after_detach = db
+            .mark_comment_posted(
+                &rev_detach.key,
+                "c1",
+                None,
+                Some(&CommentLocationOverride::DetachToGeneral),
+            )
+            .unwrap();
+        let reloaded = db.get_pr_review(&rev_detach.key).unwrap().unwrap();
+        for c in [
+            &after_detach.critiqued_comments[0],
+            &after_detach.raw_comments[0],
+            &reloaded.critiqued_comments[0],
+            &reloaded.raw_comments[0],
+        ] {
+            assert!(c.posted);
+            assert_eq!(c.comment, "Check UTF-16 offset");
+            assert_eq!(c.comment_type, ReviewCommentType::General);
+            assert_eq!(c.file, None);
+            assert_eq!(c.line, None);
+            assert_eq!(c.context, None);
+            assert_eq!(c.code_lines, None);
+            assert_eq!(c.target_line_length(), None);
+        }
     }
 
     #[test]

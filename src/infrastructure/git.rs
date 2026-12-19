@@ -6,13 +6,12 @@ use std::sync::{Arc, Mutex};
 
 use crate::domain::{
     AppSettings, CodeContextLine, PrDiffFile, PrDiffStatus, WorktreeCheckResult,
-    WorktreeCleanResult, lookup_remembered_repo_path, utf16_line_len,
+    WorktreeCleanResult, build_code_context_from_lines, lookup_remembered_repo_path,
+    utf16_line_len,
 };
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-pub const MAX_CONTEXT_LINES: usize = 25;
 
 fn git_command(cwd: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("git");
@@ -362,6 +361,22 @@ impl GitService {
         Err(first_err.expect("candidates is non-empty"))
     }
 
+    /// Reads the full contents of a repository-relative file at a specific commit
+    /// using `git show <commit>:<path>`, without modifying the user's working tree.
+    pub async fn read_file_at_commit(
+        &self,
+        repo_path: &Path,
+        commit_sha: &str,
+        rel_file_path: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let sha = validate_commit_ref(commit_sha)?;
+        let safe_path = normalize_safe_rel_path(rel_file_path)
+            .ok_or_else(|| anyhow::anyhow!("Invalid repository-relative file path: '{rel_file_path}'"))?;
+        let spec = format!("{sha}:{safe_path}");
+        let content = run_git(repo_path, &["show", &spec]).await?;
+        Ok(content.lines().map(ToString::to_string).collect())
+    }
+
     async fn remove_worktree_locked(
         &self,
         repo_root: &Path,
@@ -698,22 +713,17 @@ fn has_windows_drive_prefix(path: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-pub fn extract_file_context(
-    repo_path: &Path,
-    rel_file_path: &str,
-    target_line: usize,
-    context_size: usize,
-) -> Option<Vec<CodeContextLine>> {
-    if target_line == 0 {
+/// Validates and normalizes a repository-relative file path (`\` -> `/`, trims,
+/// strips leading `./`). Rejects empty paths, absolute paths, Windows drive letters,
+/// `..` traversal, and interior NUL bytes.
+pub fn normalize_safe_rel_path(rel_file_path: &str) -> Option<String> {
+    if rel_file_path.contains('\0') {
         return None;
     }
 
     let normalized = rel_file_path.trim().replace('\\', "/");
-    if normalized.is_empty() || has_windows_drive_prefix(&normalized) {
-        return None;
-    }
-
-    if normalized.starts_with('/') {
+    if normalized.is_empty() || has_windows_drive_prefix(&normalized) || normalized.starts_with('/')
+    {
         return None;
     }
 
@@ -735,31 +745,46 @@ pub fn extract_file_context(
         }
     }
 
+    Some(stripped.to_string())
+}
+
+pub fn validate_commit_ref(commit_sha: &str) -> anyhow::Result<String> {
+    let sha = commit_sha.trim();
+    if sha.is_empty() {
+        anyhow::bail!("Commit SHA cannot be empty.");
+    }
+    if sha.starts_with('-') {
+        anyhow::bail!("Invalid commit ref: '{sha}'");
+    }
+    if sha
+        .chars()
+        .any(|c| c.is_whitespace() || c == ':' || c == '\0')
+    {
+        anyhow::bail!("Invalid commit ref: '{sha}'");
+    }
+    Ok(sha.to_string())
+}
+
+pub fn extract_file_context(
+    repo_path: &Path,
+    rel_file_path: &str,
+    target_line: usize,
+    context_size: usize,
+) -> Option<Vec<CodeContextLine>> {
+    if target_line == 0 {
+        return None;
+    }
+
+    let safe_rel = normalize_safe_rel_path(rel_file_path)?;
     let canon_repo = std::fs::canonicalize(repo_path).ok()?;
-    let canon_full = std::fs::canonicalize(canon_repo.join(rel_path)).ok()?;
+    let canon_full = std::fs::canonicalize(canon_repo.join(Path::new(&safe_rel))).ok()?;
     if !canon_full.starts_with(&canon_repo) || !canon_full.is_file() {
         return None;
     }
 
     let content = std::fs::read_to_string(&canon_full).ok()?;
-    let all_lines: Vec<&str> = content.lines().collect();
-    if all_lines.is_empty() || target_line > all_lines.len() {
-        return None;
-    }
-
-    let clamped = context_size.min(MAX_CONTEXT_LINES);
-    let start = target_line.saturating_sub(clamped).max(1);
-    let end = (target_line + clamped).min(all_lines.len());
-
-    let mut result = Vec::with_capacity(end - start + 1);
-    for ln in start..=end {
-        result.push(CodeContextLine {
-            line: ln,
-            text: all_lines[ln - 1].to_string(),
-            is_target: ln == target_line,
-        });
-    }
-    Some(result)
+    let all_lines: Vec<String> = content.lines().map(ToString::to_string).collect();
+    build_code_context_from_lines(&all_lines, target_line, context_size)
 }
 
 #[allow(dead_code)]
@@ -873,6 +898,60 @@ X\tsrc/other.txt
             std::os::unix::fs::symlink(&outside, &link).unwrap();
             assert!(extract_file_context(&repo, "src/escape.txt", 1, 2).is_none());
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn read_file_at_commit_reads_exact_snapshot_and_rejects_traversal() {
+        let root = temp_dir("read-at-commit");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+
+        run_git_sync(&repo, &["init", "-b", "main"]);
+        run_git_sync(&repo, &["config", "user.email", "test@example.com"]);
+        run_git_sync(&repo, &["config", "user.name", "Test User"]);
+
+        std::fs::write(repo.join("src/app.rs"), "line one\nline two\nline three\n").unwrap();
+        run_git_sync(&repo, &["add", "."]);
+        run_git_sync(&repo, &["commit", "-m", "initial"]);
+        let sha_v1 = run_git_sync(&repo, &["rev-parse", "HEAD"]);
+
+        // Switch branch and dirty the working tree.
+        run_git_sync(&repo, &["checkout", "-b", "other"]);
+        std::fs::write(repo.join("src/app.rs"), "modified\n").unwrap();
+        run_git_sync(&repo, &["add", "."]);
+        run_git_sync(&repo, &["commit", "-m", "v2"]);
+        std::fs::write(repo.join("src/app.rs"), "dirty working tree\n").unwrap();
+
+        let git = GitService::new();
+        let lines = git
+            .read_file_at_commit(&repo, &sha_v1, "./src\\app.rs")
+            .await
+            .unwrap();
+        assert_eq!(lines, vec!["line one", "line two", "line three"]);
+
+        // Reject invalid paths and commit refs.
+        assert!(
+            git.read_file_at_commit(&repo, &sha_v1, "../secret.txt")
+                .await
+                .is_err()
+        );
+        assert!(
+            git.read_file_at_commit(&repo, &sha_v1, "/etc/passwd")
+                .await
+                .is_err()
+        );
+        assert!(
+            git.read_file_at_commit(&repo, "-invalid", "src/app.rs")
+                .await
+                .is_err()
+        );
+        assert!(
+            git.read_file_at_commit(&repo, "abc:def", "src/app.rs")
+                .await
+                .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

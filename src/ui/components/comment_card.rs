@@ -609,7 +609,7 @@ pub fn format_file_line(comment: &ReviewComment) -> Option<String> {
     })
 }
 
-fn truncate_middle_path(path: &str, max_chars: usize) -> String {
+pub fn truncate_middle_path(path: &str, max_chars: usize) -> String {
     let chars: Vec<char> = path.chars().collect();
     if chars.len() <= max_chars || max_chars < 10 {
         return path.to_string();

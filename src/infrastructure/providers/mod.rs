@@ -74,6 +74,18 @@ pub trait CodeReviewProvider: Send + Sync {
         request: &PostPrCommentRequest,
         remote_url: Option<&str>,
     ) -> anyhow::Result<()>;
+
+    /// Fetches the full text content of a repository-relative file at `commit_sha`.
+    /// Returns `Ok(None)` when the file is unavailable or the provider does not implement it.
+    async fn get_file_at_commit(
+        &self,
+        _pr_url_or_id: &str,
+        _commit_sha: &str,
+        _file_path: &str,
+        _remote_url: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 #[async_trait]

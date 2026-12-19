@@ -10,6 +10,7 @@ use crate::domain::{
     ReviewCommentType, TicketData,
 };
 use crate::infrastructure::constants::format_pr_comment_with_attribution;
+use crate::infrastructure::git::{normalize_safe_rel_path, validate_commit_ref};
 use crate::infrastructure::providers::{
     CodeReviewProvider, IssueTrackerProvider, build_http_client,
 };
@@ -307,6 +308,49 @@ impl CodeReviewProvider for GitHubClient {
             anyhow::bail!("GitHub general comment failed (HTTP {status}): {text}");
         }
         Ok(())
+    }
+
+    async fn get_file_at_commit(
+        &self,
+        pr_url_or_id: &str,
+        commit_sha: &str,
+        file_path: &str,
+        remote_url: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        let sha = validate_commit_ref(commit_sha)?;
+        let Some(safe_path) = normalize_safe_rel_path(file_path) else {
+            return Ok(None);
+        };
+        let (owner, repo, _number) = self.resolve_pr_coords(pr_url_or_id, remote_url)?;
+        let encoded_path = safe_path
+            .split('/')
+            .map(|seg| {
+                url::form_urlencoded::byte_serialize(seg.as_bytes())
+                    .collect::<String>()
+                    .replace('+', "%20")
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        let url = format!("{GITHUB_API_BASE}/repos/{owner}/{repo}/contents/{encoded_path}");
+        let resp = self
+            .http
+            .get(&url)
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .header(reqwest::header::ACCEPT, "application/vnd.github.raw+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header(reqwest::header::USER_AGENT, "Stitch-App")
+            .query(&[("ref", sha.as_str())])
+            .send()
+            .await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            anyhow::bail!("GitHub get_file_at_commit failed (HTTP {status}): {text}");
+        }
+        Ok(Some(resp.text().await?))
     }
 }
 

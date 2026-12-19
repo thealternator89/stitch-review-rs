@@ -9,20 +9,24 @@ use tokio::sync::{RwLock, Semaphore, broadcast, watch};
 
 use crate::backend::{BackendEvent, ConnectorKind, ReviewBackend, WorkerPoolStatus};
 use crate::domain::{
-    AppSettings, CopilotAuthStatus, CopilotModelInfo, GitHubLoginState, PersistedPrReview,
-    PhaseProgress, PhaseRunStatus, PostPrCommentRequest, PrKey, PrListItem, PrMetadata,
-    PrReviewState, PrSearchType, PrTab, ReviewComment, ReviewCommentStatus, ReviewCommentType,
-    ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot, SecretUpdates, UsageTelemetrySummary,
-    WorktreeCheckResult, WorktreeCleanResult, can_hide_pr, default_parallelism,
+    AppSettings, CommentLocationOverride, CommentPostEdit, CopilotAuthStatus, CopilotModelInfo,
+    GitHubLoginState, PersistedPrReview, PhaseProgress, PhaseRunStatus, PostPrCommentRequest,
+    PrKey, PrListItem, PrMetadata, PrReviewState, PrSearchType, PrTab, ReviewComment,
+    ReviewCommentStatus, ReviewCommentType, ReviewFileContent, ReviewFileSource, ReviewJobConfig,
+    ReviewPhase, ReviewProgressSnapshot, SecretUpdates, UsageTelemetrySummary, WorktreeCheckResult,
+    WorktreeCleanResult, build_code_context_from_lines, can_hide_pr, default_parallelism,
     is_phase_model_missing, is_review_stale, is_visible_in_tab, lookup_remembered_author_persona,
     max_parallelism_limit, parse_any_pr_url, pr_author_key, resolve_effective_parallelism,
-    system_cpu_count,
+    system_cpu_count, utf16_line_len,
 };
 use crate::engine::pipeline::{PipelineExecutor, pr_lookup_identifier};
 use crate::engine::scheduler::{ReviewJobExecutor, ReviewQueueScheduler, SchedulerOverlay};
 use crate::infrastructure::copilot::CopilotService;
 use crate::infrastructure::database::{Database, PrReviewSummary};
-use crate::infrastructure::git::{GitService, extract_file_line_length, resolve_repo_path};
+use crate::infrastructure::git::{
+    GitService, extract_file_context, extract_file_line_length, normalize_safe_rel_path,
+    resolve_repo_path,
+};
 use crate::infrastructure::github_oauth::{DevicePollResult, GitHubAuthService};
 use crate::infrastructure::notifications::NotificationService;
 use crate::infrastructure::phase_loader::{
@@ -645,6 +649,48 @@ fn find_review_comment<'a>(
         .find(|c| c.id == comment_id)
 }
 
+fn collect_candidate_commit_shas(review: &PersistedPrReview) -> Vec<String> {
+    let mut shas = Vec::new();
+    for raw in [
+        Some(review.commit_sha.as_str()),
+        review.metadata.head_commit_sha.as_deref(),
+        review.metadata.merge_commit_sha.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !shas.iter().any(|s: &String| s == trimmed) {
+            shas.push(trimmed.to_string());
+        }
+    }
+    shas
+}
+
+fn validate_location_override(
+    comment: &ReviewComment,
+    location: Option<&CommentLocationOverride>,
+) -> anyhow::Result<()> {
+    let Some(loc) = location else {
+        return Ok(());
+    };
+    if !comment.can_edit_location() {
+        if comment.comment_type == ReviewCommentType::General {
+            anyhow::bail!("General comments cannot be attached to a file or line.");
+        }
+        if comment.status == Some(ReviewCommentStatus::Reply) || comment.thread_id.is_some() {
+            anyhow::bail!("Thread replies cannot change line number or be detached.");
+        }
+        anyhow::bail!("This comment cannot change its line location.");
+    }
+    if let CommentLocationOverride::MoveLine { line, .. } = loc
+        && *line == 0
+    {
+        anyhow::bail!("Line number must be greater than zero.");
+    }
+    Ok(())
+}
+
 async fn post_comment_with_provider(
     db: &Arc<Database>,
     settings: &AppSettings,
@@ -652,7 +698,7 @@ async fn post_comment_with_provider(
     provider: &dyn CodeReviewProvider,
     pr_key: &PrKey,
     comment_id: &str,
-    edited_text: Option<String>,
+    edit: Option<CommentPostEdit>,
 ) -> anyhow::Result<PersistedPrReview> {
     let db_get = db.clone();
     let key_get = pr_key.clone();
@@ -664,6 +710,15 @@ async fn post_comment_with_provider(
         .ok_or_else(|| anyhow::anyhow!("Comment '{comment_id}' not found in review."))?
         .clone();
 
+    let (edited_text, location_override) = match edit {
+        Some(e) => (e.text, e.location),
+        None => (None, None),
+    };
+
+    validate_location_override(&comment, location_override.as_ref())?;
+
+    // Attribution (`edited`) is derived strictly from whether the comment body text changed.
+    // Moving only the line number or detaching to a general comment keeps "Generated with...".
     let (final_text, edited) = match edited_text {
         Some(text) => {
             let trimmed = text.trim().to_string();
@@ -676,19 +731,117 @@ async fn post_comment_with_provider(
         None => (comment.comment.clone(), false),
     };
 
-    let mut line_length = comment.target_line_length();
     let local_repo = resolve_repo_path(settings, &review.metadata.repository_name);
-    if comment.comment_type == ReviewCommentType::Line
-        && comment.thread_id.is_none()
-        && line_length.is_none()
-        && let (Some(repo_path), Some(file), Some(line)) = (
-            local_repo.as_deref(),
-            comment.file.as_deref(),
-            comment.line,
-        )
-    {
-        line_length = extract_file_line_length(repo_path, file, line);
-    }
+
+    let (comment_type, file, line, line_length, resolved_location) = match location_override {
+        None => {
+            let mut len = comment.target_line_length();
+            if comment.comment_type == ReviewCommentType::Line
+                && comment.thread_id.is_none()
+                && len.is_none()
+                && let (Some(repo_path), Some(f), Some(ln)) = (
+                    local_repo.as_deref(),
+                    comment.file.as_deref(),
+                    comment.line,
+                )
+            {
+                len = extract_file_line_length(repo_path, f, ln);
+            }
+            (
+                comment.comment_type,
+                comment.file.clone(),
+                comment.line,
+                len,
+                None,
+            )
+        }
+        Some(CommentLocationOverride::DetachToGeneral) => (
+            ReviewCommentType::General,
+            None,
+            None,
+            None,
+            Some(CommentLocationOverride::DetachToGeneral),
+        ),
+        Some(CommentLocationOverride::MoveLine {
+            line: new_line,
+            code_lines: provided_code_lines,
+        }) => {
+            // File is strictly immutable; always keep the comment's original file.
+            let file_path = comment
+                .file
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Line comment is missing its file path."))?;
+            let ctx_size = comment.context.unwrap_or(3);
+
+            let mut effective_code_lines = provided_code_lines.and_then(|lines| {
+                lines.iter().any(|cl| cl.line == new_line).then(|| {
+                    lines
+                        .into_iter()
+                        .map(|mut cl| {
+                            cl.is_target = cl.line == new_line;
+                            cl
+                        })
+                        .collect::<Vec<_>>()
+                })
+            });
+
+            if effective_code_lines.is_none()
+                && let Some(ref existing) = comment.code_lines
+                && existing.iter().any(|cl| cl.line == new_line)
+            {
+                effective_code_lines = Some(
+                    existing
+                        .iter()
+                        .cloned()
+                        .map(|mut cl| {
+                            cl.is_target = cl.line == new_line;
+                            cl
+                        })
+                        .collect(),
+                );
+            }
+
+            if effective_code_lines.is_none()
+                && let Some(ref repo_path) = local_repo
+            {
+                for sha in collect_candidate_commit_shas(&review) {
+                    if let Ok(file_lines) = git.read_file_at_commit(repo_path, &sha, &file_path).await
+                        && let Some(ctx) = build_code_context_from_lines(&file_lines, new_line, ctx_size)
+                    {
+                        effective_code_lines = Some(ctx);
+                        break;
+                    }
+                }
+                if effective_code_lines.is_none() {
+                    effective_code_lines =
+                        extract_file_context(repo_path, &file_path, new_line, ctx_size);
+                }
+            }
+
+            let mut len = effective_code_lines.as_ref().and_then(|lines| {
+                lines
+                    .iter()
+                    .find(|cl| cl.is_target && cl.line == new_line)
+                    .map(|cl| utf16_line_len(&cl.text))
+            });
+            if len.is_none()
+                && let Some(ref repo_path) = local_repo
+            {
+                len = extract_file_line_length(repo_path, &file_path, new_line);
+            }
+
+            (
+                ReviewCommentType::Line,
+                Some(file_path),
+                Some(new_line),
+                len,
+                Some(CommentLocationOverride::MoveLine {
+                    line: new_line,
+                    code_lines: effective_code_lines,
+                }),
+            )
+        }
+    };
 
     let remote_url = match local_repo {
         Some(ref repo_path) => git.get_remote_url(repo_path).await.ok(),
@@ -697,9 +850,9 @@ async fn post_comment_with_provider(
 
     let pr_ref = pr_lookup_identifier(provider, &review.metadata);
     let request = PostPrCommentRequest {
-        comment_type: comment.comment_type,
-        file: comment.file.clone(),
-        line: comment.line,
+        comment_type,
+        file,
+        line,
         line_length,
         comment: final_text.clone(),
         edited,
@@ -715,7 +868,12 @@ async fn post_comment_with_provider(
     let cid = comment_id.to_string();
     let edited_override = edited.then_some(final_text);
     tokio::task::spawn_blocking(move || {
-        db_mark.mark_comment_posted(&key_mark, &cid, edited_override.as_deref())
+        db_mark.mark_comment_posted(
+            &key_mark,
+            &cid,
+            edited_override.as_deref(),
+            resolved_location.as_ref(),
+        )
     })
     .await?
 }
@@ -1262,11 +1420,76 @@ impl ReviewBackend for LiveBackend {
         Ok(updated)
     }
 
+    async fn get_review_file_content(
+        &self,
+        pr_key: &PrKey,
+        file_path: &str,
+    ) -> anyhow::Result<Option<ReviewFileContent>> {
+        let Some(safe_path) = normalize_safe_rel_path(file_path) else {
+            return Ok(None);
+        };
+        let db = self.db.clone();
+        let key = pr_key.clone();
+        let Some(review) = tokio::task::spawn_blocking(move || db.get_pr_review(&key)).await??
+        else {
+            return Ok(None);
+        };
+
+        let candidate_shas = collect_candidate_commit_shas(&review);
+        if candidate_shas.is_empty() {
+            return Ok(None);
+        }
+
+        let settings = self.cached_settings.read().await.clone();
+        let local_repo = resolve_repo_path(&settings, &review.metadata.repository_name);
+
+        if let Some(ref repo_path) = local_repo {
+            for sha in &candidate_shas {
+                if let Ok(lines) = self
+                    .git
+                    .read_file_at_commit(repo_path, sha, &safe_path)
+                    .await
+                {
+                    return Ok(Some(ReviewFileContent {
+                        file_path: safe_path,
+                        commit_sha: sha.clone(),
+                        lines,
+                        source: ReviewFileSource::LocalGitCommit,
+                    }));
+                }
+            }
+        }
+
+        if let Ok(Some(provider)) =
+            create_code_review_provider_for_host(&settings, pr_key.host_type)
+        {
+            let remote_url = match local_repo {
+                Some(ref repo_path) => self.git.get_remote_url(repo_path).await.ok(),
+                None => None,
+            };
+            let pr_ref = pr_lookup_identifier(provider.as_ref(), &review.metadata);
+            let primary_sha = &candidate_shas[0];
+            if let Ok(Some(content)) = provider
+                .get_file_at_commit(&pr_ref, primary_sha, &safe_path, remote_url.as_deref())
+                .await
+            {
+                return Ok(Some(ReviewFileContent {
+                    file_path: safe_path,
+                    commit_sha: primary_sha.clone(),
+                    lines: content.lines().map(ToString::to_string).collect(),
+                    source: ReviewFileSource::RemoteProvider,
+                }));
+            }
+        }
+
+        Ok(None)
+    }
+
     async fn post_comment(
         &self,
         pr_key: &PrKey,
         comment_id: &str,
-        edited_text: Option<String>,
+        edit: Option<CommentPostEdit>,
     ) -> anyhow::Result<PersistedPrReview> {
         let settings = self.cached_settings.read().await.clone();
         let Some(provider) = create_code_review_provider_for_host(&settings, pr_key.host_type)?
@@ -1284,7 +1507,7 @@ impl ReviewBackend for LiveBackend {
             provider.as_ref(),
             pr_key,
             comment_id,
-            edited_text,
+            edit,
         )
         .await?;
 
@@ -2398,7 +2621,10 @@ mod tests {
             &provider,
             &key,
             "critic-2",
-            Some("Edited reply text".into()),
+            Some(CommentPostEdit {
+                text: Some("Edited reply text".into()),
+                location: None,
+            }),
         )
         .await
         .unwrap();
@@ -2413,6 +2639,322 @@ mod tests {
         assert_eq!(calls[1].1.thread_id, Some(777));
         assert!(calls[1].1.edited);
         assert_eq!(calls[1].1.comment, "Edited reply text");
+    }
+
+    #[tokio::test]
+    async fn post_comment_with_provider_location_overrides_and_attribution_rules() {
+        use crate::domain::{ExistingPrCommentThread, ParsedPrUrl, ParsedRemoteUrl};
+
+        struct RecordingProvider {
+            recorded: Arc<tokio::sync::Mutex<Vec<PostPrCommentRequest>>>,
+        }
+
+        #[async_trait]
+        impl CodeReviewProvider for RecordingProvider {
+            fn parse_pr_url(&self, _url: &str) -> Option<ParsedPrUrl> {
+                None
+            }
+            fn parse_remote_url(&self, _remote_url: &str) -> Option<ParsedRemoteUrl> {
+                None
+            }
+            async fn get_pr_details(&self, _: &str, _: Option<&str>) -> anyhow::Result<PrMetadata> {
+                unreachable!()
+            }
+            async fn get_project_prs(&self, _: PrSearchType) -> anyhow::Result<Vec<PrMetadata>> {
+                unreachable!()
+            }
+            async fn get_linked_tickets(&self, _: &str, _: Option<&str>) -> anyhow::Result<Vec<String>> {
+                unreachable!()
+            }
+            async fn get_pr_comment_threads(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> anyhow::Result<Vec<ExistingPrCommentThread>> {
+                unreachable!()
+            }
+            async fn post_pr_comment(
+                &self,
+                _pr_url_or_id: &str,
+                request: &PostPrCommentRequest,
+                _remote_url: Option<&str>,
+            ) -> anyhow::Result<()> {
+                self.recorded.lock().await.push(request.clone());
+                Ok(())
+            }
+        }
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let key = PrKey::new(PrHostType::Azure, "api-core", "99");
+        let mut review = sample_review(key.clone(), "99", "api-core", PrHostType::Azure);
+        review.critiqued_comments = vec![
+            ReviewComment {
+                id: "line-1".into(),
+                comment_type: ReviewCommentType::Line,
+                file: Some("src/lib.rs".into()),
+                line: Some(10),
+                context: Some(1),
+                comment: "Original finding".into(),
+                phase: Some("Core".into()),
+                phase_id: Some("010.md".into()),
+                code_lines: Some(vec![CodeContextLine {
+                    line: 10,
+                    text: "let old = 1;".into(),
+                    is_target: true,
+                }]),
+                posted: false,
+                status: Some(ReviewCommentStatus::Approved),
+                reason: None,
+                thread_id: None,
+                merged_from_indices: None,
+            },
+            ReviewComment {
+                id: "line-2".into(),
+                comment_type: ReviewCommentType::Line,
+                file: Some("src/lib.rs".into()),
+                line: Some(20),
+                context: Some(1),
+                comment: "Move and edit".into(),
+                phase: Some("Core".into()),
+                phase_id: Some("010.md".into()),
+                code_lines: None,
+                posted: false,
+                status: Some(ReviewCommentStatus::Approved),
+                reason: None,
+                thread_id: None,
+                merged_from_indices: None,
+            },
+            ReviewComment {
+                id: "line-3".into(),
+                comment_type: ReviewCommentType::Line,
+                file: Some("src/lib.rs".into()),
+                line: Some(30),
+                context: Some(1),
+                comment: "Detach me".into(),
+                phase: Some("Core".into()),
+                phase_id: Some("010.md".into()),
+                code_lines: Some(vec![CodeContextLine {
+                    line: 30,
+                    text: "fn detach() {}".into(),
+                    is_target: true,
+                }]),
+                posted: false,
+                status: Some(ReviewCommentStatus::Approved),
+                reason: None,
+                thread_id: None,
+                merged_from_indices: None,
+            },
+            ReviewComment {
+                id: "gen-1".into(),
+                comment_type: ReviewCommentType::General,
+                file: None,
+                line: None,
+                context: None,
+                comment: "General note".into(),
+                phase: Some("Core".into()),
+                phase_id: Some("010.md".into()),
+                code_lines: None,
+                posted: false,
+                status: Some(ReviewCommentStatus::Approved),
+                reason: None,
+                thread_id: None,
+                merged_from_indices: None,
+            },
+            ReviewComment {
+                id: "reply-1".into(),
+                comment_type: ReviewCommentType::Line,
+                file: Some("src/lib.rs".into()),
+                line: Some(40),
+                context: Some(1),
+                comment: "Thread reply".into(),
+                phase: Some("Core".into()),
+                phase_id: Some("010.md".into()),
+                code_lines: None,
+                posted: false,
+                status: Some(ReviewCommentStatus::Reply),
+                reason: None,
+                thread_id: Some(55),
+                merged_from_indices: None,
+            },
+        ];
+        db.save_pr_review(&review).unwrap();
+
+        let provider = RecordingProvider {
+            recorded: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        };
+        let git = GitService::new();
+        let settings = AppSettings::default();
+
+        // 1. Moving only the line keeps edited = false ("Generated with...")
+        let moved_ctx = vec![CodeContextLine {
+            line: 14,
+            text: "let moved = \"🚀\";".into(),
+            is_target: true,
+        }];
+        let after_move = post_comment_with_provider(
+            &db,
+            &settings,
+            &git,
+            &provider,
+            &key,
+            "line-1",
+            Some(CommentPostEdit {
+                text: Some("  Original finding  ".into()),
+                location: Some(CommentLocationOverride::MoveLine {
+                    line: 14,
+                    code_lines: Some(moved_ctx.clone()),
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_move.critiqued_comments[0].line, Some(14));
+        assert_eq!(after_move.critiqued_comments[0].file.as_deref(), Some("src/lib.rs"));
+        assert_eq!(after_move.critiqued_comments[0].code_lines.as_ref(), Some(&moved_ctx));
+
+        // 2. Moving line AND editing text sets edited = true ("Assisted by...")
+        post_comment_with_provider(
+            &db,
+            &settings,
+            &git,
+            &provider,
+            &key,
+            "line-2",
+            Some(CommentPostEdit {
+                text: Some("Updated wording".into()),
+                location: Some(CommentLocationOverride::MoveLine {
+                    line: 22,
+                    code_lines: None,
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+
+        // 3. Detaching with unchanged text sends General, clears file/line/line_length, edited = false
+        let after_detach = post_comment_with_provider(
+            &db,
+            &settings,
+            &git,
+            &provider,
+            &key,
+            "line-3",
+            Some(CommentPostEdit {
+                text: Some("Detach me".into()),
+                location: Some(CommentLocationOverride::DetachToGeneral),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            after_detach.critiqued_comments[2].comment_type,
+            ReviewCommentType::General
+        );
+        assert_eq!(after_detach.critiqued_comments[2].file, None);
+        assert_eq!(after_detach.critiqued_comments[2].line, None);
+        assert_eq!(after_detach.critiqued_comments[2].code_lines, None);
+
+        // 4. Reject attaching a General comment to a line (must NOT call provider)
+        assert!(
+            post_comment_with_provider(
+                &db,
+                &settings,
+                &git,
+                &provider,
+                &key,
+                "gen-1",
+                Some(CommentPostEdit {
+                    text: None,
+                    location: Some(CommentLocationOverride::MoveLine {
+                        line: 5,
+                        code_lines: None,
+                    }),
+                }),
+            )
+            .await
+            .is_err()
+        );
+
+        // 5. Reject relocating or detaching a Reply comment (must NOT call provider)
+        assert!(
+            post_comment_with_provider(
+                &db,
+                &settings,
+                &git,
+                &provider,
+                &key,
+                "reply-1",
+                Some(CommentPostEdit {
+                    text: None,
+                    location: Some(CommentLocationOverride::MoveLine {
+                        line: 41,
+                        code_lines: None,
+                    }),
+                }),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            post_comment_with_provider(
+                &db,
+                &settings,
+                &git,
+                &provider,
+                &key,
+                "reply-1",
+                Some(CommentPostEdit {
+                    text: None,
+                    location: Some(CommentLocationOverride::DetachToGeneral),
+                }),
+            )
+            .await
+            .is_err()
+        );
+
+        // 6. Reject line 0
+        assert!(
+            post_comment_with_provider(
+                &db,
+                &settings,
+                &git,
+                &provider,
+                &key,
+                "line-1",
+                Some(CommentPostEdit {
+                    text: None,
+                    location: Some(CommentLocationOverride::MoveLine {
+                        line: 0,
+                        code_lines: None,
+                    }),
+                }),
+            )
+            .await
+            .is_err()
+        );
+
+        let calls = provider.recorded.lock().await;
+        assert_eq!(calls.len(), 3);
+
+        // Call 0: line move only -> edited = false, UTF-16 len = 17 for `let moved = "🚀";`
+        assert_eq!(calls[0].comment_type, ReviewCommentType::Line);
+        assert_eq!(calls[0].file.as_deref(), Some("src/lib.rs"));
+        assert_eq!(calls[0].line, Some(14));
+        assert_eq!(calls[0].line_length, Some(17));
+        assert!(!calls[0].edited);
+
+        // Call 1: line move + text edit -> edited = true
+        assert_eq!(calls[1].comment_type, ReviewCommentType::Line);
+        assert_eq!(calls[1].line, Some(22));
+        assert!(calls[1].edited);
+        assert_eq!(calls[1].comment, "Updated wording");
+
+        // Call 2: detach to general with unchanged text -> General, edited = false
+        assert_eq!(calls[2].comment_type, ReviewCommentType::General);
+        assert_eq!(calls[2].file, None);
+        assert_eq!(calls[2].line, None);
+        assert_eq!(calls[2].line_length, None);
+        assert!(!calls[2].edited);
     }
 
     #[tokio::test]

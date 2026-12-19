@@ -1,9 +1,37 @@
 use serde::{Deserialize, Serialize};
 
+pub const MAX_CONTEXT_LINES: usize = 25;
+
 pub fn utf16_line_len(text: &str) -> usize {
     text.trim_end_matches(&['\r', '\n'][..])
         .encode_utf16()
         .count()
+}
+
+/// Builds 1-based context lines around `target_line` from full file lines.
+/// Returns `None` if `target_line` is 0 or past the end of `all_lines`.
+pub fn build_code_context_from_lines(
+    all_lines: &[String],
+    target_line: usize,
+    context_size: usize,
+) -> Option<Vec<CodeContextLine>> {
+    if all_lines.is_empty() || target_line == 0 || target_line > all_lines.len() {
+        return None;
+    }
+
+    let clamped = context_size.min(MAX_CONTEXT_LINES);
+    let start = target_line.saturating_sub(clamped).max(1);
+    let end = (target_line + clamped).min(all_lines.len());
+
+    let mut result = Vec::with_capacity(end - start + 1);
+    for ln in start..=end {
+        result.push(CodeContextLine {
+            line: ln,
+            text: all_lines[ln - 1].clone(),
+            is_target: ln == target_line,
+        });
+    }
+    Some(result)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +85,21 @@ pub struct ReviewComment {
 }
 
 impl ReviewComment {
+    /// Returns `true` if this comment may change its line number within the same file
+    /// or be detached into a general PR comment.
+    ///
+    /// General comments cannot be attached to a line, and thread replies remain bound
+    /// to their existing remote thread.
+    pub fn can_edit_location(&self) -> bool {
+        self.comment_type == ReviewCommentType::Line
+            && self.status != Some(ReviewCommentStatus::Reply)
+            && self.thread_id.is_none()
+            && self
+                .file
+                .as_deref()
+                .is_some_and(|f| !f.trim().is_empty())
+    }
+
     /// Computes UTF-16 length of the target line from persisted `code_lines`.
     pub fn target_line_length(&self) -> Option<usize> {
         if self.comment_type != ReviewCommentType::Line {
@@ -98,6 +141,39 @@ pub struct ExistingPrCommentThread {
     pub file: Option<String>,
     pub line_range: Option<ExistingPrCommentLineRange>,
     pub comments: Vec<ExistingPrThreadComment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommentLocationOverride {
+    /// Move a line comment to a new line within its existing file.
+    /// Deliberately omits `file` so changing a comment's file is unrepresentable.
+    MoveLine {
+        line: usize,
+        code_lines: Option<Vec<CodeContextLine>>,
+    },
+    /// Detach a line comment into a general PR comment.
+    DetachToGeneral,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommentPostEdit {
+    pub text: Option<String>,
+    pub location: Option<CommentLocationOverride>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewFileSource {
+    LocalGitCommit,
+    RemoteProvider,
+    Mock,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewFileContent {
+    pub file_path: String,
+    pub commit_sha: String,
+    pub lines: Vec<String>,
+    pub source: ReviewFileSource,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,5 +228,70 @@ mod tests {
             merged_from_indices: None,
         };
         assert_eq!(comment.target_line_length(), Some(24));
+    }
+
+    #[test]
+    fn can_edit_location_enforces_line_non_reply_with_file() {
+        let base = ReviewComment {
+            id: "c1".to_string(),
+            comment_type: ReviewCommentType::Line,
+            file: Some("src/main.rs".to_string()),
+            line: Some(10),
+            context: Some(2),
+            comment: "Check this".to_string(),
+            phase: Some("Core".to_string()),
+            phase_id: Some("010.md".to_string()),
+            code_lines: None,
+            posted: false,
+            status: Some(ReviewCommentStatus::Approved),
+            reason: None,
+            thread_id: None,
+            merged_from_indices: None,
+        };
+        assert!(base.can_edit_location());
+
+        let mut general = base.clone();
+        general.comment_type = ReviewCommentType::General;
+        general.file = None;
+        general.line = None;
+        assert!(!general.can_edit_location());
+
+        let mut reply_status = base.clone();
+        reply_status.status = Some(ReviewCommentStatus::Reply);
+        assert!(!reply_status.can_edit_location());
+
+        let mut with_thread = base.clone();
+        with_thread.thread_id = Some(42);
+        assert!(!with_thread.can_edit_location());
+
+        let mut no_file = base.clone();
+        no_file.file = Some("   ".to_string());
+        assert!(!no_file.can_edit_location());
+
+        let mut missing_file = base;
+        missing_file.file = None;
+        assert!(!missing_file.can_edit_location());
+    }
+
+    #[test]
+    fn build_code_context_from_lines_clamps_and_highlights_target() {
+        let lines: Vec<String> = (1..=60).map(|i| format!("line {i}")).collect();
+
+        let ctx = build_code_context_from_lines(&lines, 1, 2).unwrap();
+        assert_eq!(ctx.len(), 3);
+        assert_eq!(ctx[0].line, 1);
+        assert!(ctx[0].is_target);
+        assert!(!ctx[1].is_target);
+        assert_eq!(ctx[2].line, 3);
+
+        let clamped = build_code_context_from_lines(&lines, 30, 100).unwrap();
+        assert_eq!(clamped.first().unwrap().line, 5);
+        assert_eq!(clamped.last().unwrap().line, 55);
+        assert_eq!(clamped.iter().filter(|l| l.is_target).count(), 1);
+        assert!(clamped.iter().any(|l| l.line == 30 && l.is_target));
+
+        assert!(build_code_context_from_lines(&lines, 0, 2).is_none());
+        assert!(build_code_context_from_lines(&lines, 61, 2).is_none());
+        assert!(build_code_context_from_lines(&[], 1, 2).is_none());
     }
 }

@@ -9,14 +9,15 @@ use tokio::sync::{RwLock, broadcast, watch};
 
 use crate::backend::{BackendEvent, ConnectorKind, ReviewBackend, WorkerPoolStatus};
 use crate::domain::{
-    AppSettings, CodeContextLine, CopilotAuthInfo, CopilotAuthSource, CopilotAuthStatus,
-    CopilotModelInfo, CopilotUsage, GitHubLoginState, PersistedPrReview, PhaseMode, PhaseProgress,
-    PhaseRunStatus, PhaseUsage, PrDiffFile, PrDiffStatus, PrErrorInfo, PrHostType, PrKey,
-    PrListItem, PrMetadata, PrReviewerSettingsConfig, PrTab, ReviewComment, ReviewCommentStatus,
-    ReviewCommentType, ReviewJobConfig, ReviewPersona, ReviewPhase, ReviewProgressSnapshot,
-    SecretUpdates, UsageTelemetrySummary, WorktreeCheckResult, WorktreeCleanResult, can_hide_pr,
-    is_review_stale, is_visible_in_tab, parse_any_pr_url, resolve_billing_multiplier,
-    system_cpu_count,
+    AppSettings, CodeContextLine, CommentLocationOverride, CommentPostEdit, CopilotAuthInfo,
+    CopilotAuthSource, CopilotAuthStatus, CopilotModelInfo, CopilotUsage, GitHubLoginState,
+    PersistedPrReview, PhaseMode, PhaseProgress, PhaseRunStatus, PhaseUsage, PrDiffFile,
+    PrDiffStatus, PrErrorInfo, PrHostType, PrKey, PrListItem, PrMetadata, PrReviewerSettingsConfig,
+    PrTab, ReviewComment, ReviewCommentStatus, ReviewCommentType, ReviewFileContent,
+    ReviewFileSource, ReviewJobConfig, ReviewPersona, ReviewPhase, ReviewProgressSnapshot,
+    SecretUpdates, UsageTelemetrySummary, WorktreeCheckResult, WorktreeCleanResult,
+    build_code_context_from_lines, can_hide_pr, is_review_stale, is_visible_in_tab,
+    parse_any_pr_url, resolve_billing_multiplier, system_cpu_count,
 };
 use crate::infrastructure::runtime::runtime;
 use crate::infrastructure::updater::{
@@ -466,13 +467,44 @@ impl ReviewBackend for MockBackend {
         Ok(updated)
     }
 
+    async fn get_review_file_content(
+        &self,
+        pr_key: &PrKey,
+        file_path: &str,
+    ) -> anyhow::Result<Option<ReviewFileContent>> {
+        let guard = self.state.read().await;
+        let Some(rec) = guard
+            .prs
+            .iter()
+            .find(|r| PrKey::from_metadata(&r.metadata) == *pr_key)
+        else {
+            return Ok(None);
+        };
+        let Some(review) = rec.review.as_ref() else {
+            return Ok(None);
+        };
+        let normalized = file_path.trim().replace('\\', "/");
+        let lines = build_mock_file_lines(&normalized, review);
+        Ok(lines.map(|lines| ReviewFileContent {
+            file_path: normalized,
+            commit_sha: review.commit_sha.clone(),
+            lines,
+            source: ReviewFileSource::Mock,
+        }))
+    }
+
     async fn post_comment(
         &self,
         pr_key: &PrKey,
         comment_id: &str,
-        edited_text: Option<String>,
+        edit: Option<CommentPostEdit>,
     ) -> anyhow::Result<PersistedPrReview> {
         tokio::time::sleep(Duration::from_millis(250)).await;
+
+        let (edited_text, location_override) = match edit {
+            Some(e) => (e.text, e.location),
+            None => (None, None),
+        };
 
         let updated = {
             let mut guard = self.state.write().await;
@@ -486,6 +518,75 @@ impl ReviewBackend for MockBackend {
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("No persisted review found"))?;
 
+            let original_comment = review
+                .critiqued_comments
+                .iter()
+                .chain(review.raw_comments.iter())
+                .find(|c| c.id == comment_id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("Comment '{comment_id}' not found in review."))?;
+
+            if let Some(ref loc) = location_override {
+                if !original_comment.can_edit_location() {
+                    if original_comment.comment_type == ReviewCommentType::General {
+                        anyhow::bail!("General comments cannot be attached to a file or line.");
+                    }
+                    if original_comment.status == Some(ReviewCommentStatus::Reply)
+                        || original_comment.thread_id.is_some()
+                    {
+                        anyhow::bail!("Thread replies cannot change line number or be detached.");
+                    }
+                    anyhow::bail!("This comment cannot change its line location.");
+                }
+                if let CommentLocationOverride::MoveLine { line, .. } = loc
+                    && *line == 0
+                {
+                    anyhow::bail!("Line number must be greater than zero.");
+                }
+            }
+
+            let trimmed_edit = match edited_text {
+                Some(text) => {
+                    let trimmed = text.trim().to_string();
+                    if trimmed.is_empty() {
+                        anyhow::bail!("Comment text cannot be empty.");
+                    }
+                    (trimmed != original_comment.comment.trim()).then_some(trimmed)
+                }
+                None => None,
+            };
+
+            let resolved_location = match location_override {
+                None => None,
+                Some(CommentLocationOverride::DetachToGeneral) => {
+                    Some(CommentLocationOverride::DetachToGeneral)
+                }
+                Some(CommentLocationOverride::MoveLine { line, code_lines }) => {
+                    let file_path = original_comment.file.as_deref().unwrap_or_default();
+                    let ctx_size = original_comment.context.unwrap_or(3);
+                    let effective_code_lines = code_lines
+                        .and_then(|lines| {
+                            lines.iter().any(|cl| cl.line == line).then(|| {
+                                lines
+                                    .into_iter()
+                                    .map(|mut cl| {
+                                        cl.is_target = cl.line == line;
+                                        cl
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .or_else(|| {
+                            build_mock_file_lines(file_path, review)
+                                .and_then(|all| build_code_context_from_lines(&all, line, ctx_size))
+                        });
+                    Some(CommentLocationOverride::MoveLine {
+                        line,
+                        code_lines: effective_code_lines,
+                    })
+                }
+            };
+
             let mut target_sig: Option<(String, Option<String>, Option<usize>)> = None;
             for c in review
                 .critiqued_comments
@@ -494,10 +595,11 @@ impl ReviewBackend for MockBackend {
             {
                 if c.id == comment_id {
                     target_sig = Some((c.comment.clone(), c.file.clone(), c.line));
-                    if let Some(ref text) = edited_text {
-                        c.comment = text.clone();
-                    }
-                    c.posted = true;
+                    apply_mock_posted_mutation(
+                        c,
+                        trimmed_edit.as_deref(),
+                        resolved_location.as_ref(),
+                    );
                 }
             }
 
@@ -507,15 +609,12 @@ impl ReviewBackend for MockBackend {
                     .iter_mut()
                     .chain(review.raw_comments.iter_mut())
                 {
-                    if !c.posted
-                        && c.comment == orig_text
-                        && c.file == file
-                        && c.line == line
-                    {
-                        if let Some(ref text) = edited_text {
-                            c.comment = text.clone();
-                        }
-                        c.posted = true;
+                    if !c.posted && c.comment == orig_text && c.file == file && c.line == line {
+                        apply_mock_posted_mutation(
+                            c,
+                            trimmed_edit.as_deref(),
+                            resolved_location.as_ref(),
+                        );
                     }
                 }
             }
@@ -1257,6 +1356,132 @@ async fn run_mock_pipeline(
     let _ = tx.send(BackendEvent::ReviewResultUpdated(key));
     let _ = tx.send(BackendEvent::PrListChanged);
     let _ = tx.send(BackendEvent::WorkerPoolChanged(worker_status));
+}
+
+fn apply_mock_posted_mutation(
+    c: &mut ReviewComment,
+    edited_text: Option<&str>,
+    location_override: Option<&CommentLocationOverride>,
+) {
+    if let Some(text) = edited_text {
+        c.comment = text.to_string();
+    }
+    match location_override {
+        Some(CommentLocationOverride::MoveLine { line, code_lines }) => {
+            c.line = Some(*line);
+            c.code_lines = code_lines.clone();
+        }
+        Some(CommentLocationOverride::DetachToGeneral) => {
+            c.comment_type = ReviewCommentType::General;
+            c.file = None;
+            c.line = None;
+            c.context = None;
+            c.code_lines = None;
+        }
+        None => {}
+    }
+    c.posted = true;
+}
+
+fn build_mock_file_lines(file_path: &str, review: &PersistedPrReview) -> Option<Vec<String>> {
+    let mut lines: Vec<String> = match file_path {
+        "src/db/pool_manager.rs" => (1..=132)
+            .map(|ln| match ln {
+                1 => "use std::path::Path;".to_string(),
+                2 => "use std::sync::Arc;".to_string(),
+                3 => "use tokio::sync::Semaphore;".to_string(),
+                4 => String::new(),
+                5 => "pub struct SqliteConn {".to_string(),
+                6 => "    path: String,".to_string(),
+                7 => "}".to_string(),
+                8 => String::new(),
+                9 => "impl SqliteConn {".to_string(),
+                10 => "    pub fn open(path: &Path) -> Result<Self, String> {".to_string(),
+                11 => "        Ok(Self { path: path.display().to_string() })".to_string(),
+                12 => "    }".to_string(),
+                13 => "    pub fn exec(&self, _sql: &str) -> Result<(), String> { Ok(()) }".to_string(),
+                14 => "}".to_string(),
+                15 => "let conn = open()?;".to_string(),
+                83 => "// Open and configure a pooled SQLite connection.".to_string(),
+                84 => "// Ensure WAL mode and timeouts are applied per connection.".to_string(),
+                85 => "pub fn open_connection(path: &Path) -> Result<SqliteConn> {".to_string(),
+                86 => "    let conn = SqliteConn::open(path)?;".to_string(),
+                87 => "    conn.exec(\"PRAGMA busy_timeout = 5000;\")?;".to_string(),
+                88 => "    conn.exec(\"PRAGMA journal_mode = WAL;\")?;".to_string(),
+                89 => "    Ok(conn)".to_string(),
+                90 => "}".to_string(),
+                108 => "pub struct PoolManager {".to_string(),
+                109 => "    permits: Arc<Semaphore>,".to_string(),
+                110 => "pub fn new_pool(max_readers: usize) -> Self {".to_string(),
+                111 => "    let permits = Arc::new(Semaphore::new(max_readers));".to_string(),
+                112 => "    Self { permits }".to_string(),
+                113 => "}".to_string(),
+                132 => "// End of src/db/pool_manager.rs".to_string(),
+                _ if ln % 10 == 0 => format!("// pool_manager section marker line {ln}"),
+                _ if ln % 7 == 0 => format!("    let _metric_{ln} = conn_state_snapshot({ln});"),
+                _ => format!("    // pooled connection helper line {ln}"),
+            })
+            .collect(),
+        "src/api/middleware/rate_limit_v2.rs" => (1..=64)
+            .map(|ln| match ln {
+                1 => "use std::sync::Arc;".to_string(),
+                2 => "use tokio::sync::Mutex;".to_string(),
+                30 => "let mut buckets = self.inner.lock().await;".to_string(),
+                31 => "self.telemetry.record_hit(&key).await;".to_string(),
+                32 => "buckets.check(key)".to_string(),
+                64 => "// End of src/api/middleware/rate_limit_v2.rs".to_string(),
+                _ if ln % 10 == 0 => format!("// rate_limit_v2 checkpoint line {ln}"),
+                _ => format!("    // rate limit middleware line {ln}"),
+            })
+            .collect(),
+        "src/auth/token_refresh.rs" => (1..=80)
+            .map(|ln| match ln {
+                1 => "use chrono::Utc;".to_string(),
+                2 => "use anyhow::Result;".to_string(),
+                42 => "pub async fn refresh_if_expired(&self) -> Result<Token> {".to_string(),
+                43 => "    let current = self.store.load()?;".to_string(),
+                44 => "    if current.needs_refresh(Utc::now()) {".to_string(),
+                45 => "        return self.request_new_token(&current).await;".to_string(),
+                46 => "    }".to_string(),
+                47 => "    Ok(current)".to_string(),
+                48 => "}".to_string(),
+                80 => "// End of src/auth/token_refresh.rs".to_string(),
+                _ if ln % 10 == 0 => format!("// token_refresh checkpoint line {ln}"),
+                _ => format!("    // oauth token helper line {ln}"),
+            })
+            .collect(),
+        "src/jwt/validator.rs" => (1..=80)
+            .map(|ln| match ln {
+                1 => "pub struct Claims { pub aud: Vec<String> }".to_string(),
+                53 => "pub fn check_audience(claims: &Claims, expected: &str) -> bool {".to_string(),
+                54 => "    claims.aud.iter().any(|a| a.starts_with(expected))".to_string(),
+                55 => "}".to_string(),
+                80 => "// End of src/jwt/validator.rs".to_string(),
+                _ if ln % 10 == 0 => format!("// jwt validator checkpoint line {ln}"),
+                _ => format!("    // claim validation helper line {ln}"),
+            })
+            .collect(),
+        _ => return None,
+    };
+
+    // Ensure any persisted snippet line for this file matches verbatim.
+    for comment in review
+        .critiqued_comments
+        .iter()
+        .chain(review.raw_comments.iter())
+    {
+        if comment.file.as_deref() == Some(file_path)
+            && let Some(ref code_lines) = comment.code_lines
+        {
+            for cl in code_lines {
+                if cl.line > 0 && cl.line <= lines.len() {
+                    lines[cl.line - 1] = cl.text.clone();
+                }
+            }
+        }
+    }
+
+    Some(lines)
 }
 
 fn compute_worker_status(state: &MockState) -> WorkerPoolStatus {
@@ -2254,7 +2479,14 @@ mod tests {
             .unwrap();
 
         let res = backend
-            .post_comment(&pr131.key, "critic-1", Some("Edited text".into()))
+            .post_comment(
+                &pr131.key,
+                "critic-1",
+                Some(CommentPostEdit {
+                    text: Some("Edited text".into()),
+                    location: None,
+                }),
+            )
             .await
             .unwrap();
         let c1 = res
@@ -2270,6 +2502,132 @@ mod tests {
             .await
             .unwrap();
         assert!(res2.dismissed_ids.contains("critic-2"));
+    }
+
+    #[tokio::test]
+    async fn mock_file_content_line_move_detach_and_restrictions() {
+        let backend = MockBackend::new();
+        let pr131 = backend
+            .list_prs(PrTab::Reviewed)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.metadata.id == "131")
+            .unwrap();
+
+        let file = backend
+            .get_review_file_content(&pr131.key, "src/db/pool_manager.rs")
+            .await
+            .unwrap()
+            .expect("mock file should exist");
+        assert_eq!(file.source, ReviewFileSource::Mock);
+        assert!(file.lines.len() >= 113);
+        assert_eq!(
+            file.lines[87],
+            "    conn.exec(\"PRAGMA journal_mode = WAL;\")?;"
+        );
+
+        // Move critic-1 line within the same file
+        let moved = backend
+            .post_comment(
+                &pr131.key,
+                "critic-1",
+                Some(CommentPostEdit {
+                    text: None,
+                    location: Some(CommentLocationOverride::MoveLine {
+                        line: 86,
+                        code_lines: None,
+                    }),
+                }),
+            )
+            .await
+            .unwrap();
+        let c1 = moved
+            .critiqued_comments
+            .iter()
+            .find(|c| c.id == "critic-1")
+            .unwrap();
+        assert!(c1.posted);
+        assert_eq!(c1.file.as_deref(), Some("src/db/pool_manager.rs"));
+        assert_eq!(c1.line, Some(86));
+        assert!(c1
+            .code_lines
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|cl| cl.line == 86 && cl.is_target));
+
+        // Detach critic-2 to general
+        let detached = backend
+            .post_comment(
+                &pr131.key,
+                "critic-2",
+                Some(CommentPostEdit {
+                    text: None,
+                    location: Some(CommentLocationOverride::DetachToGeneral),
+                }),
+            )
+            .await
+            .unwrap();
+        let c2 = detached
+            .critiqued_comments
+            .iter()
+            .find(|c| c.id == "critic-2")
+            .unwrap();
+        assert!(c2.posted);
+        assert_eq!(c2.comment_type, ReviewCommentType::General);
+        assert_eq!(c2.file, None);
+        assert_eq!(c2.line, None);
+        assert_eq!(c2.code_lines, None);
+
+        // General comment (critic-3) cannot be attached to a line
+        assert!(
+            backend
+                .post_comment(
+                    &pr131.key,
+                    "critic-3",
+                    Some(CommentPostEdit {
+                        text: None,
+                        location: Some(CommentLocationOverride::MoveLine {
+                            line: 10,
+                            code_lines: None,
+                        }),
+                    }),
+                )
+                .await
+                .is_err()
+        );
+
+        // Reply comment (critic-4) cannot move line or detach
+        assert!(
+            backend
+                .post_comment(
+                    &pr131.key,
+                    "critic-4",
+                    Some(CommentPostEdit {
+                        text: None,
+                        location: Some(CommentLocationOverride::MoveLine {
+                            line: 32,
+                            code_lines: None,
+                        }),
+                    }),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            backend
+                .post_comment(
+                    &pr131.key,
+                    "critic-4",
+                    Some(CommentPostEdit {
+                        text: None,
+                        location: Some(CommentLocationOverride::DetachToGeneral),
+                    }),
+                )
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

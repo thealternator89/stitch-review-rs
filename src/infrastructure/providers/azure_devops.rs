@@ -9,6 +9,7 @@ use crate::domain::{
     ReviewCommentType, TicketData,
 };
 use crate::infrastructure::constants::format_pr_comment_with_attribution;
+use crate::infrastructure::git::{normalize_safe_rel_path, validate_commit_ref};
 use crate::infrastructure::providers::{
     CodeReviewProvider, IssueTrackerProvider, build_http_client, percent_decode,
 };
@@ -512,6 +513,55 @@ impl CodeReviewProvider for AzureDevOpsClient {
             anyhow::bail!("Azure DevOps post_pr_comment failed (HTTP {status}): {detail}");
         }
         Ok(())
+    }
+
+    async fn get_file_at_commit(
+        &self,
+        pr_url_or_id: &str,
+        commit_sha: &str,
+        file_path: &str,
+        remote_url: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        let sha = validate_commit_ref(commit_sha)?;
+        let Some(safe_path) = normalize_safe_rel_path(file_path) else {
+            return Ok(None);
+        };
+        let (org_url, project, _pr_id) = self.resolve_target(pr_url_or_id, remote_url)?;
+        let details = self.get_pr_details(pr_url_or_id, remote_url).await?;
+        let repo_id = details.repository_id.unwrap_or(details.repository_name);
+        let proj_prefix = if project.is_empty() {
+            String::new()
+        } else {
+            format!("/{}", urlencoding_segment(&project))
+        };
+        let url = format!(
+            "{org_url}{proj_prefix}/_apis/git/repositories/{}/items",
+            urlencoding_segment(&repo_id)
+        );
+        let item_path = format!("/{safe_path}");
+        let resp = self
+            .http
+            .get(&url)
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .header(reqwest::header::ACCEPT, "text/plain")
+            .query(&[
+                ("path", item_path.as_str()),
+                ("versionDescriptor.version", sha.as_str()),
+                ("versionDescriptor.versionType", "commit"),
+                ("api-version", AZURE_API_VERSION),
+            ])
+            .send()
+            .await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let detail = format_azure_error_body(&body);
+            anyhow::bail!("Azure DevOps get_file_at_commit failed (HTTP {status}): {detail}");
+        }
+        Ok(Some(resp.text().await?))
     }
 }
 

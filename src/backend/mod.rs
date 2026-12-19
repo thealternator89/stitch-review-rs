@@ -8,10 +8,10 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 
 use crate::domain::{
-    AppSettings, CopilotAuthStatus, CopilotModelInfo, GitHubLoginState, PersistedPrReview,
-    PrErrorInfo, PrKey, PrListItem, PrMetadata, PrTab, ReviewJobConfig, ReviewPhase,
-    ReviewProgressSnapshot, SecretUpdates, UsageTelemetrySummary, WorktreeCheckResult,
-    WorktreeCleanResult,
+    AppSettings, CommentPostEdit, CopilotAuthStatus, CopilotModelInfo, GitHubLoginState,
+    PersistedPrReview, PrErrorInfo, PrKey, PrListItem, PrMetadata, PrTab, ReviewFileContent,
+    ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot, SecretUpdates, UsageTelemetrySummary,
+    WorktreeCheckResult, WorktreeCleanResult,
 };
 use crate::infrastructure::updater::{UpdateReleaseInfo, UpdateSnapshot};
 
@@ -76,11 +76,16 @@ pub trait ReviewBackend: Send + Sync {
         pr_key: &PrKey,
         finished: bool,
     ) -> anyhow::Result<PersistedPrReview>;
+    async fn get_review_file_content(
+        &self,
+        pr_key: &PrKey,
+        file_path: &str,
+    ) -> anyhow::Result<Option<ReviewFileContent>>;
     async fn post_comment(
         &self,
         pr_key: &PrKey,
         comment_id: &str,
-        edited_text: Option<String>,
+        edit: Option<CommentPostEdit>,
     ) -> anyhow::Result<PersistedPrReview>;
     async fn set_comment_dismissed(
         &self,
