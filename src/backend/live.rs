@@ -10,14 +10,15 @@ use tokio::sync::{RwLock, Semaphore, broadcast, watch};
 use crate::backend::{BackendEvent, ConnectorKind, ReviewBackend, WorkerPoolStatus};
 use crate::domain::{
     AppSettings, CommentLocationOverride, CommentPostEdit, CopilotAuthStatus, CopilotModelInfo,
-    GitHubLoginState, PersistedPrReview, PhaseProgress, PhaseRunStatus, PostPrCommentRequest,
-    PrKey, PrListItem, PrMetadata, PrReviewState, PrSearchType, PrTab, ReviewComment,
-    ReviewCommentStatus, ReviewCommentType, ReviewFileContent, ReviewFileSource, ReviewJobConfig,
-    ReviewPhase, ReviewProgressSnapshot, SecretUpdates, UsageTelemetrySummary, WorktreeCheckResult,
-    WorktreeCleanResult, build_code_context_from_lines, can_hide_pr, default_parallelism,
-    is_phase_model_missing, is_review_stale, is_visible_in_tab, lookup_remembered_author_persona,
-    max_parallelism_limit, parse_any_pr_url, pr_author_key, resolve_effective_parallelism,
-    system_cpu_count, utf16_line_len,
+    GitCloneProtocol, GitHubLoginState, PersistedPrReview, PhaseProgress, PhaseRunStatus,
+    PostPrCommentRequest, PrKey, PrListItem, PrMetadata, PrReviewState, PrSearchType, PrTab,
+    RepoLocationStatus, ReviewComment, ReviewCommentStatus, ReviewCommentType, ReviewFileContent,
+    ReviewFileSource, ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot, SecretUpdates,
+    UsageTelemetrySummary, WorktreeCheckResult, WorktreeCleanResult,
+    build_code_context_from_lines, can_hide_pr, default_parallelism, is_phase_model_missing,
+    is_review_stale, is_visible_in_tab, lookup_remembered_author_persona, max_parallelism_limit,
+    parse_any_pr_url, pr_author_key, resolve_effective_parallelism, system_cpu_count,
+    utf16_line_len,
 };
 use crate::engine::pipeline::{PipelineExecutor, pr_lookup_identifier};
 use crate::engine::scheduler::{ReviewJobExecutor, ReviewQueueScheduler, SchedulerOverlay};
@@ -414,11 +415,14 @@ impl LiveBackend {
         .max(1);
 
         for pr in eligible {
-            let repo_path = settings
-                .git_worktree_base_dir
-                .is_some()
-                .then(|| resolve_repo_path(&settings, &pr.repository_name))
-                .flatten();
+            let repo_path = if settings.git_worktree_base_dir.is_some() {
+                match self.git.inspect_repo_location(&settings, &pr).await {
+                    RepoLocationStatus::Found(path) => Some(path),
+                    _ => None,
+                }
+            } else {
+                None
+            };
 
             if let Some(repo_path) = repo_path
                 && !auto_phase_ids.is_empty()
@@ -1605,6 +1609,52 @@ impl ReviewBackend for LiveBackend {
         *self.cached_settings.write().await = saved.clone();
         self.emit(BackendEvent::SettingsChanged(saved));
         Ok(())
+    }
+
+    async fn inspect_repo_location(&self, pr: &PrMetadata) -> anyhow::Result<RepoLocationStatus> {
+        let settings = self.cached_settings.read().await.clone();
+        Ok(self.git.inspect_repo_location(&settings, pr).await)
+    }
+
+    async fn clone_repo(
+        &self,
+        pr: &PrMetadata,
+        protocol: GitCloneProtocol,
+    ) -> anyhow::Result<PathBuf> {
+        let settings = self.cached_settings.read().await.clone();
+        match self.git.inspect_repo_location(&settings, pr).await {
+            RepoLocationStatus::Found(path) => {
+                self.remember_repo_path(&pr.repository_name, path.clone())
+                    .await?;
+                Ok(path)
+            }
+            RepoLocationStatus::NeedsClone(plan) => {
+                let dir_name = plan
+                    .target_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| anyhow::anyhow!("Invalid target clone directory."))?;
+                let cloned = self
+                    .git
+                    .clone_repository(&plan.base_dir, plan.url_for(protocol), dir_name)
+                    .await?;
+                self.remember_repo_path(&pr.repository_name, cloned.clone())
+                    .await?;
+                Ok(cloned)
+            }
+            RepoLocationStatus::NameConflict(conflict) => {
+                anyhow::bail!(
+                    "Cannot auto-clone because '{}' already exists and conflicts with this repository.",
+                    conflict.existing_path.display()
+                )
+            }
+            RepoLocationStatus::NoBaseDir => {
+                anyhow::bail!("Default Repos Root Folder is not configured.")
+            }
+            RepoLocationStatus::CloneUnavailable { reason } => {
+                anyhow::bail!("{reason}")
+            }
+        }
     }
 
     async fn remember_author_persona(
@@ -3717,6 +3767,73 @@ mod tests {
         assert_eq!(backend.tab_counts().await.unwrap()[&PrTab::Reviewed], 1);
         let all_unfinished = backend.list_prs(PrTab::All).await.unwrap();
         assert!(!all_unfinished[0].is_finished);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_review_skips_conflicting_repo_in_base_dir() {
+        let dir = temp_dir("auto_review_conflict");
+        let base_dir = dir.join("repos");
+        let conflict_dir = base_dir.join("widget");
+        std::fs::create_dir_all(&conflict_dir).unwrap();
+        // Make conflict_dir a non-git folder so it triggers NameConflict(NotAGitRepo)
+
+        let store = Arc::new(SettingsStore::with_backend(
+            dir.join("settings.json"),
+            "stitch-review-test",
+            Arc::new(MemorySecretBackend::new()),
+        ));
+        let settings = AppSettings {
+            auto_review_enabled: true,
+            git_worktree_base_dir: Some(dir.join("wt")),
+            default_repos_dir: Some(base_dir),
+            ..Default::default()
+        };
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let phases_dir = dir.join("pr-reviewer");
+        std::fs::create_dir_all(phases_dir.join("phases")).unwrap();
+        std::fs::write(
+            phases_dir.join("phases/010-check.md"),
+            "---\ntitle: Check\n---\nCheck things.\n",
+        )
+        .unwrap();
+
+        let backend = LiveBackend::with_components(store, db, phases_dir).unwrap();
+        backend
+            .save_settings(settings, SecretUpdates::default())
+            .await
+            .unwrap();
+
+        let pr_initial = PrMetadata {
+            id: "1".into(),
+            title: "Initial".into(),
+            repository_name: "other".into(),
+            host_type: PrHostType::GitHub,
+            url: Some("https://github.com/acme/other/pull/1".into()),
+            ..Default::default()
+        };
+        let pr_conflict = PrMetadata {
+            id: "2".into(),
+            title: "Conflicting repo".into(),
+            repository_name: "widget".into(),
+            host_type: PrHostType::GitHub,
+            url: Some("https://github.com/acme/widget/pull/2".into()),
+            ..Default::default()
+        };
+
+        // First call initializes assigned tracker; second call evaluates pr_conflict as newly assigned
+        backend
+            .process_assigned_prs_for_auto_review(std::slice::from_ref(&pr_initial), &HashMap::new())
+            .await;
+        backend
+            .process_assigned_prs_for_auto_review(&[pr_initial, pr_conflict], &HashMap::new())
+            .await;
+
+        let overlay = backend.scheduler.snapshot_overlays().await;
+        assert!(overlay.active.is_empty());
+        assert!(overlay.pending.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

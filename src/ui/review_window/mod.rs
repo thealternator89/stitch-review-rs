@@ -12,24 +12,26 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render,
+    App, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render,
     Styled as _, Subscription, Window, div, px,
 };
 
 use crate::backend::{BackendEvent, ReviewBackend};
 use crate::domain::{
-    CommentPostEdit, CopilotUsage, PersistedPrReview, PrErrorInfo, PrKey, PrReviewState,
-    ReviewComment, ReviewCommentStatus, ReviewJobConfig, ThemeMode, default_parallelism,
-    lookup_remembered_author_persona, pr_author_key, resolve_effective_parallelism,
-    system_cpu_count,
+    CommentPostEdit, CopilotUsage, PersistedPrReview, PrErrorInfo, PrKey, PrMetadata,
+    PrReviewState, RepoLocationStatus, ReviewComment, ReviewCommentStatus, ReviewJobConfig,
+    ThemeMode, default_parallelism, lookup_remembered_author_persona, pr_author_key,
+    resolve_effective_parallelism, system_cpu_count,
 };
-use crate::infrastructure::git::resolve_repo_path;
 use crate::infrastructure::runtime::spawn_tokio;
 use crate::ui::components::comment_card::{
     CommentCardCallbacks, render_changed_files_panel, render_comment_card,
     render_rejected_comments_section,
 };
-use crate::ui::components::dialogs::{open_dirty_repo_dialog, open_edit_comment_dialog};
+use crate::ui::components::dialogs::{
+    open_auto_clone_dialog, open_dirty_repo_dialog, open_edit_comment_dialog,
+    open_repo_name_conflict_dialog,
+};
 use crate::ui::components::titlebar_button_slot;
 use crate::ui::theme::{
     apply_theme_mode, color_amber, color_amber_surface, color_blue, color_blue_surface, color_red,
@@ -60,6 +62,7 @@ pub struct ReviewResultsWindow {
     rereview_error: Option<PrErrorInfo>,
     setting_finished: bool,
     load_gen: u64,
+    rereview_gen: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -107,6 +110,7 @@ impl ReviewResultsWindow {
             rereview_error: None,
             setting_finished: false,
             load_gen: 0,
+            rereview_gen: 0,
             _subscriptions: vec![appearance_sub, activation_sub],
         };
         view.reload_review(window, cx);
@@ -250,19 +254,78 @@ impl ReviewResultsWindow {
             .detach();
     }
 
+    fn enqueue_rereview_with_path(
+        backend: Arc<dyn ReviewBackend>,
+        pr: PrMetadata,
+        repo_path: std::path::PathBuf,
+        settings: &crate::domain::AppSettings,
+        phases: &[crate::domain::ReviewPhase],
+        models: &[crate::domain::CopilotModelInfo],
+        cx: &mut App,
+    ) {
+        if settings.git_worktree_base_dir.is_none() {
+            WindowManager::open_configure_in_popup_manual(pr, true, cx);
+            return;
+        }
+        let enabled_phase_ids: Vec<String> = phases
+            .iter()
+            .filter(|p| {
+                p.mode.runs_in_manual()
+                    && p.template_error.is_none()
+                    && !crate::domain::is_phase_model_missing(p, models, false)
+            })
+            .map(|p| p.id.clone())
+            .collect();
+        if enabled_phase_ids.is_empty() {
+            WindowManager::open_configure_in_popup_manual(pr, true, cx);
+            return;
+        }
+
+        let cpu = system_cpu_count();
+        let g = settings
+            .global_parallelism
+            .unwrap_or_else(|| default_parallelism(cpu))
+            .max(1);
+        let p = resolve_effective_parallelism(
+            settings.per_pr_parallelism,
+            settings.max_parallelism,
+            cpu,
+        )
+        .min(g)
+        .max(1);
+        let config = ReviewJobConfig {
+            repo_path,
+            enabled_phase_ids,
+            model_override: settings.copilot_model.clone(),
+            persona_name: lookup_remembered_author_persona(settings, &pr_author_key(&pr)),
+            per_pr_parallelism: p,
+            critic_enabled: settings.pr_reviewer.critic_enabled,
+            custom_instructions: String::new(),
+            is_auto: false,
+        };
+        let backend_enqueue = backend;
+        crate::infrastructure::runtime::runtime().spawn(async move {
+            let _ = backend_enqueue.enqueue_review(pr, config).await;
+        });
+    }
+
     fn trigger_rereview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ref rev) = self.review else {
             return;
         };
         self.rereview_error = None;
+        self.rereview_gen = self.rereview_gen.wrapping_add(1);
+        let req_gen = self.rereview_gen;
         cx.notify();
         let pr = rev.metadata.clone();
+        let pr_check = pr.clone();
         let backend = self.backend.clone();
-        let backend_enqueue = self.backend.clone();
+        let entity = cx.entity().clone();
         window
             .spawn(cx, async move |cx| {
-                let (settings, phases, models) = spawn_tokio(async move {
+                let (repo_status, settings, phases, models) = spawn_tokio(async move {
                     tokio::join!(
+                        backend.inspect_repo_location(&pr_check),
                         backend.get_settings(),
                         backend.load_phases(),
                         backend.list_models(),
@@ -270,53 +333,91 @@ impl ReviewResultsWindow {
                 })
                 .await;
 
-                if let (Ok(settings), Ok(phases), Ok(models)) = (settings, phases, models)
-                    && let Some(repo_path) = resolve_repo_path(&settings, &pr.repository_name)
-                {
-                    let enabled_phase_ids: Vec<String> = phases
-                        .into_iter()
-                        .filter(|p| {
-                            p.mode.runs_in_manual()
-                                && p.template_error.is_none()
-                                && !crate::domain::is_phase_model_missing(p, &models, false)
-                        })
-                        .map(|p| p.id)
-                        .collect();
-                    if !enabled_phase_ids.is_empty() {
-                        let cpu = system_cpu_count();
-                        let g = settings
-                            .global_parallelism
-                            .unwrap_or_else(|| default_parallelism(cpu))
-                            .max(1);
-                        let p = resolve_effective_parallelism(
-                            settings.per_pr_parallelism,
-                            settings.max_parallelism,
-                            cpu,
-                        )
-                        .min(g)
-                        .max(1);
-                        let config = ReviewJobConfig {
-                            repo_path,
-                            enabled_phase_ids,
-                            model_override: settings.copilot_model.clone(),
-                            persona_name: lookup_remembered_author_persona(
-                                &settings,
-                                &pr_author_key(&pr),
-                            ),
-                            per_pr_parallelism: p,
-                            critic_enabled: settings.pr_reviewer.critic_enabled,
-                            custom_instructions: String::new(),
-                            is_auto: false,
-                        };
-                        let _ =
-                            spawn_tokio(async move { backend_enqueue.enqueue_review(pr, config).await })
-                                .await;
+                let _ = cx.update(|window, cx| {
+                    let (Ok(settings), Ok(phases), Ok(models)) = (settings, phases, models) else {
+                        WindowManager::open_configure_in_popup_manual(pr, true, cx);
+                        return;
+                    };
+
+                    let valid_gen = entity.read(cx).rereview_gen == req_gen;
+                    if !valid_gen {
                         return;
                     }
-                }
 
-                let _ = cx.update(|_, cx| {
-                    WindowManager::open_configure_in_popup(pr, true, cx);
+                    match repo_status {
+                        Ok(RepoLocationStatus::Found(repo_path)) => {
+                            let backend_for_enqueue = entity.read(cx).backend.clone();
+                            Self::enqueue_rereview_with_path(
+                                backend_for_enqueue,
+                                pr,
+                                repo_path,
+                                &settings,
+                                &phases,
+                                &models,
+                                cx,
+                            );
+                        }
+                        Ok(RepoLocationStatus::NeedsClone(plan)) => {
+                            if window.has_active_dialog(cx) {
+                                return;
+                            }
+                            let backend_for_dialog = entity.read(cx).backend.clone();
+                            let backend_for_enqueue = backend_for_dialog.clone();
+                            let pr_cloned = pr.clone();
+                            let pr_manual = pr.clone();
+                            open_auto_clone_dialog(
+                                pr,
+                                plan,
+                                backend_for_dialog,
+                                Some("Select Manually"),
+                                Rc::new(move |cloned_path, _window, cx| {
+                                    Self::enqueue_rereview_with_path(
+                                        backend_for_enqueue.clone(),
+                                        pr_cloned.clone(),
+                                        cloned_path,
+                                        &settings,
+                                        &phases,
+                                        &models,
+                                        cx,
+                                    );
+                                }),
+                                Some(Rc::new(move |_window, cx| {
+                                    WindowManager::open_configure_in_popup_manual(
+                                        pr_manual.clone(),
+                                        true,
+                                        cx,
+                                    );
+                                })),
+                                window,
+                                cx,
+                            );
+                        }
+                        Ok(RepoLocationStatus::NameConflict(conflict)) => {
+                            if window.has_active_dialog(cx) {
+                                return;
+                            }
+                            let pr_manual = pr.clone();
+                            open_repo_name_conflict_dialog(
+                                pr,
+                                conflict,
+                                Some("Select Manually"),
+                                Some(Rc::new(move |_window, cx| {
+                                    WindowManager::open_configure_in_popup_manual(
+                                        pr_manual.clone(),
+                                        true,
+                                        cx,
+                                    );
+                                })),
+                                window,
+                                cx,
+                            );
+                        }
+                        Ok(RepoLocationStatus::NoBaseDir)
+                        | Ok(RepoLocationStatus::CloneUnavailable { .. })
+                        | Err(_) => {
+                            WindowManager::open_configure_in_popup_manual(pr, true, cx);
+                        }
+                    }
                 });
             })
             .detach();

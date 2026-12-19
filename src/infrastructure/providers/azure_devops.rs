@@ -825,7 +825,9 @@ pub fn parse_azure_remote_url(remote_url: &str) -> Option<ParsedRemoteUrl> {
         .map(percent_decode)
         .collect();
 
-    if host == "ssh.dev.azure.com" && segments.len() >= 4 && segments[0].eq_ignore_ascii_case("v3")
+    if (host == "ssh.dev.azure.com" || host == "vs-ssh.visualstudio.com")
+        && segments.len() >= 4
+        && segments[0].eq_ignore_ascii_case("v3")
     {
         return Some(ParsedRemoteUrl {
             org: segments[1].clone(),
@@ -839,6 +841,15 @@ pub fn parse_azure_remote_url(remote_url: &str) -> Option<ParsedRemoteUrl> {
             org: segments[0].clone(),
             project: segments[1].clone(),
             repo_name: segments[3].trim_end_matches(".git").to_string(),
+        });
+    }
+
+    if host == "dev.azure.com" && segments.len() == 3 && segments[1].eq_ignore_ascii_case("_git") {
+        let repo = segments[2].trim_end_matches(".git").to_string();
+        return Some(ParsedRemoteUrl {
+            org: segments[0].clone(),
+            project: repo.clone(),
+            repo_name: repo,
         });
     }
 
@@ -1028,7 +1039,35 @@ fn strip_refs_heads(r: &str) -> String {
         .to_string()
 }
 
-fn urlencoding_segment(seg: &str) -> String {
+pub fn parse_azure_org_setting(org: &str) -> Option<(String, Option<String>)> {
+    let trimmed = org.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let parsed = Url::parse(trimmed).ok()?;
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        if let Some(org_name) = host.strip_suffix(".visualstudio.com") {
+            let org_clean = org_name.trim();
+            if org_clean.is_empty() {
+                return None;
+            }
+            return Some((org_clean.to_string(), Some(host)));
+        }
+        if host == "dev.azure.com" {
+            let first = parsed
+                .path_segments()?
+                .filter(|s| !s.is_empty())
+                .map(percent_decode)
+                .next()?;
+            return Some((first, None));
+        }
+        return None;
+    }
+    Some((trimmed.to_string(), None))
+}
+
+pub(crate) fn urlencoding_segment(seg: &str) -> String {
     url::form_urlencoded::byte_serialize(seg.as_bytes())
         .collect::<String>()
         .replace('+', "%20")

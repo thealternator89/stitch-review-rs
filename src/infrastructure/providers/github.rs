@@ -497,19 +497,24 @@ pub fn parse_github_pr_url(url: &str) -> Option<ParsedPrUrl> {
 
 pub fn parse_github_remote_url(remote_url: &str) -> Option<ParsedRemoteUrl> {
     let trimmed = remote_url.trim();
-    if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
-        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
-        if parts.len() >= 2 {
-            return Some(ParsedRemoteUrl {
-                org: parts[0].to_string(),
-                project: String::new(),
-                repo_name: parts[1].trim_end_matches(".git").to_string(),
-            });
+    if let Some(after_git) = trimmed.strip_prefix("git@")
+        && let Some((host, rest)) = after_git.split_once(':')
+    {
+        let host_lower = host.to_ascii_lowercase();
+        if host_lower == "github.com" || host_lower.ends_with(".github.com") {
+            let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+            if parts.len() >= 2 {
+                return Some(ParsedRemoteUrl {
+                    org: parts[0].to_string(),
+                    project: String::new(),
+                    repo_name: parts[1].trim_end_matches(".git").to_string(),
+                });
+            }
         }
     }
     let parsed = Url::parse(trimmed).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
-    if host != "github.com" {
+    if host != "github.com" && !host.ends_with(".github.com") {
         return None;
     }
     let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();

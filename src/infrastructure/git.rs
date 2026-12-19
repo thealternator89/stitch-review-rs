@@ -5,10 +5,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::domain::{
-    AppSettings, CodeContextLine, PrDiffFile, PrDiffStatus, WorktreeCheckResult,
-    WorktreeCleanResult, build_code_context_from_lines, lookup_remembered_repo_path,
-    utf16_line_len,
+    AppSettings, CodeContextLine, GitCloneProtocol, PrDiffFile, PrDiffStatus, PrHostType,
+    PrMetadata, RepoAutoClonePlan, RepoConflictReason, RepoLocationStatus, RepoNameConflict,
+    WorktreeCheckResult, WorktreeCleanResult, build_code_context_from_lines,
+    lookup_remembered_repo_path, utf16_line_len,
 };
+use crate::infrastructure::providers::azure_devops::{
+    parse_azure_org_setting, parse_azure_pr_url, parse_azure_remote_url, urlencoding_segment,
+};
+use crate::infrastructure::providers::github::{parse_github_pr_url, parse_github_remote_url};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -61,6 +66,7 @@ pub struct VerifiedRepoPath {
 pub struct GitService {
     active_worktrees: Arc<Mutex<HashSet<PathBuf>>>,
     repo_locks: Arc<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
+    clone_locks: Arc<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
     fetch_seq: Arc<AtomicU64>,
 }
 
@@ -76,6 +82,15 @@ impl GitService {
     fn repo_lock(&self, repo_root: &Path) -> Arc<tokio::sync::Mutex<()>> {
         let key = Self::canonical_or_raw(repo_root);
         let mut guard = self.repo_locks.lock().expect("repo_locks mutex poisoned");
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn clone_lock(&self, base_dir: &Path, target_dir_name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = Self::canonical_or_raw(base_dir).join(target_dir_name.to_ascii_lowercase());
+        let mut guard = self.clone_locks.lock().expect("clone_locks mutex poisoned");
         guard
             .entry(key)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -572,6 +587,562 @@ impl GitService {
 
         Ok(result)
     }
+
+    /// Inspects whether the PR's repository is remembered, present and valid in
+    /// `default_repos_dir`, absent and eligible for auto-cloning, or collides with
+    /// an existing entry in `default_repos_dir`.
+    pub async fn inspect_repo_location(
+        &self,
+        settings: &AppSettings,
+        pr: &PrMetadata,
+    ) -> RepoLocationStatus {
+        if let Some(remembered) = lookup_remembered_repo_path(settings, &pr.repository_name) {
+            return RepoLocationStatus::Found(remembered);
+        }
+
+        let Some(base_dir) = settings.default_repos_dir.as_deref() else {
+            return RepoLocationStatus::NoBaseDir;
+        };
+        if !base_dir.is_dir() {
+            return RepoLocationStatus::NoBaseDir;
+        }
+
+        let Some(target_dir_name) = safe_repo_dir_name(&pr.repository_name) else {
+            return RepoLocationStatus::CloneUnavailable {
+                reason: "Repository name is missing or not a valid folder name.".to_string(),
+            };
+        };
+
+        let expected = resolve_expected_repo(pr, settings);
+
+        if let Some(existing_path) = find_matching_base_dir_entry(base_dir, &target_dir_name) {
+            if !existing_path.is_dir() {
+                return RepoLocationStatus::NameConflict(RepoNameConflict {
+                    base_dir: base_dir.to_path_buf(),
+                    existing_path,
+                    target_dir_name,
+                    reason: RepoConflictReason::NotADirectory,
+                });
+            }
+
+            let is_git_root = if self.check_git_repo(&existing_path).await.unwrap_or(false) {
+                self.get_repo_root(&existing_path)
+                    .await
+                    .map(|root| {
+                        Self::canonical_or_raw(&root) == Self::canonical_or_raw(&existing_path)
+                    })
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if !is_git_root {
+                return RepoLocationStatus::NameConflict(RepoNameConflict {
+                    base_dir: base_dir.to_path_buf(),
+                    existing_path,
+                    target_dir_name,
+                    reason: RepoConflictReason::NotAGitRepo,
+                });
+            }
+
+            let origin_url = self
+                .get_remote_url(&existing_path)
+                .await
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if origin_url.is_empty() {
+                return RepoLocationStatus::NameConflict(RepoNameConflict {
+                    base_dir: base_dir.to_path_buf(),
+                    existing_path,
+                    target_dir_name,
+                    reason: RepoConflictReason::NoOriginRemote,
+                });
+            }
+
+            if let Some(ref exp) = expected {
+                if remote_url_matches_identity(&origin_url, exp) {
+                    return RepoLocationStatus::Found(existing_path);
+                }
+                return RepoLocationStatus::NameConflict(RepoNameConflict {
+                    base_dir: base_dir.to_path_buf(),
+                    existing_path,
+                    target_dir_name,
+                    reason: RepoConflictReason::DifferentRemote {
+                        existing_remote_url: sanitize_remote_url_for_display(&origin_url),
+                        expected_repo: exp.display_name(),
+                    },
+                });
+            }
+
+            let matches_name = match pr.host_type {
+                PrHostType::GitHub => parse_github_remote_url(&origin_url)
+                    .is_some_and(|p| p.repo_name.eq_ignore_ascii_case(&target_dir_name)),
+                PrHostType::Azure => parse_azure_remote_url(&origin_url)
+                    .is_some_and(|p| p.repo_name.eq_ignore_ascii_case(&target_dir_name)),
+            };
+            if matches_name {
+                return RepoLocationStatus::Found(existing_path);
+            }
+            return RepoLocationStatus::NameConflict(RepoNameConflict {
+                base_dir: base_dir.to_path_buf(),
+                existing_path,
+                target_dir_name,
+                reason: RepoConflictReason::DifferentRemote {
+                    existing_remote_url: sanitize_remote_url_for_display(&origin_url),
+                    expected_repo: pr.repository_name.clone(),
+                },
+            });
+        }
+
+        let Some(exp) = expected else {
+            return RepoLocationStatus::CloneUnavailable {
+                reason: "Could not determine clone URL for this repository.".to_string(),
+            };
+        };
+
+        let (https_url, ssh_url) = build_clone_urls(&exp);
+        let preferred_protocol = detect_preferred_clone_protocol(base_dir, pr.host_type);
+        RepoLocationStatus::NeedsClone(RepoAutoClonePlan {
+            base_dir: base_dir.to_path_buf(),
+            target_dir: base_dir.join(&target_dir_name),
+            repo_display_name: exp.display_name(),
+            https_url,
+            ssh_url,
+            preferred_protocol,
+        })
+    }
+
+    /// Clones `clone_url` into `<base_dir>/<target_dir_name>` non-interactively,
+    /// refusing to overwrite or collide with any existing entry.
+    pub async fn clone_repository(
+        &self,
+        base_dir: &Path,
+        clone_url: &str,
+        target_dir_name: &str,
+    ) -> anyhow::Result<PathBuf> {
+        if !base_dir.is_dir() {
+            anyhow::bail!(
+                "Base repository directory does not exist: {}",
+                base_dir.display()
+            );
+        }
+        let trimmed_dir = target_dir_name.trim();
+        let safe_name = safe_repo_dir_name(trimmed_dir)
+            .filter(|name| name == trimmed_dir)
+            .ok_or_else(|| anyhow::anyhow!("Invalid target folder name '{target_dir_name}'."))?;
+        let trimmed_url = clone_url.trim();
+        if trimmed_url.is_empty() || trimmed_url.starts_with('-') {
+            anyhow::bail!("Invalid Git clone URL.");
+        }
+
+        let lock = self.clone_lock(base_dir, &safe_name);
+        let _guard = lock.lock().await;
+
+        if let Some(existing) = find_matching_base_dir_entry(base_dir, &safe_name) {
+            anyhow::bail!(
+                "Cannot clone into '{}': a file or folder already exists at that path.",
+                existing.display()
+            );
+        }
+
+        let output = git_command(base_dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["clone", "--", trimmed_url, &safe_name])
+            .output()
+            .await?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            let code = output
+                .status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_string());
+            anyhow::bail!("git clone failed (exit {code}): {detail}");
+        }
+
+        Ok(base_dir.join(&safe_name))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedRepoIdentity {
+    pub host_type: PrHostType,
+    pub host: String,
+    pub org: String,
+    pub project: String,
+    pub repo_name: String,
+    pub vs_default_collection: bool,
+}
+
+impl ExpectedRepoIdentity {
+    pub fn display_name(&self) -> String {
+        match self.host_type {
+            PrHostType::GitHub => format!("{}/{}", self.org, self.repo_name),
+            PrHostType::Azure => format!("{}/{}/{}", self.org, self.project, self.repo_name),
+        }
+    }
+}
+
+/// Extracts a safe direct subdirectory name from a repository name (e.g. `owner/repo` -> `repo`).
+pub fn safe_repo_dir_name(repo_name: &str) -> Option<String> {
+    let normalized = repo_name.trim().replace('\\', "/");
+    let leaf = normalized
+        .rsplit('/')
+        .find(|s| !s.trim().is_empty())?
+        .trim();
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        return None;
+    }
+    if leaf
+        .chars()
+        .any(|c| c == '\0' || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return None;
+    }
+    Some(leaf.to_string())
+}
+
+pub fn resolve_expected_repo(
+    pr: &PrMetadata,
+    settings: &AppSettings,
+) -> Option<ExpectedRepoIdentity> {
+    if let Some(raw_url) = pr.url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(parsed_url) = url::Url::parse(raw_url)
+    {
+        let host = parsed_url
+            .host_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if let Some(gh) = parse_github_pr_url(raw_url) {
+            return Some(ExpectedRepoIdentity {
+                host_type: PrHostType::GitHub,
+                host: if host.is_empty() {
+                    "github.com".to_string()
+                } else {
+                    host
+                },
+                org: gh.org,
+                project: String::new(),
+                repo_name: gh.repo_name,
+                vs_default_collection: false,
+            });
+        }
+        if let Some(az) = parse_azure_pr_url(raw_url) {
+            let vs_default_collection = host.ends_with(".visualstudio.com")
+                && parsed_url
+                    .path_segments()
+                    .and_then(|mut s| s.next())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("DefaultCollection"));
+            return Some(ExpectedRepoIdentity {
+                host_type: PrHostType::Azure,
+                host: if host.is_empty() {
+                    "dev.azure.com".to_string()
+                } else {
+                    host
+                },
+                org: az.org,
+                project: az.project,
+                repo_name: az.repo_name,
+                vs_default_collection,
+            });
+        }
+    }
+
+    match pr.host_type {
+        PrHostType::GitHub => {
+            if let Some(repo_id) = pr.repository_id.as_deref() {
+                let parts: Vec<&str> = repo_id
+                    .trim()
+                    .split('/')
+                    .filter(|s| !s.trim().is_empty())
+                    .collect();
+                if parts.len() == 2
+                    && let Some(repo) = safe_repo_dir_name(parts[1])
+                {
+                    return Some(ExpectedRepoIdentity {
+                        host_type: PrHostType::GitHub,
+                        host: "github.com".to_string(),
+                        org: parts[0].trim().to_string(),
+                        project: String::new(),
+                        repo_name: repo,
+                        vs_default_collection: false,
+                    });
+                }
+            }
+            let repo_parts: Vec<&str> = pr
+                .repository_name
+                .trim()
+                .split('/')
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            if repo_parts.len() == 2
+                && let Some(repo) = safe_repo_dir_name(repo_parts[1])
+            {
+                return Some(ExpectedRepoIdentity {
+                    host_type: PrHostType::GitHub,
+                    host: "github.com".to_string(),
+                    org: repo_parts[0].trim().to_string(),
+                    project: String::new(),
+                    repo_name: repo,
+                    vs_default_collection: false,
+                });
+            }
+            let owner = settings.connectors.github.owner.trim();
+            let repo = safe_repo_dir_name(&pr.repository_name)?;
+            if owner.is_empty() {
+                return None;
+            }
+            Some(ExpectedRepoIdentity {
+                host_type: PrHostType::GitHub,
+                host: "github.com".to_string(),
+                org: owner.to_string(),
+                project: String::new(),
+                repo_name: repo,
+                vs_default_collection: false,
+            })
+        }
+        PrHostType::Azure => {
+            let (org, vs_host) = parse_azure_org_setting(&settings.connectors.azure_dev_ops.org)?;
+            let project = settings.connectors.azure_dev_ops.project.trim();
+            let repo = safe_repo_dir_name(&pr.repository_name)?;
+            if org.is_empty() || project.is_empty() {
+                return None;
+            }
+            Some(ExpectedRepoIdentity {
+                host_type: PrHostType::Azure,
+                host: vs_host.unwrap_or_else(|| "dev.azure.com".to_string()),
+                org,
+                project: project.to_string(),
+                repo_name: repo,
+                vs_default_collection: false,
+            })
+        }
+    }
+}
+
+pub fn build_clone_urls(identity: &ExpectedRepoIdentity) -> (String, String) {
+    match identity.host_type {
+        PrHostType::GitHub => {
+            let host = if identity.host.is_empty() {
+                "github.com"
+            } else {
+                identity.host.as_str()
+            };
+            let https = format!("https://{host}/{}/{}.git", identity.org, identity.repo_name);
+            let ssh = format!("git@{host}:{}/{}.git", identity.org, identity.repo_name);
+            (https, ssh)
+        }
+        PrHostType::Azure => {
+            let enc_project = urlencoding_segment(&identity.project);
+            let enc_repo = urlencoding_segment(&identity.repo_name);
+            if identity.host.ends_with(".visualstudio.com") {
+                let dc = if identity.vs_default_collection {
+                    "DefaultCollection/"
+                } else {
+                    ""
+                };
+                let https = format!(
+                    "https://{}/{dc}{enc_project}/_git/{enc_repo}",
+                    identity.host
+                );
+                let ssh = format!(
+                    "{}@vs-ssh.visualstudio.com:v3/{}/{enc_project}/{enc_repo}",
+                    identity.org, identity.org
+                );
+                (https, ssh)
+            } else {
+                let enc_org = urlencoding_segment(&identity.org);
+                let https = format!("https://dev.azure.com/{enc_org}/{enc_project}/_git/{enc_repo}");
+                let ssh = format!(
+                    "git@ssh.dev.azure.com:v3/{enc_org}/{enc_project}/{enc_repo}"
+                );
+                (https, ssh)
+            }
+        }
+    }
+}
+
+pub fn remote_url_matches_identity(remote_url: &str, expected: &ExpectedRepoIdentity) -> bool {
+    let trimmed = remote_url.trim();
+    match expected.host_type {
+        PrHostType::GitHub => {
+            let Some(parsed) = parse_github_remote_url(trimmed) else {
+                return false;
+            };
+            if !expected.host.eq_ignore_ascii_case("github.com") {
+                let remote_host = extract_remote_host(trimmed);
+                if !remote_host
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(&expected.host))
+                {
+                    return false;
+                }
+            }
+            parsed.org.eq_ignore_ascii_case(&expected.org)
+                && parsed.repo_name.eq_ignore_ascii_case(&expected.repo_name)
+        }
+        PrHostType::Azure => {
+            let Some(parsed) = parse_azure_remote_url(trimmed) else {
+                return false;
+            };
+            let project_ok =
+                expected.project.is_empty() || parsed.project.eq_ignore_ascii_case(&expected.project);
+            parsed.org.eq_ignore_ascii_case(&expected.org)
+                && project_ok
+                && parsed.repo_name.eq_ignore_ascii_case(&expected.repo_name)
+        }
+    }
+}
+
+fn extract_remote_host(remote_url: &str) -> Option<String> {
+    let trimmed = remote_url.trim();
+    if let Some(after_at) = trimmed.strip_prefix("git@")
+        && let Some((host, _)) = after_at.split_once(':')
+    {
+        return Some(host.to_ascii_lowercase());
+    }
+    url::Url::parse(trimmed)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+}
+
+pub fn sanitize_remote_url_for_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = url::Url::parse(trimmed)
+        && matches!(parsed.scheme(), "http" | "https")
+    {
+        let had_password = parsed.password().is_some();
+        let _ = parsed.set_password(None);
+        if had_password || !parsed.username().is_empty() {
+            let _ = parsed.set_username("");
+        }
+        return parsed.to_string();
+    }
+    trimmed.to_string()
+}
+
+pub fn read_origin_url_from_git_config(repo_dir: &Path) -> Option<String> {
+    let config_path = repo_dir.join(".git").join("config");
+    let content = std::fs::read_to_string(config_path).ok()?;
+    let mut in_origin = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_origin = line.eq_ignore_ascii_case("[remote \"origin\"]");
+            continue;
+        }
+        if in_origin
+            && let Some((key, val)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("url")
+        {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn classify_remote_protocol(remote_url: &str) -> Option<GitCloneProtocol> {
+    let trimmed = remote_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ssh://") {
+        return Some(GitCloneProtocol::Ssh);
+    }
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        return Some(GitCloneProtocol::Https);
+    }
+    if !trimmed.contains("://")
+        && let Some((_, rest)) = trimmed.split_once('@')
+        && rest.contains(':')
+    {
+        return Some(GitCloneProtocol::Ssh);
+    }
+    None
+}
+
+pub fn detect_preferred_clone_protocol(base_dir: &Path, host_type: PrHostType) -> GitCloneProtocol {
+    let Ok(entries) = std::fs::read_dir(base_dir) else {
+        return GitCloneProtocol::Https;
+    };
+
+    let mut same_host_https = 0usize;
+    let mut same_host_ssh = 0usize;
+    let mut all_https = 0usize;
+    let mut all_ssh = 0usize;
+
+    for entry in entries.flatten().take(50) {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(origin) = read_origin_url_from_git_config(&path) else {
+            continue;
+        };
+        let Some(proto) = classify_remote_protocol(&origin) else {
+            continue;
+        };
+        let matches_host = match host_type {
+            PrHostType::GitHub => parse_github_remote_url(&origin).is_some(),
+            PrHostType::Azure => parse_azure_remote_url(&origin).is_some(),
+        };
+        match proto {
+            GitCloneProtocol::Https => {
+                all_https += 1;
+                if matches_host {
+                    same_host_https += 1;
+                }
+            }
+            GitCloneProtocol::Ssh => {
+                all_ssh += 1;
+                if matches_host {
+                    same_host_ssh += 1;
+                }
+            }
+        }
+    }
+
+    if same_host_https + same_host_ssh > 0 {
+        if same_host_ssh > same_host_https {
+            GitCloneProtocol::Ssh
+        } else {
+            GitCloneProtocol::Https
+        }
+    } else if all_ssh > all_https {
+        GitCloneProtocol::Ssh
+    } else {
+        GitCloneProtocol::Https
+    }
+}
+
+fn find_matching_base_dir_entry(base_dir: &Path, target_dir_name: &str) -> Option<PathBuf> {
+    let mut ci_match: Option<PathBuf> = None;
+    if let Ok(entries) = std::fs::read_dir(base_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == target_dir_name {
+                return Some(entry.path());
+            }
+            if ci_match.is_none() && name.eq_ignore_ascii_case(target_dir_name) {
+                ci_match = Some(entry.path());
+            }
+        }
+    }
+    if ci_match.is_some() {
+        return ci_match;
+    }
+    let direct = base_dir.join(target_dir_name);
+    direct.symlink_metadata().is_ok().then_some(direct)
 }
 
 fn infer_parent_repo_from_worktree(worktree_dir: &Path) -> Option<PathBuf> {
@@ -1380,6 +1951,294 @@ X\tsrc/other.txt
         assert_eq!(diffs[0].path, "pr77_only.txt");
 
         git.remove_worktree(&clone_dir, &wt).await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_expected_repo_and_build_clone_urls_cover_github_and_azure() {
+        let mut settings = AppSettings::default();
+        settings.connectors.azure_dev_ops.org = "https://dev.azure.com/MyOrg".into();
+        settings.connectors.azure_dev_ops.project = "My Project".into();
+        settings.connectors.github.owner = "fallback-owner".into();
+
+        // GitHub PR URL
+        let gh_pr = PrMetadata {
+            host_type: PrHostType::GitHub,
+            repository_name: "widget".into(),
+            url: Some("https://github.com/acme/widget/pull/12".into()),
+            ..Default::default()
+        };
+        let gh_id = resolve_expected_repo(&gh_pr, &settings).unwrap();
+        let (gh_https, gh_ssh) = build_clone_urls(&gh_id);
+        assert_eq!(gh_https, "https://github.com/acme/widget.git");
+        assert_eq!(gh_ssh, "git@github.com:acme/widget.git");
+
+        // Azure DevOps dev.azure.com with spaces
+        let az_pr = PrMetadata {
+            host_type: PrHostType::Azure,
+            repository_name: "my repo".into(),
+            url: Some(
+                "https://dev.azure.com/MyOrg/My%20Project/_git/my%20repo/pullrequest/5".into(),
+            ),
+            ..Default::default()
+        };
+        let az_id = resolve_expected_repo(&az_pr, &settings).unwrap();
+        let (az_https, az_ssh) = build_clone_urls(&az_id);
+        assert_eq!(
+            az_https,
+            "https://dev.azure.com/MyOrg/My%20Project/_git/my%20repo"
+        );
+        assert_eq!(
+            az_ssh,
+            "git@ssh.dev.azure.com:v3/MyOrg/My%20Project/my%20repo"
+        );
+
+        // Azure DevOps visualstudio.com with DefaultCollection
+        let vs_pr = PrMetadata {
+            host_type: PrHostType::Azure,
+            repository_name: "api-core".into(),
+            url: Some(
+                "https://myorg.visualstudio.com/DefaultCollection/myproj/_git/api-core/pullrequest/9".into(),
+            ),
+            ..Default::default()
+        };
+        let vs_id = resolve_expected_repo(&vs_pr, &settings).unwrap();
+        let (vs_https, vs_ssh) = build_clone_urls(&vs_id);
+        assert_eq!(
+            vs_https,
+            "https://myorg.visualstudio.com/DefaultCollection/myproj/_git/api-core"
+        );
+        assert_eq!(vs_ssh, "myorg@vs-ssh.visualstudio.com:v3/myorg/myproj/api-core");
+
+        // Fallback from settings when url is absent
+        let az_no_url = PrMetadata {
+            host_type: PrHostType::Azure,
+            repository_name: "service-a".into(),
+            ..Default::default()
+        };
+        let az_fallback = resolve_expected_repo(&az_no_url, &settings).unwrap();
+        assert_eq!(az_fallback.org, "MyOrg");
+        assert_eq!(az_fallback.project, "My Project");
+        assert_eq!(az_fallback.repo_name, "service-a");
+    }
+
+    #[test]
+    fn remote_url_matching_and_sanitization_work() {
+        let gh_id = ExpectedRepoIdentity {
+            host_type: PrHostType::GitHub,
+            host: "github.com".into(),
+            org: "acme".into(),
+            project: String::new(),
+            repo_name: "widget".into(),
+            vs_default_collection: false,
+        };
+        assert!(remote_url_matches_identity(
+            "https://github.com/Acme/Widget.git",
+            &gh_id
+        ));
+        assert!(remote_url_matches_identity(
+            "git@github.com:acme/widget.git",
+            &gh_id
+        ));
+        assert!(!remote_url_matches_identity(
+            "https://github.com/other/widget.git",
+            &gh_id
+        ));
+
+        let az_id = ExpectedRepoIdentity {
+            host_type: PrHostType::Azure,
+            host: "dev.azure.com".into(),
+            org: "myorg".into(),
+            project: "myproj".into(),
+            repo_name: "api-core".into(),
+            vs_default_collection: false,
+        };
+        assert!(remote_url_matches_identity(
+            "git@ssh.dev.azure.com:v3/myorg/myproj/api-core",
+            &az_id
+        ));
+        assert!(remote_url_matches_identity(
+            "https://myorg.visualstudio.com/DefaultCollection/myproj/_git/api-core",
+            &az_id
+        ));
+        assert!(!remote_url_matches_identity(
+            "https://dev.azure.com/myorg/otherproj/_git/api-core",
+            &az_id
+        ));
+
+        assert_eq!(
+            sanitize_remote_url_for_display("https://user:secret-pat@dev.azure.com/org/proj/_git/repo"),
+            "https://dev.azure.com/org/proj/_git/repo"
+        );
+        assert_eq!(
+            sanitize_remote_url_for_display("git@github.com:acme/widget.git"),
+            "git@github.com:acme/widget.git"
+        );
+    }
+
+    #[test]
+    fn detect_preferred_clone_protocol_prefers_same_host_majority_else_all_else_https() {
+        let root = temp_dir("proto-detect");
+
+        // Empty -> HTTPS
+        assert_eq!(
+            detect_preferred_clone_protocol(&root, PrHostType::GitHub),
+            GitCloneProtocol::Https
+        );
+
+        // 2 Azure SSH repos, 1 GitHub HTTPS repo
+        for (name, url) in [
+            ("az1", "git@ssh.dev.azure.com:v3/org/proj/r1"),
+            ("az2", "git@ssh.dev.azure.com:v3/org/proj/r2"),
+            ("gh1", "https://github.com/acme/r3.git"),
+        ] {
+            let git_dir = root.join(name).join(".git");
+            std::fs::create_dir_all(&git_dir).unwrap();
+            std::fs::write(
+                git_dir.join("config"),
+                format!("[remote \"origin\"]\n\turl = {url}\n"),
+            )
+            .unwrap();
+        }
+
+        // For Azure, same-host majority is SSH; for GitHub, same-host majority is HTTPS
+        assert_eq!(
+            detect_preferred_clone_protocol(&root, PrHostType::Azure),
+            GitCloneProtocol::Ssh
+        );
+        assert_eq!(
+            detect_preferred_clone_protocol(&root, PrHostType::GitHub),
+            GitCloneProtocol::Https
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn inspect_repo_location_and_clone_repository_handle_all_cases() {
+        let root = temp_dir("inspect-clone");
+        let base_dir = root.join("base");
+        std::fs::create_dir_all(&base_dir).unwrap();
+
+        let git = GitService::new();
+        let gh_pr = PrMetadata {
+            id: "42".into(),
+            repository_name: "widget".into(),
+            host_type: PrHostType::GitHub,
+            url: Some("https://github.com/acme/widget/pull/42".into()),
+            ..Default::default()
+        };
+
+        // 1. NoBaseDir when default_repos_dir is None
+        let no_base_settings = AppSettings::default();
+        assert_eq!(
+            git.inspect_repo_location(&no_base_settings, &gh_pr).await,
+            RepoLocationStatus::NoBaseDir
+        );
+
+        let settings = AppSettings {
+            default_repos_dir: Some(base_dir.clone()),
+            ..Default::default()
+        };
+
+        // 2. Absent -> NeedsClone
+        match git.inspect_repo_location(&settings, &gh_pr).await {
+            RepoLocationStatus::NeedsClone(plan) => {
+                assert_eq!(plan.target_dir, base_dir.join("widget"));
+                assert_eq!(plan.https_url, "https://github.com/acme/widget.git");
+                assert_eq!(plan.ssh_url, "git@github.com:acme/widget.git");
+            }
+            other => panic!("expected NeedsClone, got {other:?}"),
+        }
+
+        // 3. Regular file collision -> NotADirectory
+        std::fs::write(base_dir.join("widget"), "not a dir").unwrap();
+        match git.inspect_repo_location(&settings, &gh_pr).await {
+            RepoLocationStatus::NameConflict(c) => {
+                assert_eq!(c.reason, RepoConflictReason::NotADirectory);
+            }
+            other => panic!("expected NotADirectory conflict, got {other:?}"),
+        }
+        std::fs::remove_file(base_dir.join("widget")).unwrap();
+
+        // 4. Non-git directory collision -> NotAGitRepo
+        std::fs::create_dir_all(base_dir.join("widget")).unwrap();
+        match git.inspect_repo_location(&settings, &gh_pr).await {
+            RepoLocationStatus::NameConflict(c) => {
+                assert_eq!(c.reason, RepoConflictReason::NotAGitRepo);
+            }
+            other => panic!("expected NotAGitRepo conflict, got {other:?}"),
+        }
+
+        // 5. Git repo with no origin -> NoOriginRemote
+        run_git_sync(&base_dir.join("widget"), &["init"]);
+        match git.inspect_repo_location(&settings, &gh_pr).await {
+            RepoLocationStatus::NameConflict(c) => {
+                assert_eq!(c.reason, RepoConflictReason::NoOriginRemote);
+            }
+            other => panic!("expected NoOriginRemote conflict, got {other:?}"),
+        }
+
+        // 6. Git repo with different origin -> DifferentRemote (redacted)
+        run_git_sync(
+            &base_dir.join("widget"),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://user:token@github.com/other/widget.git",
+            ],
+        );
+        match git.inspect_repo_location(&settings, &gh_pr).await {
+            RepoLocationStatus::NameConflict(c) => match c.reason {
+                RepoConflictReason::DifferentRemote {
+                    existing_remote_url,
+                    expected_repo,
+                } => {
+                    assert_eq!(existing_remote_url, "https://github.com/other/widget.git");
+                    assert_eq!(expected_repo, "acme/widget");
+                }
+                other => panic!("expected DifferentRemote, got {other:?}"),
+            },
+            other => panic!("expected DifferentRemote conflict, got {other:?}"),
+        }
+
+        // 7. Git repo with matching origin -> Found
+        run_git_sync(
+            &base_dir.join("widget"),
+            &["remote", "set-url", "origin", "git@github.com:acme/widget.git"],
+        );
+        match git.inspect_repo_location(&settings, &gh_pr).await {
+            RepoLocationStatus::Found(p) => assert_eq!(p, base_dir.join("widget")),
+            other => panic!("expected Found, got {other:?}"),
+        }
+
+        // 8. clone_repository clones a local bare repo and refuses existing destination / unsafe names
+        let bare = root.join("origin.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        run_git_sync(&bare, &["init", "--bare", "-b", "main"]);
+        let bare_url = bare.to_string_lossy().into_owned();
+
+        let cloned = git
+            .clone_repository(&base_dir, &bare_url, "fresh-repo")
+            .await
+            .unwrap();
+        assert_eq!(cloned, base_dir.join("fresh-repo"));
+        assert!(cloned.join(".git").exists());
+
+        // Refuses existing destination
+        assert!(
+            git.clone_repository(&base_dir, &bare_url, "fresh-repo")
+                .await
+                .is_err()
+        );
+        // Rejects unsafe name
+        assert!(
+            git.clone_repository(&base_dir, &bare_url, "../escape")
+                .await
+                .is_err()
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

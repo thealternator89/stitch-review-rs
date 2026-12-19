@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -21,17 +22,18 @@ use gpui_kit::{
 
 use crate::backend::ReviewBackend;
 use crate::domain::{
-    CodeContextLine, CommentLocationOverride, CommentPostEdit, PrKey, PrMetadata, ReviewComment,
+    CodeContextLine, CommentLocationOverride, CommentPostEdit, GitCloneProtocol, PrKey,
+    PrMetadata, RepoAutoClonePlan, RepoConflictReason, RepoNameConflict, ReviewComment,
     ReviewCommentStatus, ReviewFileContent, build_code_context_from_lines,
 };
 use crate::infrastructure::runtime::spawn_tokio;
 use crate::ui::components::comment_card::{format_file_line, truncate_middle_path};
 use crate::ui::settings_window::SettingsTab;
 use crate::ui::theme::{
-    code_snippet_bg, color_amber, color_blue, color_blue_surface, target_line_bg,
-    target_line_border,
+    code_snippet_bg, color_amber, color_blue, color_blue_surface, color_red, color_red_surface,
+    target_line_bg, target_line_border,
 };
-use crate::ui::window_manager::WindowManager;
+use crate::ui::window_manager::{ModalGuard, WindowManager};
 
 const EDIT_FILE_ROW_HEIGHT_PX: f32 = 22.0;
 
@@ -1199,6 +1201,474 @@ pub fn open_stale_review_dialog(
                                         on_rereview(window, cx);
                                     }),
                             ),
+                    ),
+            )
+    });
+}
+
+struct AutoCloneDialogView {
+    pr: PrMetadata,
+    plan: RepoAutoClonePlan,
+    backend: Arc<dyn ReviewBackend>,
+    selected_protocol: GitCloneProtocol,
+    cloning: bool,
+    clone_error: Option<String>,
+    clone_gen: u64,
+    modal_guard: Option<ModalGuard>,
+}
+
+impl AutoCloneDialogView {
+    fn new(pr: PrMetadata, plan: RepoAutoClonePlan, backend: Arc<dyn ReviewBackend>) -> Self {
+        let selected_protocol = plan.preferred_protocol;
+        Self {
+            pr,
+            plan,
+            backend,
+            selected_protocol,
+            cloning: false,
+            clone_error: None,
+            clone_gen: 0,
+            modal_guard: None,
+        }
+    }
+
+    fn set_protocol(
+        &mut self,
+        protocol: GitCloneProtocol,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cloning || self.selected_protocol == protocol {
+            return;
+        }
+        self.selected_protocol = protocol;
+        self.clone_error = None;
+        cx.notify();
+        window.refresh();
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn start_clone(
+        &mut self,
+        on_cloned: Rc<dyn Fn(PathBuf, &mut Window, &mut App)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cloning {
+            return;
+        }
+        self.cloning = true;
+        self.clone_error = None;
+        self.clone_gen = self.clone_gen.wrapping_add(1);
+        self.modal_guard = WindowManager::acquire_modal_guard(cx);
+        let req_gen = self.clone_gen;
+        let pr = self.pr.clone();
+        let protocol = self.selected_protocol;
+        let backend = self.backend.clone();
+        let entity = cx.entity().clone();
+
+        cx.notify();
+        window.refresh();
+
+        window
+            .spawn(cx, async move |cx| {
+                let res = spawn_tokio(async move { backend.clone_repo(&pr, protocol).await }).await;
+                let _ = cx.update(|window, cx| {
+                    let mut cloned_success: Option<PathBuf> = None;
+                    entity.update(cx, |this, cx| {
+                        if this.clone_gen != req_gen {
+                            return;
+                        }
+                        this.modal_guard = None;
+                        match res {
+                            Ok(path) => {
+                                cloned_success = Some(path);
+                            }
+                            Err(err) => {
+                                this.cloning = false;
+                                this.clone_error = Some(err.to_string());
+                                cx.notify();
+                                window.refresh();
+                            }
+                        }
+                    });
+                    if let Some(path) = cloned_success {
+                        window.close_dialog(cx);
+                        on_cloned(path, window, cx);
+                    }
+                });
+            })
+            .detach();
+    }
+}
+
+impl Render for AutoCloneDialogView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let clone_url = self.plan.url_for(self.selected_protocol).to_string();
+        let is_https = self.selected_protocol == GitCloneProtocol::Https;
+        let is_ssh = self.selected_protocol == GitCloneProtocol::Ssh;
+
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.foreground)
+                    .child(format!(
+                        "Repository '{}' has no configured local directory and was not found in your base directory. Would you like to clone it now?",
+                        self.pr.repository_name
+                    )),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_2p5()
+                    .gap_1()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.sidebar)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.muted_foreground)
+                            .child("Destination Folder"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_color(theme.foreground)
+                            .child(self.plan.target_dir.to_string_lossy().to_string()),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child("Clone Protocol"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("autoclone-proto-https")
+                                            .xsmall()
+                                            .when(is_https, |b| b.primary())
+                                            .when(!is_https, |b| b.ghost())
+                                            .disabled(self.cloning)
+                                            .label(GitCloneProtocol::Https.label())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_protocol(
+                                                    GitCloneProtocol::Https,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("autoclone-proto-ssh")
+                                            .xsmall()
+                                            .when(is_ssh, |b| b.primary())
+                                            .when(!is_ssh, |b| b.ghost())
+                                            .disabled(self.cloning)
+                                            .label(GitCloneProtocol::Ssh.label())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_protocol(
+                                                    GitCloneProtocol::Ssh,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .p_2()
+                            .rounded(theme.radius)
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.secondary)
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_color(theme.muted_foreground)
+                            .child(clone_url),
+                    ),
+            )
+            .when(self.cloning, |el| {
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(Spinner::new().small())
+                        .child("Cloning repository into base directory..."),
+                )
+            })
+            .when_some(self.clone_error.clone(), |el, err| {
+                el.child(
+                    div()
+                        .id("autoclone-error-detail")
+                        .w_full()
+                        .max_h(px(140.))
+                        .overflow_y_scrollbar()
+                        .p_2p5()
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(color_red())
+                        .bg(color_red_surface())
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(color_red())
+                        .child(err),
+                )
+            })
+    }
+}
+
+/// Opens the Auto-Clone modal dialog asking whether to clone the missing repository
+/// into the configured base directory.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn open_auto_clone_dialog(
+    pr: PrMetadata,
+    plan: RepoAutoClonePlan,
+    backend: Arc<dyn ReviewBackend>,
+    manual_action_label: Option<&'static str>,
+    on_cloned: Rc<dyn Fn(PathBuf, &mut Window, &mut App)>,
+    on_select_manually: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let dialog_width = (window.viewport_size().width - px(32.))
+        .min(px(460.))
+        .max(px(340.));
+
+    let view = cx.new(|_| AutoCloneDialogView::new(pr, plan, backend));
+
+    window.open_dialog(cx, move |dialog, _window, cx| {
+        let state = view.read(cx);
+        let cloning = state.cloning;
+        let has_error = state.clone_error.is_some();
+        let theme = cx.theme().clone();
+
+        let view_for_body = view.clone();
+        let view_for_clone = view.clone();
+        let on_cloned = on_cloned.clone();
+        let on_select_manually = on_select_manually.clone();
+
+        let left_slot = match (manual_action_label, on_select_manually) {
+            (Some(label), Some(cb)) => Some(
+                Button::new("autoclone-manual-btn")
+                    .ghost()
+                    .small()
+                    .disabled(cloning)
+                    .label(label)
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        cb(window, cx);
+                    }),
+            ),
+            _ => None,
+        };
+
+        dialog
+            .w(dialog_width)
+            .overlay_closable(!cloning)
+            .close_button(!cloning)
+            .title(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(LucideIcon::Download)
+                            .small()
+                            .text_color(theme.primary),
+                    )
+                    .child("Clone Repository?"),
+            )
+            .child(view_for_body)
+            .footer(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().when_some(left_slot, |slot, btn| slot.child(btn)))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("autoclone-cancel-btn")
+                                    .ghost()
+                                    .small()
+                                    .disabled(cloning)
+                                    .label("Cancel")
+                                    .on_click(|_, window, cx| {
+                                        window.close_dialog(cx);
+                                    }),
+                            )
+                            .child(
+                                Button::new("autoclone-confirm-btn")
+                                    .primary()
+                                    .small()
+                                    .loading(cloning)
+                                    .disabled(cloning)
+                                    .icon(Icon::new(LucideIcon::GitBranch).xsmall())
+                                    .label(if has_error {
+                                        "Retry Clone"
+                                    } else {
+                                        "Clone Repository"
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        let cb = on_cloned.clone();
+                                        view_for_clone.update(cx, |this, cx| {
+                                            this.start_clone(cb, window, cx);
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+    });
+}
+
+/// Opens the Repository Folder Conflict modal when `<base_dir>/<repo_name>` collides
+/// with an existing non-matching folder or file (auto-clone is disallowed).
+#[allow(clippy::type_complexity)]
+pub fn open_repo_name_conflict_dialog(
+    pr: PrMetadata,
+    conflict: RepoNameConflict,
+    manual_action_label: Option<&'static str>,
+    on_select_manually: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let dialog_width = (window.viewport_size().width - px(32.))
+        .min(px(460.))
+        .max(px(340.));
+
+    window.open_dialog(cx, move |dialog, _window, cx| {
+        let theme = cx.theme().clone();
+        let on_select_manually = on_select_manually.clone();
+
+        let reason_lines: Vec<String> = match &conflict.reason {
+            RepoConflictReason::NotADirectory => {
+                vec!["Issue: Path exists but is not a directory.".to_string()]
+            }
+            RepoConflictReason::NotAGitRepo => {
+                vec!["Issue: Existing folder is not a Git repository.".to_string()]
+            }
+            RepoConflictReason::NoOriginRemote => {
+                vec!["Issue: Existing Git repo has no 'origin' remote configured.".to_string()]
+            }
+            RepoConflictReason::DifferentRemote {
+                existing_remote_url,
+                expected_repo,
+            } => vec![
+                format!("Existing remote: {existing_remote_url}"),
+                format!("Expected repo:   {expected_repo}"),
+            ],
+        };
+
+        let left_slot = match (manual_action_label, on_select_manually) {
+            (Some(label), Some(cb)) => Some(
+                Button::new("conflict-manual-btn")
+                    .ghost()
+                    .small()
+                    .label(label)
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        cb(window, cx);
+                    }),
+            ),
+            _ => None,
+        };
+
+        dialog
+            .w(dialog_width)
+            .overlay_closable(true)
+            .close_button(true)
+            .title(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(LucideIcon::TriangleAlert)
+                            .small()
+                            .text_color(color_amber()),
+                    )
+                    .child("Repository Folder Conflict"),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.foreground)
+                            .child(format!(
+                                "Cannot auto-clone '{}' because a conflicting entry already exists in your base directory.",
+                                pr.repository_name
+                            )),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p_2p5()
+                            .gap_1()
+                            .rounded(theme.radius)
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.secondary)
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "Existing path:   {}",
+                                conflict.existing_path.display()
+                            ))
+                            .children(reason_lines),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Auto-clone is not allowed when a naming conflict exists. Either delete or move the existing folder, or manually clone the repository elsewhere and select its folder."),
+                    ),
+            )
+            .footer(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().when_some(left_slot, |slot, btn| slot.child(btn)))
+                    .child(
+                        Button::new("conflict-close-btn")
+                            .primary()
+                            .small()
+                            .label("Close")
+                            .on_click(|_, window, cx| {
+                                window.close_dialog(cx);
+                            }),
                     ),
             )
     });

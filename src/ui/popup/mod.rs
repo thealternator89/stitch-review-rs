@@ -27,14 +27,17 @@ use gpui_kit::{
 use crate::backend::{BackendEvent, ReviewBackend, WorkerPoolStatus};
 use crate::domain::{
     AppSettings, CopilotAuthStatus, CopilotModelInfo, PrKey, PrListItem, PrMetadata, PrReviewState,
-    PrTab, ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot, ThemeMode, default_parallelism,
-    is_phase_model_missing, lookup_remembered_author_persona, parse_any_pr_url, pr_author_key,
-    resolve_effective_parallelism, system_cpu_count,
+    PrTab, RepoLocationStatus, ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot, ThemeMode,
+    default_parallelism, is_phase_model_missing, lookup_remembered_author_persona,
+    lookup_remembered_repo_path, parse_any_pr_url, pr_author_key, resolve_effective_parallelism,
+    system_cpu_count,
 };
-use crate::infrastructure::git::resolve_repo_path;
 use crate::infrastructure::runtime::spawn_tokio;
 use crate::infrastructure::updater::UpdateStatus;
-use crate::ui::components::dialogs::{open_dirty_repo_dialog, open_stale_review_dialog};
+use crate::ui::components::dialogs::{
+    open_auto_clone_dialog, open_dirty_repo_dialog, open_repo_name_conflict_dialog,
+    open_stale_review_dialog,
+};
 use crate::ui::components::model_dropdown::build_model_select_state;
 use crate::ui::components::titlebar_button_slot;
 use crate::ui::components::update_modal::open_update_modal;
@@ -77,6 +80,7 @@ pub struct ToolboxPopupView {
     list_gen: u64,
     progress_gen: u64,
     models_gen: u64,
+    repo_check_gen: u64,
     initial_tab_resolved: bool,
     has_been_active: bool,
     _subscriptions: Vec<Subscription>,
@@ -150,6 +154,7 @@ impl ToolboxPopupView {
             list_gen: 0,
             progress_gen: 0,
             models_gen: 0,
+            repo_check_gen: 0,
             initial_tab_resolved: false,
             has_been_active: window.is_window_active(),
             _subscriptions: subscriptions,
@@ -356,71 +361,241 @@ impl ToolboxPopupView {
             .detach();
     }
 
+    fn open_configure_with_resolved_path(
+        &mut self,
+        pr: PrMetadata,
+        is_rereview: bool,
+        repo_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_configure_for_pr(pr, is_rereview, false, true, window, cx);
+        if let PopupScreen::Configure(ref draft) = self.screen
+            && draft.repo_input.read(cx).value().trim().is_empty()
+        {
+            draft.repo_input.update(cx, |input, cx| {
+                input.set_value(repo_path.to_string_lossy().to_string(), window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    fn enqueue_quick_review_with_path(
+        &mut self,
+        pr: PrMetadata,
+        is_rereview: bool,
+        repo_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.git_worktree_base_dir.is_none() {
+            self.open_configure_with_resolved_path(pr, is_rereview, repo_path, window, cx);
+            return;
+        }
+
+        let enabled_phase_ids: Vec<String> = self
+            .phases
+            .iter()
+            .filter(|p| {
+                p.mode.runs_in_manual()
+                    && p.template_error.is_none()
+                    && !is_phase_model_missing(p, &self.models, self.models_loading)
+            })
+            .map(|p| p.id.clone())
+            .collect();
+
+        if enabled_phase_ids.is_empty() {
+            self.open_configure_with_resolved_path(pr, is_rereview, repo_path, window, cx);
+            return;
+        }
+
+        let cpu = system_cpu_count();
+        let global_g = self
+            .settings
+            .global_parallelism
+            .unwrap_or_else(|| default_parallelism(cpu))
+            .max(1);
+        let per_pr = resolve_effective_parallelism(
+            self.settings.per_pr_parallelism,
+            self.settings.max_parallelism,
+            cpu,
+        )
+        .min(global_g)
+        .max(1);
+        let persona = lookup_remembered_author_persona(&self.settings, &pr_author_key(&pr));
+
+        let config = ReviewJobConfig {
+            repo_path,
+            enabled_phase_ids,
+            model_override: self.settings.copilot_model.clone(),
+            persona_name: persona,
+            per_pr_parallelism: per_pr,
+            critic_enabled: self.settings.pr_reviewer.critic_enabled,
+            custom_instructions: String::new(),
+            is_auto: false,
+        };
+
+        let backend = self.backend.clone();
+        let entity = cx.entity().clone();
+        window
+            .spawn(cx, async move |cx| {
+                let _ = spawn_tokio(async move { backend.enqueue_review(pr, config).await }).await;
+                let _ = cx.update(|window, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.reload_prs(window, cx);
+                    });
+                });
+            })
+            .detach();
+    }
+
     fn handle_quick_review(&mut self, pr: PrMetadata, window: &mut Window, cx: &mut Context<Self>) {
         let is_rereview = self
             .items
             .iter()
             .any(|i| i.key == PrKey::from_metadata(&pr) && i.state == PrReviewState::Reviewed);
 
-        if let Some(repo_path) = resolve_repo_path(&self.settings, &pr.repository_name) {
-            let enabled_phase_ids: Vec<String> = self
-                .phases
-                .iter()
-                .filter(|p| {
-                    p.mode.runs_in_manual()
-                        && p.template_error.is_none()
-                        && !is_phase_model_missing(p, &self.models, self.models_loading)
-                })
-                .map(|p| p.id.clone())
-                .collect();
+        self.repo_check_gen = self.repo_check_gen.wrapping_add(1);
+        let req_gen = self.repo_check_gen;
+        let backend = self.backend.clone();
+        let pr_check = pr.clone();
+        let entity = cx.entity().clone();
 
-            if enabled_phase_ids.is_empty() {
-                self.open_configure_for_pr(pr, is_rereview, false, window, cx);
-                return;
-            }
+        window
+            .spawn(cx, async move |cx| {
+                let status =
+                    spawn_tokio(async move { backend.inspect_repo_location(&pr_check).await }).await;
+                let _ = cx.update(|window, cx| {
+                    enum QuickOutcome {
+                        Found(PathBuf),
+                        NeedsClone(crate::domain::RepoAutoClonePlan),
+                        Conflict(crate::domain::RepoNameConflict),
+                        OpenConfigure,
+                    }
 
-            let cpu = system_cpu_count();
-            let global_g = self
-                .settings
-                .global_parallelism
-                .unwrap_or_else(|| default_parallelism(cpu))
-                .max(1);
-            let per_pr = resolve_effective_parallelism(
-                self.settings.per_pr_parallelism,
-                self.settings.max_parallelism,
-                cpu,
-            )
-            .min(global_g)
-            .max(1);
-            let persona =
-                lookup_remembered_author_persona(&self.settings, &pr_author_key(&pr));
-
-            let config = ReviewJobConfig {
-                repo_path,
-                enabled_phase_ids,
-                model_override: self.settings.copilot_model.clone(),
-                persona_name: persona,
-                per_pr_parallelism: per_pr,
-                critic_enabled: self.settings.pr_reviewer.critic_enabled,
-                custom_instructions: String::new(),
-                is_auto: false,
-            };
-
-            let backend = self.backend.clone();
-            let entity = cx.entity().clone();
-            window
-                .spawn(cx, async move |cx| {
-                    let _ = spawn_tokio(async move { backend.enqueue_review(pr, config).await }).await;
-                    let _ = cx.update(|window, cx| {
-                        entity.update(cx, |this, cx| {
-                            this.reload_prs(window, cx);
+                    let mut outcome = None;
+                    entity.update(cx, |this, _| {
+                        if this.repo_check_gen != req_gen {
+                            return;
+                        }
+                        outcome = Some(match status {
+                            Ok(RepoLocationStatus::Found(path)) => QuickOutcome::Found(path),
+                            Ok(RepoLocationStatus::NeedsClone(plan)) => {
+                                QuickOutcome::NeedsClone(plan)
+                            }
+                            Ok(RepoLocationStatus::NameConflict(conflict)) => {
+                                QuickOutcome::Conflict(conflict)
+                            }
+                            Ok(RepoLocationStatus::NoBaseDir)
+                            | Ok(RepoLocationStatus::CloneUnavailable { .. })
+                            | Err(_) => QuickOutcome::OpenConfigure,
                         });
                     });
-                })
-                .detach();
-        } else {
-            self.open_configure_for_pr(pr, is_rereview, true, window, cx);
-        }
+
+                    let Some(outcome) = outcome else {
+                        return;
+                    };
+
+                    match outcome {
+                        QuickOutcome::Found(path) => {
+                            entity.update(cx, |this, cx| {
+                                this.enqueue_quick_review_with_path(
+                                    pr,
+                                    is_rereview,
+                                    path,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                        QuickOutcome::NeedsClone(plan) => {
+                            if window.has_active_dialog(cx) {
+                                return;
+                            }
+                            let backend_for_dialog =
+                                entity.read(cx).backend.clone();
+                            let ent_cloned = entity.clone();
+                            let pr_cloned = pr.clone();
+                            let ent_manual = entity.clone();
+                            let pr_manual = pr.clone();
+                            open_auto_clone_dialog(
+                                pr,
+                                plan,
+                                backend_for_dialog,
+                                Some("Select Manually"),
+                                Rc::new(move |cloned_path, window, cx| {
+                                    ent_cloned.update(cx, |this, cx| {
+                                        this.settings.repo_paths.insert(
+                                            pr_cloned.repository_name.clone(),
+                                            cloned_path.clone(),
+                                        );
+                                        this.enqueue_quick_review_with_path(
+                                            pr_cloned.clone(),
+                                            is_rereview,
+                                            cloned_path,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                                Some(Rc::new(move |window, cx| {
+                                    ent_manual.update(cx, |this, cx| {
+                                        this.open_configure_for_pr(
+                                            pr_manual.clone(),
+                                            is_rereview,
+                                            true,
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                })),
+                                window,
+                                cx,
+                            );
+                        }
+                        QuickOutcome::Conflict(conflict) => {
+                            if window.has_active_dialog(cx) {
+                                return;
+                            }
+                            let ent_manual = entity.clone();
+                            let pr_manual = pr.clone();
+                            open_repo_name_conflict_dialog(
+                                pr,
+                                conflict,
+                                Some("Select Manually"),
+                                Some(Rc::new(move |window, cx| {
+                                    ent_manual.update(cx, |this, cx| {
+                                        this.open_configure_for_pr(
+                                            pr_manual.clone(),
+                                            is_rereview,
+                                            true,
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                })),
+                                window,
+                                cx,
+                            );
+                        }
+                        QuickOutcome::OpenConfigure => {
+                            entity.update(cx, |this, cx| {
+                                this.open_configure_for_pr(
+                                    pr,
+                                    is_rereview,
+                                    true,
+                                    true,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                });
+            })
+            .detach();
     }
 
     pub fn open_configure_for_pr(
@@ -428,17 +603,18 @@ impl ToolboxPopupView {
         pr: PrMetadata,
         is_rereview: bool,
         focus_repo: bool,
+        skip_auto_clone_prompt: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let initial_repo = resolve_repo_path(&self.settings, &pr.repository_name)
+        let initial_repo = lookup_remembered_repo_path(&self.settings, &pr.repository_name)
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
 
         let repo_input = cx.new(|cx| {
             let mut st = InputState::new(window, cx).placeholder("/path/to/local/repo");
             if !initial_repo.is_empty() {
-                st.set_value(initial_repo, window, cx);
+                st.set_value(initial_repo.clone(), window, cx);
             }
             st
         });
@@ -536,6 +712,7 @@ impl ToolboxPopupView {
                 .placeholder("Optional custom instructions for this review...")
         });
 
+        let pr_for_inspect = pr.clone();
         self._draft_subscriptions = vec![slider_sub, persona_sub];
         self.screen = PopupScreen::Configure(Box::new(ConfigureDraftState {
             pr,
@@ -553,6 +730,130 @@ impl ToolboxPopupView {
         self.refresh_phases(window, cx);
         if self.models.len() <= 1 && !self.models_loading {
             self.refresh_models(window, cx);
+        }
+        if initial_repo.is_empty() && !skip_auto_clone_prompt {
+            self.repo_check_gen = self.repo_check_gen.wrapping_add(1);
+            let req_gen = self.repo_check_gen;
+            let target_key = PrKey::from_metadata(&pr_for_inspect);
+            let backend = self.backend.clone();
+            let entity = cx.entity().clone();
+            window
+                .spawn(cx, async move |cx| {
+                    let status = spawn_tokio(async move {
+                        backend.inspect_repo_location(&pr_for_inspect).await
+                    })
+                    .await;
+                    let _ = cx.update(|window, cx| {
+                        enum CfgOutcome {
+                            Found(PathBuf),
+                            NeedsClone(crate::domain::RepoAutoClonePlan, PrMetadata),
+                            Conflict(crate::domain::RepoNameConflict, PrMetadata),
+                        }
+
+                        let mut outcome = None;
+                        entity.update(cx, |this, cx| {
+                            if this.repo_check_gen != req_gen {
+                                return;
+                            }
+                            let PopupScreen::Configure(ref draft) = this.screen else {
+                                return;
+                            };
+                            if PrKey::from_metadata(&draft.pr) != target_key
+                                || !draft.repo_input.read(cx).value().trim().is_empty()
+                            {
+                                return;
+                            }
+                            match status {
+                                Ok(RepoLocationStatus::Found(path)) => {
+                                    outcome = Some(CfgOutcome::Found(path));
+                                }
+                                Ok(RepoLocationStatus::NeedsClone(plan)) => {
+                                    outcome =
+                                        Some(CfgOutcome::NeedsClone(plan, draft.pr.clone()));
+                                }
+                                Ok(RepoLocationStatus::NameConflict(conflict)) => {
+                                    outcome =
+                                        Some(CfgOutcome::Conflict(conflict, draft.pr.clone()));
+                                }
+                                _ => {}
+                            }
+                        });
+
+                        match outcome {
+                            Some(CfgOutcome::Found(path)) => {
+                                entity.update(cx, |this, cx| {
+                                    if let PopupScreen::Configure(ref draft) = this.screen {
+                                        draft.repo_input.update(cx, |input, cx| {
+                                            input.set_value(
+                                                path.to_string_lossy().to_string(),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                            Some(CfgOutcome::NeedsClone(plan, pr)) => {
+                                if window.has_active_dialog(cx) {
+                                    return;
+                                }
+                                let backend_for_dialog = entity.read(cx).backend.clone();
+                                let ent_cloned = entity.clone();
+                                let expected_key = target_key.clone();
+                                open_auto_clone_dialog(
+                                    pr,
+                                    plan,
+                                    backend_for_dialog,
+                                    None,
+                                    Rc::new(move |cloned_path, window, cx| {
+                                        ent_cloned.update(cx, |this, cx| {
+                                            if let PopupScreen::Configure(ref draft) = this.screen
+                                                && PrKey::from_metadata(&draft.pr) == expected_key
+                                            {
+                                                this.settings.repo_paths.insert(
+                                                    draft.pr.repository_name.clone(),
+                                                    cloned_path.clone(),
+                                                );
+                                                draft.repo_input.update(cx, |input, cx| {
+                                                    input.set_value(
+                                                        cloned_path.to_string_lossy().to_string(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                                cx.notify();
+                                            }
+                                        });
+                                    }),
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            Some(CfgOutcome::Conflict(conflict, pr)) => {
+                                if window.has_active_dialog(cx) {
+                                    return;
+                                }
+                                let ent_browse = entity.clone();
+                                open_repo_name_conflict_dialog(
+                                    pr,
+                                    conflict,
+                                    Some("Browse Folder..."),
+                                    Some(Rc::new(move |window, cx| {
+                                        ent_browse.update(cx, |this, cx| {
+                                            this.browse_repo_path(window, cx);
+                                        });
+                                    })),
+                                    window,
+                                    cx,
+                                );
+                            }
+                            None => {}
+                        }
+                    });
+                })
+                .detach();
         }
         cx.notify();
     }
@@ -890,7 +1191,7 @@ impl Render for ToolboxPopupView {
             }),
             on_configure: Rc::new(move |pr, is_re, window, cx| {
                 e_cfg.update(cx, |this, cx| {
-                    this.open_configure_for_pr(pr, is_re, false, window, cx);
+                    this.open_configure_for_pr(pr, is_re, false, false, window, cx);
                 });
             }),
             on_cancel: Rc::new(move |key, window, cx| {

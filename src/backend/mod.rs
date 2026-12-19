@@ -8,10 +8,10 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 
 use crate::domain::{
-    AppSettings, CommentPostEdit, CopilotAuthStatus, CopilotModelInfo, GitHubLoginState,
-    PersistedPrReview, PrErrorInfo, PrKey, PrListItem, PrMetadata, PrTab, ReviewFileContent,
-    ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot, SecretUpdates, UsageTelemetrySummary,
-    WorktreeCheckResult, WorktreeCleanResult,
+    AppSettings, CommentPostEdit, CopilotAuthStatus, CopilotModelInfo, GitCloneProtocol,
+    GitHubLoginState, PersistedPrReview, PrErrorInfo, PrKey, PrListItem, PrMetadata, PrTab,
+    RepoLocationStatus, ReviewFileContent, ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot,
+    SecretUpdates, UsageTelemetrySummary, WorktreeCheckResult, WorktreeCleanResult,
 };
 use crate::infrastructure::updater::{UpdateReleaseInfo, UpdateSnapshot};
 
@@ -107,6 +107,12 @@ pub trait ReviewBackend: Send + Sync {
     ) -> anyhow::Result<()>;
     #[allow(dead_code)]
     async fn remember_repo_path(&self, repo_name: &str, path: PathBuf) -> anyhow::Result<()>;
+    async fn inspect_repo_location(&self, pr: &PrMetadata) -> anyhow::Result<RepoLocationStatus>;
+    async fn clone_repo(
+        &self,
+        pr: &PrMetadata,
+        protocol: GitCloneProtocol,
+    ) -> anyhow::Result<PathBuf>;
     async fn remember_author_persona(
         &self,
         author_key: &str,

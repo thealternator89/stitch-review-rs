@@ -10,15 +10,17 @@ use tokio::sync::{RwLock, broadcast, watch};
 use crate::backend::{BackendEvent, ConnectorKind, ReviewBackend, WorkerPoolStatus};
 use crate::domain::{
     AppSettings, CodeContextLine, CommentLocationOverride, CommentPostEdit, CopilotAuthInfo,
-    CopilotAuthSource, CopilotAuthStatus, CopilotModelInfo, CopilotUsage, GitHubLoginState,
-    PersistedPrReview, PhaseMode, PhaseProgress, PhaseRunStatus, PhaseUsage, PrDiffFile,
-    PrDiffStatus, PrErrorInfo, PrHostType, PrKey, PrListItem, PrMetadata, PrReviewerSettingsConfig,
-    PrTab, ReviewComment, ReviewCommentStatus, ReviewCommentType, ReviewFileContent,
+    CopilotAuthSource, CopilotAuthStatus, CopilotModelInfo, CopilotUsage, GitCloneProtocol,
+    GitHubLoginState, PersistedPrReview, PhaseMode, PhaseProgress, PhaseRunStatus, PhaseUsage,
+    PrDiffFile, PrDiffStatus, PrErrorInfo, PrHostType, PrKey, PrListItem, PrMetadata,
+    PrReviewerSettingsConfig, PrTab, RepoAutoClonePlan, RepoConflictReason, RepoLocationStatus,
+    RepoNameConflict, ReviewComment, ReviewCommentStatus, ReviewCommentType, ReviewFileContent,
     ReviewFileSource, ReviewJobConfig, ReviewPersona, ReviewPhase, ReviewProgressSnapshot,
     SecretUpdates, UsageTelemetrySummary, WorktreeCheckResult, WorktreeCleanResult,
     build_code_context_from_lines, can_hide_pr, is_review_stale, is_visible_in_tab,
-    parse_any_pr_url, resolve_billing_multiplier, system_cpu_count,
+    lookup_remembered_repo_path, parse_any_pr_url, resolve_billing_multiplier, system_cpu_count,
 };
+use crate::infrastructure::git::{build_clone_urls, resolve_expected_repo, safe_repo_dir_name};
 use crate::infrastructure::runtime::runtime;
 use crate::infrastructure::updater::{
     PlatformAsset, UpdateReleaseInfo, UpdateSnapshot, UpdateStatus,
@@ -44,6 +46,7 @@ struct MockState {
     auth_status: CopilotAuthStatus,
     cancel_channels: HashMap<PrKey, watch::Sender<bool>>,
     hidden_prs: HashSet<PrKey>,
+    conflicting_repos: HashMap<String, RepoConflictReason>,
     active_sessions: usize,
     demo_started: bool,
     update_snapshot: UpdateSnapshot,
@@ -715,6 +718,86 @@ impl ReviewBackend for MockBackend {
         };
         self.emit(BackendEvent::SettingsChanged(settings));
         Ok(())
+    }
+
+    async fn inspect_repo_location(&self, pr: &PrMetadata) -> anyhow::Result<RepoLocationStatus> {
+        let guard = self.state.read().await;
+        if let Some(remembered) = lookup_remembered_repo_path(&guard.settings, &pr.repository_name)
+        {
+            return Ok(RepoLocationStatus::Found(remembered));
+        }
+
+        let Some(base_dir) = guard.settings.default_repos_dir.clone() else {
+            return Ok(RepoLocationStatus::NoBaseDir);
+        };
+
+        let Some(dir_name) = safe_repo_dir_name(&pr.repository_name) else {
+            return Ok(RepoLocationStatus::CloneUnavailable {
+                reason: "Repository name is missing or not a valid folder name.".to_string(),
+            });
+        };
+
+        if let Some(reason) = guard.conflicting_repos.get(&dir_name.to_ascii_lowercase()) {
+            return Ok(RepoLocationStatus::NameConflict(RepoNameConflict {
+                base_dir: base_dir.clone(),
+                existing_path: base_dir.join(&dir_name),
+                target_dir_name: dir_name,
+                reason: reason.clone(),
+            }));
+        }
+
+        let Some(expected) = resolve_expected_repo(pr, &guard.settings) else {
+            return Ok(RepoLocationStatus::CloneUnavailable {
+                reason: "Could not determine clone URL for this repository.".to_string(),
+            });
+        };
+
+        let (https_url, ssh_url) = build_clone_urls(&expected);
+        Ok(RepoLocationStatus::NeedsClone(RepoAutoClonePlan {
+            base_dir: base_dir.clone(),
+            target_dir: base_dir.join(&dir_name),
+            repo_display_name: expected.display_name(),
+            https_url,
+            ssh_url,
+            preferred_protocol: GitCloneProtocol::Https,
+        }))
+    }
+
+    async fn clone_repo(
+        &self,
+        pr: &PrMetadata,
+        _protocol: GitCloneProtocol,
+    ) -> anyhow::Result<PathBuf> {
+        let status = self.inspect_repo_location(pr).await?;
+        let target_dir = match status {
+            RepoLocationStatus::Found(path) => return Ok(path),
+            RepoLocationStatus::NeedsClone(plan) => plan.target_dir,
+            RepoLocationStatus::NameConflict(conflict) => {
+                anyhow::bail!(
+                    "Cannot auto-clone because '{}' already exists and conflicts with this repository.",
+                    conflict.existing_path.display()
+                );
+            }
+            RepoLocationStatus::NoBaseDir => {
+                anyhow::bail!("Default Repos Root Folder is not configured.");
+            }
+            RepoLocationStatus::CloneUnavailable { reason } => {
+                anyhow::bail!("{reason}");
+            }
+        };
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        let settings = {
+            let mut guard = self.state.write().await;
+            guard
+                .settings
+                .repo_paths
+                .insert(pr.repository_name.clone(), target_dir.clone());
+            guard.settings.clone()
+        };
+        self.emit(BackendEvent::SettingsChanged(settings));
+        Ok(target_dir)
     }
 
     async fn remember_author_persona(
@@ -1797,6 +1880,7 @@ fn build_initial_mock_state() -> MockState {
     settings.global_parallelism = Some(4);
     settings.per_pr_parallelism = Some(2);
     settings.git_worktree_base_dir = Some(PathBuf::from("/tmp/stitch-worktrees"));
+    settings.default_repos_dir = Some(PathBuf::from("/Users/dev/repos"));
     settings.pr_reviewer = PrReviewerSettingsConfig {
         personas: vec![
             ReviewPersona {
@@ -2061,6 +2145,14 @@ fn build_initial_mock_state() -> MockState {
         }),
         cancel_channels: HashMap::new(),
         hidden_prs: HashSet::new(),
+        conflicting_repos: HashMap::from([(
+            "auth-gateway".to_string(),
+            RepoConflictReason::DifferentRemote {
+                existing_remote_url: "https://github.com/personal-sandbox/auth-gateway.git"
+                    .to_string(),
+                expected_repo: "acme/auth-gateway".to_string(),
+            },
+        )]),
         active_sessions: 1,
         demo_started: false,
         update_snapshot: UpdateSnapshot {
@@ -2918,5 +3010,67 @@ mod tests {
 
         let after_rereview = backend.get_review_result(&pr131_key).await.unwrap().unwrap();
         assert_eq!(after_rereview.finished_at, None);
+    }
+
+    #[tokio::test]
+    async fn inspect_and_clone_repo_handle_found_needs_clone_and_conflict() {
+        let backend = MockBackend::new();
+
+        // Remembered repo -> Found
+        let pr139 = backend
+            .list_prs(PrTab::Assigned)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.metadata.id == "139")
+            .unwrap();
+        assert_eq!(
+            backend.inspect_repo_location(&pr139.metadata).await.unwrap(),
+            RepoLocationStatus::Found(PathBuf::from("/Users/dev/repos/my-repo"))
+        );
+
+        // Unmapped PR #138 (payments-svc) -> NeedsClone, then clone_repo remembers it
+        let pr138 = backend
+            .list_prs(PrTab::Created)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.metadata.id == "138")
+            .unwrap();
+        match backend.inspect_repo_location(&pr138.metadata).await.unwrap() {
+            RepoLocationStatus::NeedsClone(plan) => {
+                assert_eq!(plan.target_dir, PathBuf::from("/Users/dev/repos/payments-svc"));
+            }
+            other => panic!("expected NeedsClone for payments-svc, got {other:?}"),
+        }
+
+        let cloned = backend
+            .clone_repo(&pr138.metadata, GitCloneProtocol::Https)
+            .await
+            .unwrap();
+        assert_eq!(cloned, PathBuf::from("/Users/dev/repos/payments-svc"));
+        assert_eq!(
+            backend.inspect_repo_location(&pr138.metadata).await.unwrap(),
+            RepoLocationStatus::Found(PathBuf::from("/Users/dev/repos/payments-svc"))
+        );
+
+        // Conflicting PR #127 (auth-gateway) -> NameConflict and clone_repo refuses
+        let pr127 = backend
+            .list_prs(PrTab::Reviewed)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.metadata.id == "127")
+            .unwrap();
+        assert!(matches!(
+            backend.inspect_repo_location(&pr127.metadata).await.unwrap(),
+            RepoLocationStatus::NameConflict(_)
+        ));
+        assert!(
+            backend
+                .clone_repo(&pr127.metadata, GitCloneProtocol::Https)
+                .await
+                .is_err()
+        );
     }
 }

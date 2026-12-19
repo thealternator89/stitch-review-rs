@@ -383,6 +383,20 @@ impl WindowManager {
     }
 
     pub fn open_configure_in_popup(pr: PrMetadata, is_rereview: bool, cx: &mut App) {
+        Self::open_configure_in_popup_with_options(pr, is_rereview, false, false, cx);
+    }
+
+    pub fn open_configure_in_popup_manual(pr: PrMetadata, is_rereview: bool, cx: &mut App) {
+        Self::open_configure_in_popup_with_options(pr, is_rereview, true, true, cx);
+    }
+
+    fn open_configure_in_popup_with_options(
+        pr: PrMetadata,
+        is_rereview: bool,
+        focus_repo: bool,
+        skip_auto_clone_prompt: bool,
+        cx: &mut App,
+    ) {
         Self::open_popup(None, cx);
         let view = cx
             .try_global::<Self>()
@@ -394,7 +408,14 @@ impl WindowManager {
             if let Some(handle) = handle {
                 let _ = handle.update(cx, |_, window, cx| {
                     view.update(cx, |popup, cx| {
-                        popup.open_configure_for_pr(pr, is_rereview, false, window, cx);
+                        popup.open_configure_for_pr(
+                            pr,
+                            is_rereview,
+                            focus_repo,
+                            skip_auto_clone_prompt,
+                            window,
+                            cx,
+                        );
                     });
                     window.activate_window();
                 });

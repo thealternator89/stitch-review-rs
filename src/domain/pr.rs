@@ -348,6 +348,83 @@ pub struct KnownDoc {
     pub title: String,
 }
 
+/// Git transport protocol used when auto-cloning a repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GitCloneProtocol {
+    #[default]
+    Https,
+    Ssh,
+}
+
+impl GitCloneProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            GitCloneProtocol::Https => "HTTPS",
+            GitCloneProtocol::Ssh => "SSH",
+        }
+    }
+}
+
+/// Information required to auto-clone a missing PR repository into the base directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoAutoClonePlan {
+    pub base_dir: PathBuf,
+    pub target_dir: PathBuf,
+    pub repo_display_name: String,
+    pub https_url: String,
+    pub ssh_url: String,
+    pub preferred_protocol: GitCloneProtocol,
+}
+
+impl RepoAutoClonePlan {
+    pub fn url_for(&self, protocol: GitCloneProtocol) -> &str {
+        match protocol {
+            GitCloneProtocol::Https => &self.https_url,
+            GitCloneProtocol::Ssh => &self.ssh_url,
+        }
+    }
+}
+
+/// Reason a candidate `<base_dir>/<repo_name>` entry cannot be used or overwritten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoConflictReason {
+    /// Existing path is a file or non-directory entry.
+    NotADirectory,
+    /// Existing directory is not a Git repository.
+    NotAGitRepo,
+    /// Existing Git repository has no `origin` remote configured.
+    NoOriginRemote,
+    /// Existing Git repository's `origin` remote points to a different repository.
+    DifferentRemote {
+        existing_remote_url: String,
+        expected_repo: String,
+    },
+}
+
+/// Details shown in the Naming Conflict modal when auto-clone is disallowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoNameConflict {
+    pub base_dir: PathBuf,
+    pub existing_path: PathBuf,
+    pub target_dir_name: String,
+    pub reason: RepoConflictReason,
+}
+
+/// Result of checking whether a PR's repository is locally available, needs cloning, or conflicts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoLocationStatus {
+    /// Either remembered in `settings.repo_paths` or verified at `<base_dir>/<repo_name>`.
+    Found(PathBuf),
+    /// `<base_dir>/<repo_name>` does not exist and can be auto-cloned.
+    NeedsClone(RepoAutoClonePlan),
+    /// `<base_dir>/<repo_name>` exists but does not match this PR's repository.
+    NameConflict(RepoNameConflict),
+    /// `default_repos_dir` is unset or does not exist on disk.
+    NoBaseDir,
+    /// Base directory exists, but clone URL or safe folder name could not be derived from PR metadata/settings.
+    CloneUnavailable { reason: String },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
