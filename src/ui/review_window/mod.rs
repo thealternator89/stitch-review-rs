@@ -58,6 +58,7 @@ pub struct ReviewResultsWindow {
     comment_revisions: HashMap<String, u64>,
     changed_files_expanded: bool,
     rereview_error: Option<PrErrorInfo>,
+    setting_finished: bool,
     load_gen: u64,
     _subscriptions: Vec<Subscription>,
 }
@@ -104,6 +105,7 @@ impl ReviewResultsWindow {
             comment_revisions: HashMap::new(),
             changed_files_expanded: false,
             rereview_error: None,
+            setting_finished: false,
             load_gen: 0,
             _subscriptions: vec![appearance_sub, activation_sub],
         };
@@ -403,16 +405,22 @@ impl ReviewResultsWindow {
     }
 
     fn set_finished(&mut self, finished: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setting_finished {
+            return;
+        }
+        self.setting_finished = true;
+
         if let Some(ref mut rev) = self.review {
             let now = chrono::Utc::now();
             rev.finished_at = finished.then_some(now);
             if finished && rev.viewed_at.is_none() {
                 rev.viewed_at = Some(now);
             }
-            cx.notify();
         }
+        cx.notify();
 
         let key = self.pr_key.clone();
+        let key_for_close = self.pr_key.clone();
         let backend = self.backend.clone();
         let entity = cx.entity().clone();
         window
@@ -420,16 +428,23 @@ impl ReviewResultsWindow {
                 let res =
                     spawn_tokio(async move { backend.set_review_finished(&key, finished).await })
                         .await;
-                let _ = cx.update(|window, cx| {
-                    entity.update(cx, |this, cx| match res {
-                        Ok(updated) => {
+                let _ = cx.update(|window, cx| match res {
+                    Ok(_) if finished => {
+                        WindowManager::close_review_window(&key_for_close, window, cx);
+                    }
+                    Ok(updated) => {
+                        entity.update(cx, |this, cx| {
+                            this.setting_finished = false;
                             this.review = Some(updated);
                             cx.notify();
-                        }
-                        Err(_) => {
+                        });
+                    }
+                    Err(_) => {
+                        entity.update(cx, |this, cx| {
+                            this.setting_finished = false;
                             this.reload_review(window, cx);
-                        }
-                    });
+                        });
+                    }
                 });
             })
             .detach();
@@ -863,8 +878,9 @@ impl Render for ReviewResultsWindow {
                                 .child({
                                     let is_finished =
                                         review.finished_at.is_some() && !self.is_stale;
-                                    let finished_disabled =
-                                        self.is_stale || self.live_state != PrReviewState::Reviewed;
+                                    let finished_disabled = self.is_stale
+                                        || self.live_state != PrReviewState::Reviewed
+                                        || self.setting_finished;
                                     let tooltip = if self.is_stale {
                                         "Re-review before marking finished"
                                     } else if self.live_state != PrReviewState::Reviewed {
@@ -872,7 +888,7 @@ impl Render for ReviewResultsWindow {
                                     } else if is_finished {
                                         "Move review back to the Reviewed tab"
                                     } else {
-                                        "Mark review as finished and hide from Reviewed tab"
+                                        "Mark review as finished, hide from Reviewed tab, and close window"
                                     };
                                     Button::new("rw-finished")
                                         .small()

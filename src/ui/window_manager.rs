@@ -468,6 +468,11 @@ impl WindowManager {
         }
     }
 
+    pub fn close_review_window(pr_key: &PrKey, window: &mut Window, cx: &mut App) {
+        Self::unregister_review_window(pr_key, window.window_handle(), cx);
+        window.remove_window();
+    }
+
     pub fn open_settings_window(cx: &mut App) {
         if let Some((handle, _)) = cx
             .try_global::<Self>()
