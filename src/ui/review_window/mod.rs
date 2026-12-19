@@ -715,7 +715,7 @@ impl Render for ReviewResultsWindow {
         }
 
         // Header Bar
-        let pr_url = pr.url.clone();
+        let pr_url = pr.web_url().map(ToString::to_string);
         let pr_for_cfg = pr.clone();
         root = root.child(
             h_flex()
@@ -943,6 +943,7 @@ impl Render for ReviewResultsWindow {
 
         let edit_pr_key = self.pr_key.clone();
         let edit_commit_sha = review.commit_sha.clone();
+        let edit_pr_metadata = pr.clone();
         let edit_backend = self.backend.clone();
 
         let callbacks = CommentCardCallbacks {
@@ -955,10 +956,12 @@ impl Render for ReviewResultsWindow {
             on_edit: Rc::new(move |comment, window, cx| {
                 let cid = comment.id.clone();
                 let e_sub = e_edit.clone();
+                let thread_url = edit_pr_metadata.comment_thread_web_url(&comment);
                 open_edit_comment_dialog(
                     edit_pr_key.clone(),
                     edit_commit_sha.clone(),
                     &comment,
+                    thread_url,
                     edit_backend.clone(),
                     Rc::new(move |edit, window, cx| {
                         e_sub.update(cx, |this, cx| {
@@ -1058,8 +1061,10 @@ impl Render for ReviewResultsWindow {
                         let is_collapsed = self.collapsed_comments.contains(&comment.id);
                         let is_dismissed = review.dismissed_ids.contains(&comment.id);
                         let is_posting = self.posting_comment_ids.contains(&comment.id);
+                        let thread_url = pr.comment_thread_web_url(comment);
                         render_comment_card(
                             comment,
+                            thread_url,
                             rev,
                             is_collapsed,
                             is_dismissed,

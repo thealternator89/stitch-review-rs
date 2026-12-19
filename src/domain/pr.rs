@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::domain::{ReviewComment, ReviewCommentType};
+
 /// Search filter for active remote PR tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -206,6 +208,67 @@ impl PrMetadata {
         let parsed = Url::parse(trimmed).ok()?;
         matches!(parsed.scheme(), "http" | "https").then_some(trimmed)
     }
+
+    /// Builds a direct web URL pointing to an existing comment thread on this PR.
+    pub fn thread_web_url(
+        &self,
+        thread_id: u64,
+        comment_type: ReviewCommentType,
+    ) -> Option<String> {
+        if thread_id == 0 {
+            return None;
+        }
+        let base = self.web_url()?;
+        let mut parsed = Url::parse(base).ok()?;
+
+        let trimmed_path = parsed.path().trim_end_matches('/').to_string();
+        if !trimmed_path.is_empty() && trimmed_path != parsed.path() {
+            parsed.set_path(&trimmed_path);
+        }
+
+        match self.host_type {
+            PrHostType::Azure => {
+                parsed.set_query(None);
+                parsed.set_fragment(None);
+                parsed
+                    .query_pairs_mut()
+                    .append_pair("discussionId", &thread_id.to_string());
+                Some(parsed.into())
+            }
+            PrHostType::GitHub => {
+                let normalized_path = parsed.path_segments().and_then(|segs| {
+                    let parts: Vec<&str> = segs.filter(|s| !s.is_empty()).collect();
+                    if parts.len() > 4
+                        && parts[2].eq_ignore_ascii_case("pull")
+                        && parts[3].parse::<u64>().is_ok()
+                    {
+                        Some(format!(
+                            "/{}/{}/{}/{}",
+                            parts[0], parts[1], parts[2], parts[3]
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(path) = normalized_path {
+                    parsed.set_path(&path);
+                }
+                parsed.set_query(None);
+                let fragment = match comment_type {
+                    ReviewCommentType::Line => format!("discussion_r{thread_id}"),
+                    ReviewCommentType::General => format!("issuecomment-{thread_id}"),
+                };
+                parsed.set_fragment(Some(&fragment));
+                Some(parsed.into())
+            }
+        }
+    }
+
+    /// Builds a direct web URL for a review comment that replies to an existing thread.
+    pub fn comment_thread_web_url(&self, comment: &ReviewComment) -> Option<String> {
+        let thread_id = comment.thread_id.filter(|&id| id > 0)?;
+        self.thread_web_url(thread_id, comment.comment_type)
+    }
 }
 
 /// Author key used for remembering author -> persona mappings.
@@ -356,5 +419,133 @@ mod tests {
             pr.web_url(),
             Some("http://dev.azure.com/org/proj/_git/repo/pullrequest/1")
         );
+    }
+
+    #[test]
+    fn thread_web_url_builds_azure_and_github_links() {
+        let azure = PrMetadata {
+            host_type: PrHostType::Azure,
+            url: Some(
+                "https://dev.azure.com/myorg/My%20Project/_git/my-repo/pullrequest/139/?_a=files&discussionId=1#foo"
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            azure
+                .thread_web_url(42, ReviewCommentType::Line)
+                .as_deref(),
+            Some(
+                "https://dev.azure.com/myorg/My%20Project/_git/my-repo/pullrequest/139?discussionId=42"
+            )
+        );
+        assert_eq!(
+            azure
+                .thread_web_url(77, ReviewCommentType::General)
+                .as_deref(),
+            Some(
+                "https://dev.azure.com/myorg/My%20Project/_git/my-repo/pullrequest/139?discussionId=77"
+            )
+        );
+
+        let vs = PrMetadata {
+            host_type: PrHostType::Azure,
+            url: Some(
+                "https://myorg.visualstudio.com/DefaultCollection/myproj/_git/api-core/pullrequest/131"
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            vs.thread_web_url(99, ReviewCommentType::Line).as_deref(),
+            Some(
+                "https://myorg.visualstudio.com/DefaultCollection/myproj/_git/api-core/pullrequest/131?discussionId=99"
+            )
+        );
+
+        let github = PrMetadata {
+            host_type: PrHostType::GitHub,
+            url: Some("https://github.com/octocat/hello-world/pull/42".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            github
+                .thread_web_url(12345, ReviewCommentType::Line)
+                .as_deref(),
+            Some("https://github.com/octocat/hello-world/pull/42#discussion_r12345")
+        );
+        assert_eq!(
+            github
+                .thread_web_url(67890, ReviewCommentType::General)
+                .as_deref(),
+            Some("https://github.com/octocat/hello-world/pull/42#issuecomment-67890")
+        );
+
+        let github_subtab = PrMetadata {
+            host_type: PrHostType::GitHub,
+            url: Some(
+                "https://github.com/octocat/hello-world/pull/42/files?w=1#diff-abc".to_string(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            github_subtab
+                .thread_web_url(12345, ReviewCommentType::Line)
+                .as_deref(),
+            Some("https://github.com/octocat/hello-world/pull/42#discussion_r12345")
+        );
+        assert_eq!(
+            github_subtab
+                .thread_web_url(67890, ReviewCommentType::General)
+                .as_deref(),
+            Some("https://github.com/octocat/hello-world/pull/42#issuecomment-67890")
+        );
+    }
+
+    #[test]
+    fn thread_web_url_rejects_invalid_inputs() {
+        let mut pr = PrMetadata {
+            host_type: PrHostType::GitHub,
+            url: Some("https://github.com/octocat/hello-world/pull/42".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(pr.thread_web_url(0, ReviewCommentType::Line), None);
+
+        let no_thread_comment = ReviewComment {
+            id: "c1".to_string(),
+            comment_type: ReviewCommentType::Line,
+            file: Some("src/main.rs".to_string()),
+            line: Some(10),
+            context: None,
+            comment: "hi".to_string(),
+            phase: None,
+            phase_id: None,
+            code_lines: None,
+            posted: false,
+            status: None,
+            reason: None,
+            thread_id: None,
+            merged_from_indices: None,
+        };
+        assert_eq!(pr.comment_thread_web_url(&no_thread_comment), None);
+
+        let mut reply_comment = no_thread_comment;
+        reply_comment.thread_id = Some(42);
+        assert_eq!(
+            pr.comment_thread_web_url(&reply_comment).as_deref(),
+            Some("https://github.com/octocat/hello-world/pull/42#discussion_r42")
+        );
+
+        for invalid in [
+            None,
+            Some(""),
+            Some("not a url"),
+            Some("file:///etc/passwd"),
+            Some("javascript:alert(1)"),
+        ] {
+            pr.url = invalid.map(ToString::to_string);
+            assert_eq!(pr.thread_web_url(42, ReviewCommentType::Line), None);
+            assert_eq!(pr.comment_thread_web_url(&reply_comment), None);
+        }
     }
 }

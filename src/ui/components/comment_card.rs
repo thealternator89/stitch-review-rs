@@ -30,9 +30,17 @@ pub struct CommentCardCallbacks {
     pub on_post: Rc<dyn Fn(ReviewComment, &mut Window, &mut App)>,
 }
 
+fn thread_link_tooltip(thread_id: Option<u64>) -> SharedString {
+    match thread_id {
+        Some(id) => format!("Open thread #{id} in browser").into(),
+        None => "Open thread in browser".into(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_comment_card(
     comment: &ReviewComment,
+    thread_url: Option<String>,
     revision: u64,
     is_collapsed: bool,
     is_dismissed: bool,
@@ -85,7 +93,14 @@ pub fn render_comment_card(
                     .flex_1()
                     .child(render_phase_pill(comment.phase.as_deref(), cx))
                     .when_some(
-                        render_critic_status_badge(comment.status, comment.thread_id, true, cx),
+                        render_critic_status_badge(
+                            comment.status,
+                            comment.thread_id,
+                            true,
+                            None,
+                            None,
+                            cx,
+                        ),
                         |el, badge| el.child(badge),
                     )
                     .child(status_badge)
@@ -100,13 +115,33 @@ pub fn render_comment_card(
                     }),
             )
             .child(
-                Button::new(ElementId::Name(format!("expand-{comment_id}").into()))
-                    .ghost()
-                    .xsmall()
-                    .label("Expand")
-                    .on_click(move |_, window, cx| {
-                        on_expand(expand_id.clone(), window, cx);
-                    }),
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .flex_shrink_0()
+                    .when_some(thread_url, |el, url| {
+                        el.child(
+                            Button::new(ElementId::Name(
+                                format!("open-thread-collapsed-{comment_id}").into(),
+                            ))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(LucideIcon::ExternalLink).xsmall())
+                            .tooltip(thread_link_tooltip(comment.thread_id))
+                            .on_click(move |_, _, cx| {
+                                cx.open_url(&url);
+                            }),
+                        )
+                    })
+                    .child(
+                        Button::new(ElementId::Name(format!("expand-{comment_id}").into()))
+                            .ghost()
+                            .xsmall()
+                            .label("Expand")
+                            .on_click(move |_, window, cx| {
+                                on_expand(expand_id.clone(), window, cx);
+                            }),
+                    ),
             )
             .into_any_element();
     }
@@ -148,7 +183,14 @@ pub fn render_comment_card(
                 .flex_wrap()
                 .child(render_phase_pill(comment.phase.as_deref(), cx))
                 .when_some(
-                    render_critic_status_badge(comment.status, comment.thread_id, false, cx),
+                    render_critic_status_badge(
+                        comment.status,
+                        comment.thread_id,
+                        false,
+                        Some(comment_id.as_str()),
+                        thread_url.clone(),
+                        cx,
+                    ),
                     |el, badge| el.child(badge),
                 )
                 .when(!is_line, |el| {
@@ -214,39 +256,65 @@ pub fn render_comment_card(
         .pt_2()
         .border_t_1()
         .border_color(theme.border)
-        .justify_end()
+        .items_center()
+        .justify_between()
         .gap_2()
         .child(
-            Button::new(ElementId::Name(format!("dismiss-{comment_id}").into()))
-                .ghost()
-                .small()
-                .label("Dismiss")
-                .disabled(is_posting)
-                .on_click(move |_, window, cx| {
-                    on_dismiss(dismiss_id.clone(), window, cx);
+            h_flex()
+                .gap_2()
+                .items_center()
+                .when_some(thread_url, |el, url| {
+                    el.child(
+                        Button::new(ElementId::Name(
+                            format!("open-thread-{comment_id}").into(),
+                        ))
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(LucideIcon::ExternalLink).xsmall())
+                        .label("Open Thread")
+                        .tooltip(thread_link_tooltip(comment.thread_id))
+                        .on_click(move |_, _, cx| {
+                            cx.open_url(&url);
+                        }),
+                    )
                 }),
         )
         .child(
-            Button::new(ElementId::Name(format!("edit-{comment_id}").into()))
-                .ghost()
-                .small()
-                .icon(Icon::new(LucideIcon::Pencil).xsmall())
-                .label("Edit")
-                .disabled(is_posting)
-                .on_click(move |_, window, cx| {
-                    on_edit(edit_comment.clone(), window, cx);
-                }),
-        )
-        .child(
-            Button::new(ElementId::Name(format!("post-{comment_id}").into()))
-                .primary()
-                .small()
-                .loading(is_posting)
-                .disabled(is_posting)
-                .label(post_label)
-                .on_click(move |_, window, cx| {
-                    on_post(post_comment.clone(), window, cx);
-                }),
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    Button::new(ElementId::Name(format!("dismiss-{comment_id}").into()))
+                        .ghost()
+                        .small()
+                        .label("Dismiss")
+                        .disabled(is_posting)
+                        .on_click(move |_, window, cx| {
+                            on_dismiss(dismiss_id.clone(), window, cx);
+                        }),
+                )
+                .child(
+                    Button::new(ElementId::Name(format!("edit-{comment_id}").into()))
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(LucideIcon::Pencil).xsmall())
+                        .label("Edit")
+                        .disabled(is_posting)
+                        .on_click(move |_, window, cx| {
+                            on_edit(edit_comment.clone(), window, cx);
+                        }),
+                )
+                .child(
+                    Button::new(ElementId::Name(format!("post-{comment_id}").into()))
+                        .primary()
+                        .small()
+                        .loading(is_posting)
+                        .disabled(is_posting)
+                        .label(post_label)
+                        .on_click(move |_, window, cx| {
+                            on_post(post_comment.clone(), window, cx);
+                        }),
+                ),
         );
 
     card.child(footer).into_any_element()
@@ -496,10 +564,13 @@ pub fn render_critic_status_badge(
     status: Option<ReviewCommentStatus>,
     thread_id: Option<u64>,
     compact: bool,
+    comment_id: Option<&str>,
+    thread_url: Option<String>,
     cx: &App,
 ) -> Option<AnyElement> {
     let theme = cx.theme();
-    let (icon, label, fg, bg) = match status? {
+    let status = status?;
+    let (icon, label, fg, bg) = match status {
         ReviewCommentStatus::Approved => (
             LucideIcon::Check,
             "Approved".to_string(),
@@ -533,6 +604,37 @@ pub fn render_critic_status_badge(
             color_red_surface(),
         ),
     };
+
+    if status == ReviewCommentStatus::Reply
+        && !compact
+        && let Some(url) = thread_url
+    {
+        let tooltip_text = thread_link_tooltip(thread_id);
+        let badge_id = format!("critic-badge-{}", comment_id.unwrap_or("reply"));
+        return Some(
+            h_flex()
+                .id(ElementId::Name(badge_id.into()))
+                .gap_1()
+                .items_center()
+                .px_2()
+                .py_0p5()
+                .rounded(px(999.))
+                .bg(bg)
+                .text_xs()
+                .text_color(fg)
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.85))
+                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.open_url(&url);
+                })
+                .child(Icon::new(icon).xsmall())
+                .child(label)
+                .child(Icon::new(LucideIcon::ExternalLink).xsmall())
+                .into_any_element(),
+        );
+    }
 
     Some(
         h_flex()

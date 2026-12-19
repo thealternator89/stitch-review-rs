@@ -46,6 +46,7 @@ pub struct EditCommentDialogView {
     #[allow(dead_code)]
     commit_sha: String,
     comment: ReviewComment,
+    thread_url: Option<String>,
     backend: Arc<dyn ReviewBackend>,
     can_edit_location: bool,
     is_reply: bool,
@@ -63,10 +64,12 @@ pub struct EditCommentDialogView {
 }
 
 impl EditCommentDialogView {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         pr_key: PrKey,
         commit_sha: String,
         comment: ReviewComment,
+        thread_url: Option<String>,
         backend: Arc<dyn ReviewBackend>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -123,6 +126,7 @@ impl EditCommentDialogView {
             pr_key,
             commit_sha,
             comment,
+            thread_url,
             backend,
             can_edit_location,
             is_reply,
@@ -846,19 +850,44 @@ impl Render for EditCommentDialogView {
                     .unwrap_or_else(|| "General PR Comment".to_string())
             };
 
+            let thread_tooltip: SharedString = match self.comment.thread_id {
+                Some(id) => format!("Open thread #{id} in browser").into(),
+                None => "Open thread in browser".into(),
+            };
+
             return v_flex()
                 .w_full()
                 .gap_3()
                 .child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(4.))
-                        .bg(color_blue_surface())
-                        .text_xs()
-                        .font_family(theme.mono_font_family.clone())
-                        .text_color(color_blue())
-                        .child(pill_text),
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(4.))
+                                .bg(color_blue_surface())
+                                .text_xs()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_color(color_blue())
+                                .child(pill_text),
+                        )
+                        .when_some(self.thread_url.clone(), |el, url| {
+                            el.child(
+                                Button::new("edit-dialog-open-thread")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(LucideIcon::ExternalLink).xsmall())
+                                    .label("Open Thread")
+                                    .tooltip(thread_tooltip)
+                                    .on_click(move |_, _, cx| {
+                                        cx.open_url(&url);
+                                    }),
+                            )
+                        }),
                 )
                 .child(Textarea::new(&self.textarea_state).h(px(240.)))
                 .into_any_element();
@@ -890,11 +919,12 @@ impl Render for EditCommentDialogView {
 /// Non-reply line comments get an expanded file viewer to move the target line within
 /// the same file or detach to a general comment. General comments and thread replies
 /// retain the compact edit dialog.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn open_edit_comment_dialog(
     pr_key: PrKey,
     commit_sha: String,
     comment: &ReviewComment,
+    thread_url: Option<String>,
     backend: Arc<dyn ReviewBackend>,
     on_submit: Rc<dyn Fn(CommentPostEdit, &mut Window, &mut App)>,
     window: &mut Window,
@@ -905,7 +935,15 @@ pub fn open_edit_comment_dialog(
     let comment_owned = comment.clone();
 
     let view = cx.new(|cx| {
-        EditCommentDialogView::new(pr_key, commit_sha, comment_owned, backend, window, cx)
+        EditCommentDialogView::new(
+            pr_key,
+            commit_sha,
+            comment_owned,
+            thread_url,
+            backend,
+            window,
+            cx,
+        )
     });
 
     let dialog_width = if can_edit_location {
