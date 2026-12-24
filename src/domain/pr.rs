@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::domain::{ReviewComment, ReviewCommentType};
+use crate::domain::{ExistingPrCommentThread, ReviewComment, ReviewCommentType};
 
 /// Search filter for active remote PR tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -255,7 +255,9 @@ impl PrMetadata {
                 }
                 parsed.set_query(None);
                 let fragment = match comment_type {
-                    ReviewCommentType::Line => format!("discussion_r{thread_id}"),
+                    ReviewCommentType::Line | ReviewCommentType::File => {
+                        format!("discussion_r{thread_id}")
+                    }
                     ReviewCommentType::General => format!("issuecomment-{thread_id}"),
                 };
                 parsed.set_fragment(Some(&fragment));
@@ -304,6 +306,110 @@ impl PrDiffStatus {
             PrDiffStatus::Unknown => "unknown",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PrVoteAction {
+    Approve,
+    ApproveWithSuggestions,
+    WaitForAuthor,
+    Reject,
+    RequestChanges,
+    Comment,
+}
+
+impl PrVoteAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            PrVoteAction::Approve => "Approve",
+            PrVoteAction::ApproveWithSuggestions => "Approve with suggestions",
+            PrVoteAction::WaitForAuthor => "Wait for author",
+            PrVoteAction::Reject => "Reject",
+            PrVoteAction::RequestChanges => "Request changes",
+            PrVoteAction::Comment => "Comment",
+        }
+    }
+
+    pub fn requires_summary(self, host: PrHostType) -> bool {
+        match host {
+            PrHostType::GitHub => matches!(
+                self,
+                PrVoteAction::RequestChanges | PrVoteAction::Comment
+            ),
+            PrHostType::Azure => false,
+        }
+    }
+
+    pub fn supports_summary_popover(self, host: PrHostType) -> bool {
+        match host {
+            PrHostType::Azure => matches!(
+                self,
+                PrVoteAction::WaitForAuthor | PrVoteAction::Reject
+            ),
+            PrHostType::GitHub => matches!(
+                self,
+                PrVoteAction::RequestChanges | PrVoteAction::Comment
+            ),
+        }
+    }
+
+    pub fn secondary_actions_for_host(host: PrHostType) -> &'static [PrVoteAction] {
+        match host {
+            PrHostType::Azure => &[
+                PrVoteAction::ApproveWithSuggestions,
+                PrVoteAction::WaitForAuthor,
+                PrVoteAction::Reject,
+            ],
+            PrHostType::GitHub => &[PrVoteAction::RequestChanges, PrVoteAction::Comment],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrReviewer {
+    pub display_name: String,
+    pub unique_name: String,
+    pub vote_label: String,
+    pub is_approved: bool,
+    pub is_rejected: bool,
+    pub is_required: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrChangedFile {
+    pub path: String,
+    pub previous_path: Option<String>,
+    pub status: PrDiffStatus,
+    pub additions: Option<usize>,
+    pub deletions: Option<usize>,
+    pub fingerprint: Option<String>,
+    pub patch: Option<String>,
+    #[serde(default)]
+    pub is_binary: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrFileDiffContent {
+    pub path: String,
+    pub fingerprint: Option<String>,
+    pub unified_patch: String,
+    pub is_binary: bool,
+    pub modified_lines: Vec<String>,
+    pub original_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrOverviewData {
+    pub metadata: PrMetadata,
+    pub base_commit_sha: Option<String>,
+    pub head_commit_sha: Option<String>,
+    pub files: Vec<PrChangedFile>,
+    pub threads: Vec<ExistingPrCommentThread>,
+    pub reviewers: Vec<PrReviewer>,
+    pub linked_tickets: Vec<TicketData>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

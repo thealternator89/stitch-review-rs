@@ -54,6 +54,7 @@ pub struct WindowManager {
     pub tray: Option<TrayController>,
     pub tray_popup: Option<(AnyWindowHandle, Entity<ToolboxPopupView>)>,
     pub review_windows: HashMap<PrKey, (AnyWindowHandle, Entity<ReviewResultsWindow>)>,
+    pub last_selected_file: HashMap<PrKey, Option<String>>,
     pub settings_window: Option<(AnyWindowHandle, Entity<SettingsWindow>)>,
     pub onboarding_window: Option<(AnyWindowHandle, Entity<OnboardingWizardWindow>)>,
     pub update_state: Entity<UpdateUiState>,
@@ -82,6 +83,7 @@ impl WindowManager {
             tray: None,
             tray_popup: None,
             review_windows: HashMap::new(),
+            last_selected_file: HashMap::new(),
             settings_window: None,
             onboarding_window: None,
             update_state,
@@ -382,14 +384,17 @@ impl WindowManager {
         }
     }
 
+    #[allow(dead_code)]
     pub fn open_configure_in_popup(pr: PrMetadata, is_rereview: bool, cx: &mut App) {
         Self::open_configure_in_popup_with_options(pr, is_rereview, false, false, cx);
     }
 
+    #[allow(dead_code)]
     pub fn open_configure_in_popup_manual(pr: PrMetadata, is_rereview: bool, cx: &mut App) {
         Self::open_configure_in_popup_with_options(pr, is_rereview, true, true, cx);
     }
 
+    #[allow(dead_code)]
     fn open_configure_in_popup_with_options(
         pr: PrMetadata,
         is_rereview: bool,
@@ -423,9 +428,23 @@ impl WindowManager {
         }
     }
 
+    #[allow(dead_code)]
     pub fn has_review_window(pr_key: &PrKey, cx: &App) -> bool {
         cx.try_global::<Self>()
             .is_some_and(|wm| wm.review_windows.contains_key(pr_key))
+    }
+
+    pub fn get_last_selected_file(pr_key: &PrKey, cx: &App) -> Option<String> {
+        cx.try_global::<Self>()
+            .and_then(|wm| wm.last_selected_file.get(pr_key).cloned().flatten())
+    }
+
+    pub fn set_last_selected_file(pr_key: &PrKey, file: Option<String>, cx: &mut App) {
+        if cx.has_global::<Self>() {
+            cx.global_mut::<Self>()
+                .last_selected_file
+                .insert(pr_key.clone(), file);
+        }
     }
 
     pub fn open_review_window(pr_key: PrKey, cx: &mut App) {
@@ -456,10 +475,10 @@ impl WindowManager {
             return;
         };
 
-        let bounds = Bounds::centered(None, size(px(960.), px(760.)), cx);
+        let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
         let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(680.), px(520.))),
+            window_min_size: Some(size(px(900.), px(600.))),
             ..TitleBar::window_options()
         };
         options.titlebar = Some(TitlebarOptions {

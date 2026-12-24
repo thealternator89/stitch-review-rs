@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -16,8 +16,9 @@ use libsqlite3_sys::{
 };
 
 use crate::domain::{
-    CommentLocationOverride, CopilotUsage, PersistedPrReview, PhaseProgress, PrDiffFile,
-    PrHostType, PrKey, PrMetadata, ReviewComment, ReviewCommentType, UsageTelemetrySummary,
+    CommentLocationOverride, CopilotUsage, DiffLineSide, ManualDraftComment, PersistedPrReview,
+    PhaseProgress, PrDiffFile, PrFileReviewState, PrFlag, PrHostType, PrKey, PrMetadata,
+    PrWorkspaceState, ReviewComment, ReviewCommentType, UsageTelemetrySummary,
 };
 use crate::infrastructure::settings::default_data_local_dir;
 
@@ -62,6 +63,17 @@ pub struct PrReviewSummary {
     pub reviewed_at: DateTime<Utc>,
     pub viewed_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrWorkspaceSummary {
+    pub key: PrKey,
+    pub manual_draft_count: usize,
+    pub flag_count: usize,
+    pub finished_file_count: usize,
+    pub manual_finished_at: Option<DateTime<Utc>>,
+    pub finished_commit_sha: Option<String>,
+    pub metadata: Option<PrMetadata>,
 }
 
 pub struct Database {
@@ -244,6 +256,7 @@ impl Database {
         Ok(changed > 0)
     }
 
+    #[allow(dead_code)]
     pub fn set_pr_review_finished(
         &self,
         key: &PrKey,
@@ -623,6 +636,512 @@ impl Database {
         Ok(keys)
     }
 
+    pub fn get_pr_workspace(&self, key: &PrKey) -> anyhow::Result<PrWorkspaceState> {
+        let guard = self.conn.lock().expect("database mutex poisoned");
+        get_pr_workspace_locked(guard.0, key)
+    }
+
+    pub fn list_pr_workspace_summaries(&self) -> anyhow::Result<HashMap<PrKey, PrWorkspaceSummary>> {
+        let guard = self.conn.lock().expect("database mutex poisoned");
+        let mut map: HashMap<PrKey, PrWorkspaceSummary> = HashMap::new();
+
+        {
+            let stmt = prepare(
+                guard.0,
+                "SELECT host_type, repository_name, pr_id, pr_metadata_json,
+                        manual_finished_at, finished_commit_sha
+                 FROM pr_workspaces",
+            )?;
+            loop {
+                let rc = unsafe { sqlite3_step(stmt.0) };
+                match rc {
+                    SQLITE_ROW => {
+                        let key = PrKey::new(
+                            decode_host_type(&col_text(stmt.0, 0)),
+                            col_text(stmt.0, 1),
+                            col_text(stmt.0, 2),
+                        );
+                        let metadata = col_opt_text(stmt.0, 3)
+                            .and_then(|s| serde_json::from_str::<PrMetadata>(&s).ok());
+                        let manual_finished_at = col_opt_i64(stmt.0, 4)
+                            .and_then(|ms| Utc.timestamp_millis_opt(ms).single());
+                        let finished_commit_sha = col_opt_text(stmt.0, 5);
+                        map.insert(
+                            key.clone(),
+                            PrWorkspaceSummary {
+                                key,
+                                manual_draft_count: 0,
+                                flag_count: 0,
+                                finished_file_count: 0,
+                                manual_finished_at,
+                                finished_commit_sha,
+                                metadata,
+                            },
+                        );
+                    }
+                    SQLITE_DONE => break,
+                    _ => anyhow::bail!("SQLite query failed: {}", unsafe {
+                        last_sqlite_error(guard.0)
+                    }),
+                }
+            }
+        }
+
+        {
+            let stmt = prepare(
+                guard.0,
+                "SELECT host_type, repository_name, pr_id, COUNT(*)
+                 FROM pr_manual_drafts
+                 WHERE posted = 0
+                 GROUP BY host_type, repository_name, pr_id",
+            )?;
+            loop {
+                let rc = unsafe { sqlite3_step(stmt.0) };
+                match rc {
+                    SQLITE_ROW => {
+                        let key = PrKey::new(
+                            decode_host_type(&col_text(stmt.0, 0)),
+                            col_text(stmt.0, 1),
+                            col_text(stmt.0, 2),
+                        );
+                        let count = col_i64(stmt.0, 3).max(0) as usize;
+                        map.entry(key.clone())
+                            .or_insert_with(|| PrWorkspaceSummary {
+                                key,
+                                manual_draft_count: 0,
+                                flag_count: 0,
+                                finished_file_count: 0,
+                                manual_finished_at: None,
+                                finished_commit_sha: None,
+                                metadata: None,
+                            })
+                            .manual_draft_count = count;
+                    }
+                    SQLITE_DONE => break,
+                    _ => anyhow::bail!("SQLite query failed: {}", unsafe {
+                        last_sqlite_error(guard.0)
+                    }),
+                }
+            }
+        }
+
+        {
+            let stmt = prepare(
+                guard.0,
+                "SELECT host_type, repository_name, pr_id, COUNT(*)
+                 FROM pr_flags
+                 GROUP BY host_type, repository_name, pr_id",
+            )?;
+            loop {
+                let rc = unsafe { sqlite3_step(stmt.0) };
+                match rc {
+                    SQLITE_ROW => {
+                        let key = PrKey::new(
+                            decode_host_type(&col_text(stmt.0, 0)),
+                            col_text(stmt.0, 1),
+                            col_text(stmt.0, 2),
+                        );
+                        let count = col_i64(stmt.0, 3).max(0) as usize;
+                        map.entry(key.clone())
+                            .or_insert_with(|| PrWorkspaceSummary {
+                                key,
+                                manual_draft_count: 0,
+                                flag_count: 0,
+                                finished_file_count: 0,
+                                manual_finished_at: None,
+                                finished_commit_sha: None,
+                                metadata: None,
+                            })
+                            .flag_count = count;
+                    }
+                    SQLITE_DONE => break,
+                    _ => anyhow::bail!("SQLite query failed: {}", unsafe {
+                        last_sqlite_error(guard.0)
+                    }),
+                }
+            }
+        }
+
+        {
+            let stmt = prepare(
+                guard.0,
+                "SELECT host_type, repository_name, pr_id, COUNT(*)
+                 FROM pr_file_reviews
+                 GROUP BY host_type, repository_name, pr_id",
+            )?;
+            loop {
+                let rc = unsafe { sqlite3_step(stmt.0) };
+                match rc {
+                    SQLITE_ROW => {
+                        let key = PrKey::new(
+                            decode_host_type(&col_text(stmt.0, 0)),
+                            col_text(stmt.0, 1),
+                            col_text(stmt.0, 2),
+                        );
+                        let count = col_i64(stmt.0, 3).max(0) as usize;
+                        map.entry(key.clone())
+                            .or_insert_with(|| PrWorkspaceSummary {
+                                key,
+                                manual_draft_count: 0,
+                                flag_count: 0,
+                                finished_file_count: 0,
+                                manual_finished_at: None,
+                                finished_commit_sha: None,
+                                metadata: None,
+                            })
+                            .finished_file_count = count;
+                    }
+                    SQLITE_DONE => break,
+                    _ => anyhow::bail!("SQLite query failed: {}", unsafe {
+                        last_sqlite_error(guard.0)
+                    }),
+                }
+            }
+        }
+
+        Ok(map)
+    }
+
+    pub fn upsert_pr_workspace_metadata(
+        &self,
+        key: &PrKey,
+        metadata: &PrMetadata,
+    ) -> anyhow::Result<()> {
+        let norm = PrKey::new(key.host_type, &key.repository_name, &key.pr_id);
+        let metadata_json = serde_json::to_string(metadata)?;
+        let now_ms = Utc::now().timestamp_millis();
+        let guard = self.conn.lock().expect("database mutex poisoned");
+        let stmt = prepare(
+            guard.0,
+            "INSERT INTO pr_workspaces (
+                host_type, repository_name, pr_id, pr_metadata_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(host_type, repository_name, pr_id) DO UPDATE SET
+                pr_metadata_json = excluded.pr_metadata_json,
+                updated_at = excluded.updated_at",
+        )?;
+        bind_text(guard.0, stmt.0, 1, encode_host_type(norm.host_type))?;
+        bind_text(guard.0, stmt.0, 2, &norm.repository_name)?;
+        bind_text(guard.0, stmt.0, 3, &norm.pr_id)?;
+        bind_text(guard.0, stmt.0, 4, &metadata_json)?;
+        bind_i64(guard.0, stmt.0, 5, now_ms)?;
+        step_done(guard.0, stmt.0)?;
+        Ok(())
+    }
+
+    pub fn clear_pr_manual_finished(&self, key: &PrKey) -> anyhow::Result<()> {
+        let norm = PrKey::new(key.host_type, &key.repository_name, &key.pr_id);
+        let now_ms = Utc::now().timestamp_millis();
+        let guard = self.conn.lock().expect("database mutex poisoned");
+        let stmt = prepare(
+            guard.0,
+            "UPDATE pr_workspaces
+             SET manual_finished_at = NULL,
+                 finished_commit_sha = NULL,
+                 updated_at = ?1
+             WHERE host_type = ?2 AND repository_name = ?3 AND pr_id = ?4",
+        )?;
+        bind_i64(guard.0, stmt.0, 1, now_ms)?;
+        bind_text(guard.0, stmt.0, 2, encode_host_type(norm.host_type))?;
+        bind_text(guard.0, stmt.0, 3, &norm.repository_name)?;
+        bind_text(guard.0, stmt.0, 4, &norm.pr_id)?;
+        step_done(guard.0, stmt.0)?;
+        Ok(())
+    }
+
+    pub fn set_pr_finished(
+        &self,
+        key: &PrKey,
+        metadata: Option<&PrMetadata>,
+        commit_sha: Option<&str>,
+        finished: bool,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Option<PersistedPrReview>> {
+        let norm = PrKey::new(key.host_type, &key.repository_name, &key.pr_id);
+        let now_ms = now.timestamp_millis();
+        let finished_ms = finished.then_some(now_ms);
+        let metadata_json = match metadata {
+            Some(m) => Some(serde_json::to_string(m)?),
+            None => None,
+        };
+        let clean_sha = commit_sha
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|_| finished);
+
+        let guard = self.conn.lock().expect("database mutex poisoned");
+        exec_sql(guard.0, "BEGIN IMMEDIATE TRANSACTION;")?;
+        let res = (|| {
+            // Update pr_reviews if present
+            if finished {
+                let stmt = prepare(
+                    guard.0,
+                    "UPDATE pr_reviews
+                     SET finished_at = ?1,
+                         viewed_at = COALESCE(viewed_at, ?1)
+                     WHERE host_type = ?2 AND repository_name = ?3 AND pr_id = ?4",
+                )?;
+                bind_i64(guard.0, stmt.0, 1, now_ms)?;
+                bind_text(guard.0, stmt.0, 2, encode_host_type(norm.host_type))?;
+                bind_text(guard.0, stmt.0, 3, &norm.repository_name)?;
+                bind_text(guard.0, stmt.0, 4, &norm.pr_id)?;
+                step_done(guard.0, stmt.0)?;
+            } else {
+                let stmt = prepare(
+                    guard.0,
+                    "UPDATE pr_reviews
+                     SET finished_at = NULL
+                     WHERE host_type = ?1 AND repository_name = ?2 AND pr_id = ?3",
+                )?;
+                bind_text(guard.0, stmt.0, 1, encode_host_type(norm.host_type))?;
+                bind_text(guard.0, stmt.0, 2, &norm.repository_name)?;
+                bind_text(guard.0, stmt.0, 3, &norm.pr_id)?;
+                step_done(guard.0, stmt.0)?;
+            }
+
+            // Upsert pr_workspaces manual finish state so unreviewed PRs behave identically
+            let stmt = prepare(
+                guard.0,
+                "INSERT INTO pr_workspaces (
+                    host_type, repository_name, pr_id, pr_metadata_json,
+                    manual_finished_at, finished_commit_sha, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(host_type, repository_name, pr_id) DO UPDATE SET
+                    pr_metadata_json = COALESCE(excluded.pr_metadata_json, pr_workspaces.pr_metadata_json),
+                    manual_finished_at = excluded.manual_finished_at,
+                    finished_commit_sha = excluded.finished_commit_sha,
+                    updated_at = excluded.updated_at",
+            )?;
+            bind_text(guard.0, stmt.0, 1, encode_host_type(norm.host_type))?;
+            bind_text(guard.0, stmt.0, 2, &norm.repository_name)?;
+            bind_text(guard.0, stmt.0, 3, &norm.pr_id)?;
+            bind_opt_text(guard.0, stmt.0, 4, metadata_json.as_deref())?;
+            bind_opt_i64(guard.0, stmt.0, 5, finished_ms)?;
+            bind_opt_text(guard.0, stmt.0, 6, clean_sha)?;
+            bind_i64(guard.0, stmt.0, 7, now_ms)?;
+            step_done(guard.0, stmt.0)?;
+
+            get_pr_review_locked(guard.0, &norm)
+        })();
+
+        match res {
+            Ok(review) => {
+                exec_sql(guard.0, "COMMIT;")?;
+                Ok(review)
+            }
+            Err(err) => {
+                let _ = exec_sql(guard.0, "ROLLBACK;");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn save_manual_draft(
+        &self,
+        key: &PrKey,
+        draft: &ManualDraftComment,
+    ) -> anyhow::Result<PrWorkspaceState> {
+        let norm = PrKey::new(key.host_type, &key.repository_name, &key.pr_id);
+        let guard = self.conn.lock().expect("database mutex poisoned");
+        let stmt = prepare(
+            guard.0,
+            "INSERT INTO pr_manual_drafts (
+                id, host_type, repository_name, pr_id, comment_type, file_path,
+                side, start_line, end_line, body, posted, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET
+                comment_type = excluded.comment_type,
+                file_path = excluded.file_path,
+                side = excluded.side,
+                start_line = excluded.start_line,
+                end_line = excluded.end_line,
+                body = excluded.body,
+                posted = excluded.posted,
+                updated_at = excluded.updated_at",
+        )?;
+        bind_text(guard.0, stmt.0, 1, &draft.id)?;
+        bind_text(guard.0, stmt.0, 2, encode_host_type(norm.host_type))?;
+        bind_text(guard.0, stmt.0, 3, &norm.repository_name)?;
+        bind_text(guard.0, stmt.0, 4, &norm.pr_id)?;
+        bind_text(guard.0, stmt.0, 5, encode_comment_type(draft.comment_type))?;
+        bind_opt_text(guard.0, stmt.0, 6, draft.file.as_deref())?;
+        bind_text(guard.0, stmt.0, 7, encode_diff_side(draft.side))?;
+        bind_opt_i64(guard.0, stmt.0, 8, draft.start_line.map(|n| n as i64))?;
+        bind_opt_i64(guard.0, stmt.0, 9, draft.end_line.map(|n| n as i64))?;
+        bind_text(guard.0, stmt.0, 10, &draft.body)?;
+        bind_i64(guard.0, stmt.0, 11, i64::from(draft.posted))?;
+        bind_i64(guard.0, stmt.0, 12, draft.created_at.timestamp_millis())?;
+        bind_i64(guard.0, stmt.0, 13, draft.updated_at.timestamp_millis())?;
+        step_done(guard.0, stmt.0)?;
+        get_pr_workspace_locked(guard.0, &norm)
+    }
+
+    #[allow(dead_code)]
+    pub fn mark_manual_draft_posted(
+        &self,
+        key: &PrKey,
+        draft_id: &str,
+    ) -> anyhow::Result<PrWorkspaceState> {
+        let norm = PrKey::new(key.host_type, &key.repository_name, &key.pr_id);
+        let now_ms = Utc::now().timestamp_millis();
+        let guard = self.conn.lock().expect("database mutex poisoned");
+        let stmt = prepare(
+            guard.0,
+            "UPDATE pr_manual_drafts
+             SET posted = 1, updated_at = ?1
+             WHERE id = ?2 AND host_type = ?3 AND repository_name = ?4 AND pr_id = ?5",
+        )?;
+        bind_i64(guard.0, stmt.0, 1, now_ms)?;
+        bind_text(guard.0, stmt.0, 2, draft_id)?;
+        bind_text(guard.0, stmt.0, 3, encode_host_type(norm.host_type))?;
+        bind_text(guard.0, stmt.0, 4, &norm.repository_name)?;
+        bind_text(guard.0, stmt.0, 5, &norm.pr_id)?;
+        step_done(guard.0, stmt.0)?;
+        get_pr_workspace_locked(guard.0, &norm)
+    }
+
+    pub fn delete_manual_draft(
+        &self,
+        key: &PrKey,
+        draft_id: &str,
+    ) -> anyhow::Result<PrWorkspaceState> {
+        let norm = PrKey::new(key.host_type, &key.repository_name, &key.pr_id);
+        let guard = self.conn.lock().expect("database mutex poisoned");
+        let stmt = prepare(
+            guard.0,
+            "DELETE FROM pr_manual_drafts
+             WHERE id = ?1 AND host_type = ?2 AND repository_name = ?3 AND pr_id = ?4",
+        )?;
+        bind_text(guard.0, stmt.0, 1, draft_id)?;
+        bind_text(guard.0, stmt.0, 2, encode_host_type(norm.host_type))?;
+        bind_text(guard.0, stmt.0, 3, &norm.repository_name)?;
+        bind_text(guard.0, stmt.0, 4, &norm.pr_id)?;
+        step_done(guard.0, stmt.0)?;
+        get_pr_workspace_locked(guard.0, &norm)
+    }
+
+    pub fn toggle_pr_flag(
+        &self,
+        key: &PrKey,
+        file_path: &str,
+        side: Option<DiffLineSide>,
+        line: Option<usize>,
+        commit_sha: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<PrWorkspaceState> {
+        let norm = PrKey::new(key.host_type, &key.repository_name, &key.pr_id);
+        let norm_file = file_path.trim().replace('\\', "/");
+        let side_str = side.map(encode_diff_side);
+        let line_i64 = line.map(|n| n as i64);
+        let guard = self.conn.lock().expect("database mutex poisoned");
+        exec_sql(guard.0, "BEGIN IMMEDIATE TRANSACTION;")?;
+        let res = (|| {
+            let del = prepare(
+                guard.0,
+                "DELETE FROM pr_flags
+                 WHERE host_type = ?1 AND repository_name = ?2 AND pr_id = ?3
+                   AND file_path = ?4
+                   AND side IS ?5
+                   AND line IS ?6",
+            )?;
+            bind_text(guard.0, del.0, 1, encode_host_type(norm.host_type))?;
+            bind_text(guard.0, del.0, 2, &norm.repository_name)?;
+            bind_text(guard.0, del.0, 3, &norm.pr_id)?;
+            bind_text(guard.0, del.0, 4, &norm_file)?;
+            bind_opt_text(guard.0, del.0, 5, side_str)?;
+            bind_opt_i64(guard.0, del.0, 6, line_i64)?;
+            step_done(guard.0, del.0)?;
+            let deleted = unsafe { sqlite3_changes(guard.0) };
+
+            if deleted == 0 {
+                let id = format!(
+                    "flag-{}-{}-{}-{}",
+                    norm.pr_id,
+                    now.timestamp_nanos_opt().unwrap_or_else(|| now.timestamp_millis()),
+                    side_str.unwrap_or("file"),
+                    line.unwrap_or(0)
+                );
+                let ins = prepare(
+                    guard.0,
+                    "INSERT INTO pr_flags (
+                        id, host_type, repository_name, pr_id, file_path,
+                        side, line, commit_sha, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )?;
+                bind_text(guard.0, ins.0, 1, &id)?;
+                bind_text(guard.0, ins.0, 2, encode_host_type(norm.host_type))?;
+                bind_text(guard.0, ins.0, 3, &norm.repository_name)?;
+                bind_text(guard.0, ins.0, 4, &norm.pr_id)?;
+                bind_text(guard.0, ins.0, 5, &norm_file)?;
+                bind_opt_text(guard.0, ins.0, 6, side_str)?;
+                bind_opt_i64(guard.0, ins.0, 7, line_i64)?;
+                bind_opt_text(guard.0, ins.0, 8, commit_sha.map(str::trim).filter(|s| !s.is_empty()))?;
+                bind_i64(guard.0, ins.0, 9, now.timestamp_millis())?;
+                step_done(guard.0, ins.0)?;
+            }
+            get_pr_workspace_locked(guard.0, &norm)
+        })();
+
+        match res {
+            Ok(ws) => {
+                exec_sql(guard.0, "COMMIT;")?;
+                Ok(ws)
+            }
+            Err(err) => {
+                let _ = exec_sql(guard.0, "ROLLBACK;");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn set_file_finished(
+        &self,
+        key: &PrKey,
+        file_path: &str,
+        fingerprint: Option<&str>,
+        commit_sha: Option<&str>,
+        finished: bool,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<PrWorkspaceState> {
+        let norm = PrKey::new(key.host_type, &key.repository_name, &key.pr_id);
+        let norm_file = file_path.trim().replace('\\', "/");
+        let guard = self.conn.lock().expect("database mutex poisoned");
+        if finished {
+            let stmt = prepare(
+                guard.0,
+                "INSERT INTO pr_file_reviews (
+                    host_type, repository_name, pr_id, file_path,
+                    finished_at, file_fingerprint, commit_sha
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(host_type, repository_name, pr_id, file_path) DO UPDATE SET
+                    finished_at = excluded.finished_at,
+                    file_fingerprint = excluded.file_fingerprint,
+                    commit_sha = excluded.commit_sha",
+            )?;
+            bind_text(guard.0, stmt.0, 1, encode_host_type(norm.host_type))?;
+            bind_text(guard.0, stmt.0, 2, &norm.repository_name)?;
+            bind_text(guard.0, stmt.0, 3, &norm.pr_id)?;
+            bind_text(guard.0, stmt.0, 4, &norm_file)?;
+            bind_i64(guard.0, stmt.0, 5, now.timestamp_millis())?;
+            bind_opt_text(guard.0, stmt.0, 6, fingerprint.map(str::trim).filter(|s| !s.is_empty()))?;
+            bind_opt_text(guard.0, stmt.0, 7, commit_sha.map(str::trim).filter(|s| !s.is_empty()))?;
+            step_done(guard.0, stmt.0)?;
+        } else {
+            let stmt = prepare(
+                guard.0,
+                "DELETE FROM pr_file_reviews
+                 WHERE host_type = ?1 AND repository_name = ?2 AND pr_id = ?3
+                   AND file_path = ?4",
+            )?;
+            bind_text(guard.0, stmt.0, 1, encode_host_type(norm.host_type))?;
+            bind_text(guard.0, stmt.0, 2, &norm.repository_name)?;
+            bind_text(guard.0, stmt.0, 3, &norm.pr_id)?;
+            bind_text(guard.0, stmt.0, 4, &norm_file)?;
+            step_done(guard.0, stmt.0)?;
+        }
+        get_pr_workspace_locked(guard.0, &norm)
+    }
+
     pub fn get_usage_summary(&self) -> anyhow::Result<UsageTelemetrySummary> {
         let guard = self.conn.lock().expect("database mutex poisoned");
 
@@ -761,6 +1280,58 @@ fn init_schema(db: *mut sqlite3) -> anyhow::Result<()> {
             pr_id TEXT NOT NULL,
             hidden_at INTEGER NOT NULL,
             PRIMARY KEY (host_type, repository_name, pr_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS pr_workspaces (
+            host_type TEXT NOT NULL,
+            repository_name TEXT NOT NULL,
+            pr_id TEXT NOT NULL,
+            pr_metadata_json TEXT,
+            manual_finished_at INTEGER,
+            finished_commit_sha TEXT,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (host_type, repository_name, pr_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS pr_manual_drafts (
+            id TEXT PRIMARY KEY,
+            host_type TEXT NOT NULL,
+            repository_name TEXT NOT NULL,
+            pr_id TEXT NOT NULL,
+            comment_type TEXT NOT NULL,
+            file_path TEXT,
+            side TEXT NOT NULL DEFAULT 'modified',
+            start_line INTEGER,
+            end_line INTEGER,
+            body TEXT NOT NULL,
+            posted INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pr_manual_drafts_pr ON pr_manual_drafts(host_type, repository_name, pr_id);
+
+        CREATE TABLE IF NOT EXISTS pr_flags (
+            id TEXT PRIMARY KEY,
+            host_type TEXT NOT NULL,
+            repository_name TEXT NOT NULL,
+            pr_id TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            side TEXT,
+            line INTEGER,
+            commit_sha TEXT,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pr_flags_pr ON pr_flags(host_type, repository_name, pr_id);
+
+        CREATE TABLE IF NOT EXISTS pr_file_reviews (
+            host_type TEXT NOT NULL,
+            repository_name TEXT NOT NULL,
+            pr_id TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            finished_at INTEGER NOT NULL,
+            file_fingerprint TEXT,
+            commit_sha TEXT,
+            PRIMARY KEY (host_type, repository_name, pr_id, file_path)
         );",
     )?;
     ensure_pr_reviews_columns(db)
@@ -914,6 +1485,173 @@ fn parse_pushed_pr_comment_count(raw: &str) -> Option<usize> {
     }
 }
 
+fn get_pr_workspace_locked(db: *mut sqlite3, key: &PrKey) -> anyhow::Result<PrWorkspaceState> {
+    let norm = PrKey::new(key.host_type, &key.repository_name, &key.pr_id);
+    let mut state = PrWorkspaceState::default();
+
+    {
+        let stmt = prepare(
+            db,
+            "SELECT manual_finished_at, finished_commit_sha
+             FROM pr_workspaces
+             WHERE host_type = ?1 AND repository_name = ?2 AND pr_id = ?3",
+        )?;
+        bind_text(db, stmt.0, 1, encode_host_type(norm.host_type))?;
+        bind_text(db, stmt.0, 2, &norm.repository_name)?;
+        bind_text(db, stmt.0, 3, &norm.pr_id)?;
+        if unsafe { sqlite3_step(stmt.0) } == SQLITE_ROW {
+            state.manual_finished_at =
+                col_opt_i64(stmt.0, 0).and_then(|ms| Utc.timestamp_millis_opt(ms).single());
+            state.finished_commit_sha = col_opt_text(stmt.0, 1);
+        }
+    }
+
+    {
+        let stmt = prepare(
+            db,
+            "SELECT id, comment_type, file_path, side, start_line, end_line,
+                    body, posted, created_at, updated_at
+             FROM pr_manual_drafts
+             WHERE host_type = ?1 AND repository_name = ?2 AND pr_id = ?3
+             ORDER BY created_at ASC",
+        )?;
+        bind_text(db, stmt.0, 1, encode_host_type(norm.host_type))?;
+        bind_text(db, stmt.0, 2, &norm.repository_name)?;
+        bind_text(db, stmt.0, 3, &norm.pr_id)?;
+        loop {
+            let rc = unsafe { sqlite3_step(stmt.0) };
+            match rc {
+                SQLITE_ROW => {
+                    let created_at = Utc
+                        .timestamp_millis_opt(col_i64(stmt.0, 8))
+                        .single()
+                        .unwrap_or_else(Utc::now);
+                    let updated_at = Utc
+                        .timestamp_millis_opt(col_i64(stmt.0, 9))
+                        .single()
+                        .unwrap_or(created_at);
+                    state.drafts.push(ManualDraftComment {
+                        id: col_text(stmt.0, 0),
+                        comment_type: decode_comment_type(&col_text(stmt.0, 1)),
+                        file: col_opt_text(stmt.0, 2),
+                        side: decode_diff_side(&col_text(stmt.0, 3)),
+                        start_line: col_opt_i64(stmt.0, 4).map(|n| n.max(1) as usize),
+                        end_line: col_opt_i64(stmt.0, 5).map(|n| n.max(1) as usize),
+                        body: col_text(stmt.0, 6),
+                        posted: col_i64(stmt.0, 7) != 0,
+                        created_at,
+                        updated_at,
+                    });
+                }
+                SQLITE_DONE => break,
+                _ => anyhow::bail!("SQLite query failed: {}", unsafe { last_sqlite_error(db) }),
+            }
+        }
+    }
+
+    {
+        let stmt = prepare(
+            db,
+            "SELECT id, file_path, side, line, commit_sha, created_at
+             FROM pr_flags
+             WHERE host_type = ?1 AND repository_name = ?2 AND pr_id = ?3
+             ORDER BY created_at ASC",
+        )?;
+        bind_text(db, stmt.0, 1, encode_host_type(norm.host_type))?;
+        bind_text(db, stmt.0, 2, &norm.repository_name)?;
+        bind_text(db, stmt.0, 3, &norm.pr_id)?;
+        loop {
+            let rc = unsafe { sqlite3_step(stmt.0) };
+            match rc {
+                SQLITE_ROW => {
+                    let created_at = Utc
+                        .timestamp_millis_opt(col_i64(stmt.0, 5))
+                        .single()
+                        .unwrap_or_else(Utc::now);
+                    state.flags.push(PrFlag {
+                        id: col_text(stmt.0, 0),
+                        file_path: col_text(stmt.0, 1),
+                        side: col_opt_text(stmt.0, 2).as_deref().map(decode_diff_side),
+                        line: col_opt_i64(stmt.0, 3).map(|n| n.max(1) as usize),
+                        commit_sha: col_opt_text(stmt.0, 4),
+                        created_at,
+                    });
+                }
+                SQLITE_DONE => break,
+                _ => anyhow::bail!("SQLite query failed: {}", unsafe { last_sqlite_error(db) }),
+            }
+        }
+    }
+
+    {
+        let stmt = prepare(
+            db,
+            "SELECT file_path, finished_at, file_fingerprint, commit_sha
+             FROM pr_file_reviews
+             WHERE host_type = ?1 AND repository_name = ?2 AND pr_id = ?3",
+        )?;
+        bind_text(db, stmt.0, 1, encode_host_type(norm.host_type))?;
+        bind_text(db, stmt.0, 2, &norm.repository_name)?;
+        bind_text(db, stmt.0, 3, &norm.pr_id)?;
+        loop {
+            let rc = unsafe { sqlite3_step(stmt.0) };
+            match rc {
+                SQLITE_ROW => {
+                    let file_path = col_text(stmt.0, 0);
+                    let finished_at = Utc
+                        .timestamp_millis_opt(col_i64(stmt.0, 1))
+                        .single()
+                        .unwrap_or_else(Utc::now);
+                    state.file_reviews.insert(
+                        file_path.clone(),
+                        PrFileReviewState {
+                            file_path,
+                            finished_at,
+                            file_fingerprint: col_opt_text(stmt.0, 2),
+                            commit_sha: col_opt_text(stmt.0, 3),
+                        },
+                    );
+                }
+                SQLITE_DONE => break,
+                _ => anyhow::bail!("SQLite query failed: {}", unsafe { last_sqlite_error(db) }),
+            }
+        }
+    }
+
+    Ok(state)
+}
+
+fn encode_comment_type(ct: ReviewCommentType) -> &'static str {
+    match ct {
+        ReviewCommentType::General => "general",
+        ReviewCommentType::File => "file",
+        ReviewCommentType::Line => "line",
+    }
+}
+
+fn decode_comment_type(raw: &str) -> ReviewCommentType {
+    match raw.to_ascii_lowercase().as_str() {
+        "file" => ReviewCommentType::File,
+        "line" => ReviewCommentType::Line,
+        _ => ReviewCommentType::General,
+    }
+}
+
+fn encode_diff_side(side: DiffLineSide) -> &'static str {
+    match side {
+        DiffLineSide::Original => "original",
+        DiffLineSide::Modified => "modified",
+    }
+}
+
+fn decode_diff_side(raw: &str) -> DiffLineSide {
+    if raw.eq_ignore_ascii_case("original") {
+        DiffLineSide::Original
+    } else {
+        DiffLineSide::Modified
+    }
+}
+
 fn encode_host_type(host: PrHostType) -> &'static str {
     match host {
         PrHostType::Azure => "azure",
@@ -993,6 +1731,26 @@ fn bind_text(db: *mut sqlite3, stmt: *mut sqlite3_stmt, idx: i32, val: &str) -> 
         });
     }
     Ok(())
+}
+
+fn bind_opt_text(
+    db: *mut sqlite3,
+    stmt: *mut sqlite3_stmt,
+    idx: i32,
+    val: Option<&str>,
+) -> anyhow::Result<()> {
+    match val {
+        Some(v) => bind_text(db, stmt, idx, v),
+        None => {
+            let rc = unsafe { sqlite3_bind_null(stmt, idx) };
+            if rc != SQLITE_OK {
+                anyhow::bail!("SQLite bind_null failed ({rc}): {}", unsafe {
+                    last_sqlite_error(db)
+                });
+            }
+            Ok(())
+        }
+    }
 }
 
 fn bind_i64(db: *mut sqlite3, stmt: *mut sqlite3_stmt, idx: i32, val: i64) -> anyhow::Result<()> {
@@ -1626,5 +2384,119 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_drafts_flags_file_reviews_and_unreviewed_finish_roundtrip() {
+        let db = Database::open_in_memory().unwrap();
+        let key = PrKey::new(PrHostType::GitHub, "octo/hello", "77");
+        let now = Utc::now();
+
+        // Finish unreviewed PR
+        let meta = PrMetadata {
+            id: "77".into(),
+            title: "Manual review PR".into(),
+            repository_name: "octo/hello".into(),
+            host_type: PrHostType::GitHub,
+            head_commit_sha: Some("sha-1".into()),
+            ..Default::default()
+        };
+        assert!(
+            db.set_pr_finished(&key, Some(&meta), Some("sha-1"), true, now)
+                .unwrap()
+                .is_none()
+        );
+        let ws = db.get_pr_workspace(&key).unwrap();
+        assert!(ws.manual_finished_at.is_some());
+        assert_eq!(ws.finished_commit_sha.as_deref(), Some("sha-1"));
+
+        // Save, post, and delete manual drafts
+        let draft = ManualDraftComment {
+            id: "d1".into(),
+            comment_type: ReviewCommentType::Line,
+            file: Some("src/main.rs".into()),
+            side: DiffLineSide::Modified,
+            start_line: Some(10),
+            end_line: Some(12),
+            body: "Check error handling".into(),
+            posted: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let ws = db.save_manual_draft(&key, &draft).unwrap();
+        assert_eq!(ws.drafts.len(), 1);
+        assert_eq!(ws.pending_manual_draft_count_for_file("src/main.rs"), 1);
+
+        let ws = db.mark_manual_draft_posted(&key, "d1").unwrap();
+        assert!(ws.drafts[0].posted);
+        assert_eq!(ws.pending_manual_draft_count_for_file("src/main.rs"), 0);
+
+        let ws = db.delete_manual_draft(&key, "d1").unwrap();
+        assert!(ws.drafts.is_empty());
+
+        // Toggle line & file flags
+        let ws = db
+            .toggle_pr_flag(
+                &key,
+                "src/main.rs",
+                Some(DiffLineSide::Original),
+                Some(5),
+                Some("sha-1"),
+                now,
+            )
+            .unwrap();
+        assert!(ws.has_line_flag("src/main.rs", DiffLineSide::Original, 5));
+        let ws = db
+            .toggle_pr_flag(&key, "src/main.rs", None, None, Some("sha-1"), now)
+            .unwrap();
+        assert!(ws.has_file_flag("src/main.rs"));
+        assert_eq!(ws.flag_count_for_file("src/main.rs"), 2);
+
+        // Toggle off line flag
+        let ws = db
+            .toggle_pr_flag(
+                &key,
+                "src/main.rs",
+                Some(DiffLineSide::Original),
+                Some(5),
+                Some("sha-1"),
+                now,
+            )
+            .unwrap();
+        assert!(!ws.has_line_flag("src/main.rs", DiffLineSide::Original, 5));
+        assert!(ws.has_file_flag("src/main.rs"));
+
+        // File finished + fingerprint staleness
+        let ws = db
+            .set_file_finished(
+                &key,
+                "src/main.rs",
+                Some("fp-v1"),
+                Some("sha-1"),
+                true,
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            ws.file_status("src/main.rs", Some("fp-v1")),
+            crate::domain::FileReviewStatus::Finished
+        );
+        assert_eq!(
+            ws.file_status("src/main.rs", Some("fp-v2")),
+            crate::domain::FileReviewStatus::Stale
+        );
+
+        let summaries = db.list_pr_workspace_summaries().unwrap();
+        let summary = summaries.get(&key).unwrap();
+        assert_eq!(summary.flag_count, 1);
+        assert_eq!(summary.finished_file_count, 1);
+        assert!(summary.manual_finished_at.is_some());
+
+        // Clear manual finished
+        db.clear_pr_manual_finished(&key).unwrap();
+        let ws = db.get_pr_workspace(&key).unwrap();
+        assert!(ws.manual_finished_at.is_none());
+        assert_eq!(ws.flags.len(), 1);
+        assert_eq!(ws.file_reviews.len(), 1);
     }
 }
