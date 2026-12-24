@@ -1143,27 +1143,52 @@ impl ReviewJobExecutor for PipelineExecutor {
         let mut metadata = ctx.pr;
         metadata.head_commit_sha = Some(checkout.commit_sha.clone());
 
-        let review = PersistedPrReview {
-            key: ctx.pr_key.clone(),
-            metadata,
-            commit_sha: checkout.commit_sha,
-            diff_files: checkout.diff_files,
-            phase_progress: ordered_phase_progress,
-            raw_comments,
-            critiqued_comments,
-            dismissed_ids: HashSet::new(),
-            usage: total_usage,
-            usage_session_id,
-            critic_ran,
-            reviewed_at,
-            viewed_at: None,
-            finished_at: None,
-        };
-
         let db_save = self.db.clone();
-        let review_to_save = review.clone();
-        match tokio::task::spawn_blocking(move || db_save.save_pr_review(&review_to_save)).await {
-            Ok(Ok(())) => {}
+        let pr_key_for_save = ctx.pr_key.clone();
+
+        let save_res = tokio::task::spawn_blocking(move || -> anyhow::Result<PersistedPrReview> {
+            // Carry forward previously posted AI comments so re-review never loses posted history.
+            if let Some(prev) = db_save.get_pr_review(&pr_key_for_save)? {
+                let mut seen_raw: HashSet<String> =
+                    raw_comments.iter().map(|c| c.id.clone()).collect();
+                for prev_c in prev.raw_comments.into_iter().filter(|c| c.posted) {
+                    if seen_raw.insert(prev_c.id.clone()) {
+                        raw_comments.push(prev_c);
+                    }
+                }
+                let mut seen_crit: HashSet<String> =
+                    critiqued_comments.iter().map(|c| c.id.clone()).collect();
+                for prev_c in prev.critiqued_comments.into_iter().filter(|c| c.posted) {
+                    if seen_crit.insert(prev_c.id.clone()) {
+                        critiqued_comments.push(prev_c);
+                    }
+                }
+            }
+
+            let review = PersistedPrReview {
+                key: pr_key_for_save.clone(),
+                metadata,
+                commit_sha: checkout.commit_sha,
+                diff_files: checkout.diff_files,
+                phase_progress: ordered_phase_progress,
+                raw_comments,
+                critiqued_comments,
+                dismissed_ids: HashSet::new(),
+                usage: total_usage,
+                usage_session_id,
+                critic_ran,
+                reviewed_at,
+                viewed_at: None,
+                finished_at: None,
+            };
+            db_save.save_pr_review(&review)?;
+            let _ = db_save.clear_pr_manual_finished(&pr_key_for_save);
+            Ok(review)
+        })
+        .await;
+
+        match save_res {
+            Ok(Ok(_)) => {}
             Ok(Err(err)) => return Self::failed(format!("Failed to save review: {err}"), false),
             Err(err) => return Self::failed(format!("Database save panicked: {err}"), false),
         }

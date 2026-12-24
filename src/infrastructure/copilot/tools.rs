@@ -383,6 +383,10 @@ pub fn format_existing_comment_threads(threads: &[&ExistingPrCommentThread]) -> 
         }
         let loc_tag = match thread.comment_type {
             ReviewCommentType::General => "General PR Comment".to_string(),
+            ReviewCommentType::File => {
+                let file = thread.file.as_deref().unwrap_or("<unknown>");
+                format!("File Comment on {file}")
+            }
             ReviewCommentType::Line => {
                 let file = thread.file.as_deref().unwrap_or("<unknown>");
                 match thread.line_range.as_ref() {
@@ -707,6 +711,7 @@ mod tests {
                 line_range: Some(ExistingPrCommentLineRange {
                     start_line: Some(15),
                     end_line: Some(25),
+                    side: crate::domain::DiffLineSide::Modified,
                 }),
                 comments: vec![ExistingPrThreadComment {
                     id: Some(1),
@@ -724,6 +729,7 @@ mod tests {
                 line_range: Some(ExistingPrCommentLineRange {
                     start_line: Some(15),
                     end_line: Some(25),
+                    side: crate::domain::DiffLineSide::Modified,
                 }),
                 comments: vec![],
             },
