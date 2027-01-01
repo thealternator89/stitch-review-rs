@@ -5,6 +5,7 @@ mod overview;
 mod progress_drawer;
 mod vote_popover;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -22,18 +23,18 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
+    App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Pixels, Render, Styled as _, Subscription, Window, div, px,
 };
 
 use crate::backend::{BackendEvent, ReviewBackend};
 use crate::domain::{
-    CommentPostEdit, DiffLineSide, FileReviewStatus, ManualDraftComment, PersistedPrReview,
-    PrErrorInfo, PrFileDiffContent, PrKey, PrMetadata, PrOverviewData, PrReviewState,
-    PrVoteAction, PrWorkspaceState, RepoLocationStatus, ReviewComment, ReviewCommentStatus,
-    ReviewCommentType, ReviewJobConfig, ReviewProgressSnapshot, ThemeMode, default_parallelism,
-    is_phase_model_missing, lookup_remembered_author_persona, pr_author_key,
-    resolve_effective_parallelism, system_cpu_count, utf16_line_len,
+    CommentPostEdit, DiffLineSide, FileReviewStatus, ManualCommentKind, ManualDraftComment,
+    PersistedPrReview, PrErrorInfo, PrFileDiffContent, PrKey, PrMetadata, PrOverviewData,
+    PrReviewState, PrVoteAction, PrWorkspaceState, RepoLocationStatus, ReviewComment,
+    ReviewCommentStatus, ReviewCommentType, ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot,
+    ThemeMode, default_parallelism, is_phase_model_missing, lookup_remembered_author_persona,
+    pr_author_key, resolve_effective_parallelism, system_cpu_count, utf16_line_len,
 };
 use crate::infrastructure::runtime::spawn_tokio;
 use crate::ui::components::comment_card::CommentCardCallbacks;
@@ -70,6 +71,7 @@ pub struct PrReviewWindow {
     overview_loading: bool,
     overview_error: Option<String>,
     workspace: PrWorkspaceState,
+    phases: Vec<ReviewPhase>,
     review: Option<PersistedPrReview>,
     live_state: PrReviewState,
     live_snippet: Option<String>,
@@ -91,6 +93,7 @@ pub struct PrReviewWindow {
     diff_state: Entity<DiffState>,
     diff_mode: DiffMode,
     selected_range: Option<DiffLineRange>,
+    selection_bar_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     active_diff_content: Option<PrFileDiffContent>,
     file_diff_loading: bool,
     file_diff_error: Option<String>,
@@ -108,10 +111,15 @@ pub struct PrReviewWindow {
 
     // Persistent input states (never recreated per render)
     general_composer_input: Entity<TextareaState>,
+    general_composer_kind: ManualCommentKind,
+    general_composer_phase_id: Option<String>,
     composer_anchor: Option<ComposerAnchor>,
     inline_composer_input: Entity<TextareaState>,
+    inline_composer_kind: ManualCommentKind,
+    inline_composer_phase_id: Option<String>,
     editing_draft_id: Option<String>,
     edit_draft_input: Entity<TextareaState>,
+    edit_draft_phase_id: Option<String>,
     replying_thread_id: Option<u64>,
     reply_input: Entity<TextareaState>,
 
@@ -202,10 +210,22 @@ impl PrReviewWindow {
                 cx.notify();
             }
         });
-        let diff_sub = cx.subscribe(&diff_state, |this, _, ev: &DiffEvent, cx| match ev {
-            DiffEvent::SelectionChanged(range) => {
-                this.selected_range = range.clone();
+        let diff_sub = cx.subscribe_in(&diff_state, window, |this, _, ev: &DiffEvent, window, cx| match ev {
+            DiffEvent::SelectionChanged(Some(range)) => {
+                this.selected_range = Some(range.clone());
                 cx.notify();
+            }
+            DiffEvent::SelectionChanged(None) => {
+                let pos = window.mouse_position();
+                let in_bar = this
+                    .selection_bar_bounds
+                    .get()
+                    .is_some_and(|b| b.contains(&pos));
+                if !in_bar {
+                    this.selected_range = None;
+                    this.selection_bar_bounds.set(None);
+                    cx.notify();
+                }
             }
             DiffEvent::SelectionEnded(range) => {
                 this.selected_range = Some(range.clone());
@@ -233,6 +253,7 @@ impl PrReviewWindow {
             overview_loading: true,
             overview_error: None,
             workspace: PrWorkspaceState::default(),
+            phases: Vec::new(),
             review: None,
             live_state: PrReviewState::Ready,
             live_snippet: None,
@@ -250,6 +271,7 @@ impl PrReviewWindow {
             diff_state,
             diff_mode: DiffMode::Unified,
             selected_range: None,
+            selection_bar_bounds: Rc::new(Cell::new(None)),
             active_diff_content: None,
             file_diff_loading: false,
             file_diff_error: None,
@@ -263,10 +285,15 @@ impl PrReviewWindow {
             setting_finished: false,
             submitting_vote: false,
             general_composer_input,
+            general_composer_kind: ManualCommentKind::PrComment,
+            general_composer_phase_id: None,
             composer_anchor: None,
             inline_composer_input,
+            inline_composer_kind: ManualCommentKind::PrComment,
+            inline_composer_phase_id: None,
             editing_draft_id: None,
             edit_draft_input,
+            edit_draft_phase_id: None,
             replying_thread_id: None,
             reply_input,
             overview_gen: 0,
@@ -278,6 +305,7 @@ impl PrReviewWindow {
 
         view.reload_overview(window, cx);
         view.reload_workspace(window, cx);
+        view.reload_phases(window, cx);
         view.reload_review(window, cx);
         view.refresh_live_status(window, cx);
         view.listen_to_events(window, cx);
@@ -298,7 +326,11 @@ impl PrReviewWindow {
                                 this.ai_error = None;
                                 this.ai_completed_banner = true;
                                 this.reload_review(window, cx);
+                                this.reload_workspace(window, cx);
                                 this.refresh_live_status(window, cx);
+                            }
+                            BackendEvent::SettingsChanged(_) => {
+                                this.reload_phases(window, cx);
                             }
                             BackendEvent::ReviewResultUpdated(ref k) if *k == this.pr_key => {
                                 this.reload_review(window, cx);
@@ -421,6 +453,24 @@ impl PrReviewWindow {
             .detach();
     }
 
+    fn reload_phases(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        let entity = cx.entity().clone();
+        window
+            .spawn(cx, async move |cx| {
+                let res = spawn_tokio(async move { backend.load_phases().await }).await;
+                let _ = cx.update(|_, cx| {
+                    entity.update(cx, |this, cx| {
+                        if let Ok(phases) = res {
+                            this.phases = phases;
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+    }
+
     fn reload_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.review_gen = self.review_gen.wrapping_add(1);
         let req_gen = self.review_gen;
@@ -519,6 +569,7 @@ impl PrReviewWindow {
     fn select_overview(&mut self, cx: &mut Context<Self>) {
         self.selected_file = None;
         self.selected_range = None;
+        self.selection_bar_bounds.set(None);
         self.composer_anchor = None;
         WindowManager::set_last_selected_file(&self.pr_key, None, cx);
         cx.notify();
@@ -527,11 +578,21 @@ impl PrReviewWindow {
     fn select_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_file = Some(path.clone());
         self.selected_range = None;
+        self.selection_bar_bounds.set(None);
         self.composer_anchor = None;
         self.replying_thread_id = None;
         self.editing_draft_id = None;
         WindowManager::set_last_selected_file(&self.pr_key, Some(path.clone()), cx);
         self.load_file_diff(path, window, cx);
+        cx.notify();
+    }
+
+    fn clear_line_selection(&mut self, cx: &mut Context<Self>) {
+        self.selected_range = None;
+        self.selection_bar_bounds.set(None);
+        self.diff_state.update(cx, |ds, cx| {
+            ds.set_selected_lines(None, cx);
+        });
         cx.notify();
     }
 
@@ -662,6 +723,7 @@ impl PrReviewWindow {
                             this.workspace = ws;
                             this.action_error = None;
                             this.editing_draft_id = None;
+                            this.edit_draft_phase_id = None;
                             this.composer_anchor = None;
                             if let Some(inp) = clear_input {
                                 inp.update(cx, |s, cx| s.set_value("", window, cx));
@@ -802,9 +864,13 @@ impl PrReviewWindow {
         file_path: String,
         side: Option<DiffLineSide>,
         line: Option<usize>,
+        target_phase_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if line.is_some() && self.selected_range.is_some() {
+            self.clear_line_selection(cx);
+        }
         let commit_sha = self
             .overview
             .as_ref()
@@ -817,7 +883,40 @@ impl PrReviewWindow {
             .spawn(cx, async move |cx| {
                 let res = spawn_tokio(async move {
                     backend
-                        .toggle_pr_flag(&key, file_path, side, line, commit_sha)
+                        .toggle_pr_flag(&key, file_path, side, line, commit_sha, target_phase_id)
+                        .await
+                })
+                .await;
+                let _ = cx.update(|_, cx| {
+                    entity.update(cx, |this, cx| {
+                        if let Ok(ws) = res {
+                            this.workspace = ws;
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+    }
+
+    fn set_flag_phase(
+        &mut self,
+        flag_id: String,
+        target_phase_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_range.is_some() {
+            self.clear_line_selection(cx);
+        }
+        let key = self.pr_key.clone();
+        let backend = self.backend.clone();
+        let entity = cx.entity().clone();
+        window
+            .spawn(cx, async move |cx| {
+                let res = spawn_tokio(async move {
+                    backend
+                        .set_pr_flag_phase(&key, &flag_id, target_phase_id)
                         .await
                 })
                 .await;
@@ -1050,6 +1149,7 @@ impl PrReviewWindow {
     fn open_inline_configure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pr = self.metadata.clone();
         let is_rereview = self.review.is_some();
+        let workspace = self.workspace.clone();
         let backend = self.backend.clone();
         window
             .spawn(cx, async move |cx| {
@@ -1080,6 +1180,7 @@ impl PrReviewWindow {
                         settings,
                         phases,
                         models,
+                        workspace,
                         window,
                         cx,
                     );
@@ -1096,6 +1197,7 @@ impl PrReviewWindow {
         settings: &crate::domain::AppSettings,
         phases: &[crate::domain::ReviewPhase],
         models: &[crate::domain::CopilotModelInfo],
+        workspace: &PrWorkspaceState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -1108,6 +1210,7 @@ impl PrReviewWindow {
                 settings.clone(),
                 phases.to_vec(),
                 models.to_vec(),
+                workspace.clone(),
                 window,
                 cx,
             );
@@ -1131,6 +1234,7 @@ impl PrReviewWindow {
                 settings.clone(),
                 phases.to_vec(),
                 models.to_vec(),
+                workspace.clone(),
                 window,
                 cx,
             );
@@ -1172,6 +1276,7 @@ impl PrReviewWindow {
 
         let pr = self.metadata.clone();
         let is_rereview = self.review.is_some();
+        let workspace = self.workspace.clone();
         let backend = self.backend.clone();
         let entity = cx.entity().clone();
         window
@@ -1197,7 +1302,8 @@ impl PrReviewWindow {
                     match repo_status {
                         Ok(RepoLocationStatus::Found(repo_path)) => {
                             Self::enqueue_ai_review_with_path(
-                                backend, pr, repo_path, &settings, &phases, &models, window, cx,
+                                backend, pr, repo_path, &settings, &phases, &models, &workspace,
+                                window, cx,
                             );
                         }
                         Ok(RepoLocationStatus::NeedsClone(plan)) => {
@@ -1209,6 +1315,8 @@ impl PrReviewWindow {
                             let s_clone = settings.clone();
                             let ph_clone = phases.clone();
                             let m_clone = models.clone();
+                            let ws_clone = workspace.clone();
+                            let ws_man = workspace;
                             open_auto_clone_dialog(
                                 pr,
                                 plan,
@@ -1222,6 +1330,7 @@ impl PrReviewWindow {
                                         &s_clone,
                                         &ph_clone,
                                         &m_clone,
+                                        &ws_clone,
                                         window,
                                         cx,
                                     );
@@ -1235,6 +1344,7 @@ impl PrReviewWindow {
                                         settings.clone(),
                                         phases.clone(),
                                         models.clone(),
+                                        ws_man.clone(),
                                         window,
                                         cx,
                                     );
@@ -1246,6 +1356,7 @@ impl PrReviewWindow {
                         Ok(RepoLocationStatus::NameConflict(conflict)) => {
                             let pr_man = pr.clone();
                             let b_man = backend;
+                            let ws_man = workspace;
                             open_repo_name_conflict_dialog(
                                 pr,
                                 conflict,
@@ -1259,6 +1370,7 @@ impl PrReviewWindow {
                                         settings.clone(),
                                         phases.clone(),
                                         models.clone(),
+                                        ws_man.clone(),
                                         window,
                                         cx,
                                     );
@@ -1276,6 +1388,7 @@ impl PrReviewWindow {
                                 settings,
                                 phases,
                                 models,
+                                workspace,
                                 window,
                                 cx,
                             );
@@ -1453,6 +1566,7 @@ impl Render for PrReviewWindow {
                                     this.file_diff_cache.clear();
                                     this.reload_overview(window, cx);
                                     this.reload_workspace(window, cx);
+                                    this.reload_phases(window, cx);
                                 })),
                         )
                         .when_some(pr_url, |el, url| {
@@ -1752,6 +1866,7 @@ impl Render for PrReviewWindow {
                 })
                 .count();
             let manual_pending = self.workspace.pending_manual_draft_count_for_file(&f.path);
+            let agent_notes = self.workspace.agent_context_count_for_file(&f.path);
             let flags = self.workspace.flag_count_for_file(&f.path);
             let unresolved = threads
                 .iter()
@@ -1764,6 +1879,7 @@ impl Render for PrReviewWindow {
                 f.path.clone(),
                 FileIndicators {
                     pending_drafts: ai_pending + manual_pending,
+                    agent_notes,
                     flags,
                     unresolved_threads: unresolved,
                     status: (st != FileReviewStatus::Unfinished).then_some(st),
@@ -1776,6 +1892,7 @@ impl Render for PrReviewWindow {
             .filter(|c| !c.posted && !dismissed_ai_ids.contains(&c.id) && c.file.is_none())
             .count();
         let general_pending = self.workspace.pending_general_draft_count() + general_ai_pending;
+        let general_agent_notes = self.workspace.general_agent_context_count();
         let general_unresolved = threads
             .iter()
             .filter(|t| !t.is_resolved && t.comment_type == ReviewCommentType::General)
@@ -1810,6 +1927,7 @@ impl Render for PrReviewWindow {
             &self.collapsed_dirs,
             &indicators,
             general_pending,
+            general_agent_notes,
             general_unresolved,
             self.overview_loading,
             &tree_callbacks,
@@ -1896,17 +2014,23 @@ impl Render for PrReviewWindow {
             let e_next = entity.clone();
             let e_fflag = entity.clone();
             let e_lflag = entity.clone();
+            let e_fphase = entity.clone();
+            let e_clrsel = entity.clone();
             let e_fc = entity.clone();
             let e_lc = entity.clone();
             let e_ffin = entity.clone();
             let e_csave = entity.clone();
             let e_cpost = entity.clone();
             let e_ccancel = entity.clone();
+            let e_ckind = entity.clone();
+            let e_cphase = entity.clone();
             let e_dpost = entity.clone();
             let e_ddel = entity.clone();
             let e_dedit = entity.clone();
             let e_dsave = entity.clone();
             let e_dcancel = entity.clone();
+            let e_dephase = entity.clone();
+            let e_dchphase = entity.clone();
             let e_ropen = entity.clone();
             let e_rsub = entity.clone();
             let e_rcancel = entity.clone();
@@ -1940,12 +2064,24 @@ impl Render for PrReviewWindow {
                         }
                     });
                 }),
-                on_toggle_file_flag: Rc::new(move |fp, window, cx| {
-                    e_fflag.update(cx, |this, cx| this.toggle_flag(fp, None, None, window, cx));
+                on_toggle_file_flag: Rc::new(move |fp, target_phase, window, cx| {
+                    e_fflag.update(cx, |this, cx| {
+                        this.toggle_flag(fp, None, None, target_phase, window, cx)
+                    });
                 }),
-                on_toggle_line_flag: Rc::new(move |fp, side, line, window, cx| {
+                on_toggle_line_flag: Rc::new(move |fp, side, line, target_phase, window, cx| {
                     e_lflag.update(cx, |this, cx| {
-                        this.toggle_flag(fp, Some(side), Some(line), window, cx)
+                        this.toggle_flag(fp, Some(side), Some(line), target_phase, window, cx)
+                    });
+                }),
+                on_set_flag_phase: Rc::new(move |flag_id, target_phase, window, cx| {
+                    e_fphase.update(cx, |this, cx| {
+                        this.set_flag_phase(flag_id, target_phase, window, cx)
+                    });
+                }),
+                on_clear_selection: Rc::new(move |_, cx| {
+                    e_clrsel.update(cx, |this, cx| {
+                        this.clear_line_selection(cx);
                     });
                 }),
                 on_open_file_composer: Rc::new(move |fp, _, cx| {
@@ -1964,7 +2100,7 @@ impl Render for PrReviewWindow {
                             start_line: start,
                             end_line: end,
                         });
-                        cx.notify();
+                        this.clear_line_selection(cx);
                     });
                 }),
                 on_toggle_file_finished: Rc::new(move |fp, fin, window, cx| {
@@ -1984,6 +2120,12 @@ impl Render for PrReviewWindow {
                             Some((s, e)) => (ReviewCommentType::Line, (Some(s), Some(e))),
                             None => (ReviewCommentType::File, (None, None)),
                         };
+                        let kind = this.inline_composer_kind;
+                        let target_phase_id = if kind == ManualCommentKind::AgentContext {
+                            this.inline_composer_phase_id.clone()
+                        } else {
+                            None
+                        };
                         let draft = ManualDraftComment {
                             id: format!("draft-{}", now.timestamp_nanos_opt().unwrap_or(0)),
                             comment_type,
@@ -1993,6 +2135,8 @@ impl Render for PrReviewWindow {
                             end_line,
                             body,
                             posted: false,
+                            kind,
+                            target_phase_id,
                             created_at: now,
                             updated_at: now,
                         };
@@ -2023,6 +2167,8 @@ impl Render for PrReviewWindow {
                             end_line,
                             body,
                             posted: false,
+                            kind: ManualCommentKind::PrComment,
+                            target_phase_id: None,
                             created_at: now,
                             updated_at: now,
                         };
@@ -2042,6 +2188,18 @@ impl Render for PrReviewWindow {
                         cx.notify();
                     });
                 }),
+                on_set_composer_kind: Rc::new(move |kind, _, cx| {
+                    e_ckind.update(cx, |this, cx| {
+                        this.inline_composer_kind = kind;
+                        cx.notify();
+                    });
+                }),
+                on_set_composer_phase: Rc::new(move |phase, _, cx| {
+                    e_cphase.update(cx, |this, cx| {
+                        this.inline_composer_phase_id = phase;
+                        cx.notify();
+                    });
+                }),
                 on_post_manual_draft: Rc::new(move |draft, window, cx| {
                     let bid = draft.id.clone();
                     e_dpost.update(cx, |this, cx| {
@@ -2054,6 +2212,7 @@ impl Render for PrReviewWindow {
                 on_start_edit_draft: Rc::new(move |draft, window, cx| {
                     e_dedit.update(cx, |this, cx| {
                         this.editing_draft_id = Some(draft.id);
+                        this.edit_draft_phase_id = draft.target_phase_id;
                         this.edit_draft_input
                             .update(cx, |s, cx| s.set_value(draft.body, window, cx));
                         cx.notify();
@@ -2066,6 +2225,9 @@ impl Render for PrReviewWindow {
                             return;
                         }
                         draft.body = body;
+                        if draft.is_agent_context() {
+                            draft.target_phase_id = this.edit_draft_phase_id.clone();
+                        }
                         draft.updated_at = Utc::now();
                         this.save_manual_draft(draft, None, window, cx);
                     });
@@ -2073,7 +2235,21 @@ impl Render for PrReviewWindow {
                 on_cancel_edit_draft: Rc::new(move |_, cx| {
                     e_dcancel.update(cx, |this, cx| {
                         this.editing_draft_id = None;
+                        this.edit_draft_phase_id = None;
                         cx.notify();
+                    });
+                }),
+                on_set_edit_draft_phase: Rc::new(move |phase, _, cx| {
+                    e_dephase.update(cx, |this, cx| {
+                        this.edit_draft_phase_id = phase;
+                        cx.notify();
+                    });
+                }),
+                on_change_draft_phase: Rc::new(move |mut draft, phase, window, cx| {
+                    e_dchphase.update(cx, |this, cx| {
+                        draft.target_phase_id = phase;
+                        draft.updated_at = Utc::now();
+                        this.save_manual_draft(draft, None, window, cx);
                     });
                 }),
                 on_open_reply: Rc::new(move |tid, window, cx| {
@@ -2116,10 +2292,12 @@ impl Render for PrReviewWindow {
                 &self.diff_state,
                 self.diff_mode,
                 self.selected_range.as_ref(),
+                self.selection_bar_bounds.clone(),
                 &file_flags,
                 &file_threads,
                 &file_manual_drafts,
                 &file_ai_comments,
+                &self.phases,
                 &self.collapsed_ai_comments,
                 &dismissed_ai_ids,
                 &self.posting_ids,
@@ -2127,8 +2305,11 @@ impl Render for PrReviewWindow {
                 &self.expanded_resolved_threads,
                 self.composer_anchor.as_ref(),
                 &self.inline_composer_input,
+                self.inline_composer_kind,
+                self.inline_composer_phase_id.as_deref(),
                 self.editing_draft_id.as_deref(),
                 &self.edit_draft_input,
+                self.edit_draft_phase_id.as_deref(),
                 self.replying_thread_id,
                 &self.reply_input,
                 &diff_cb,
@@ -2158,11 +2339,15 @@ impl Render for PrReviewWindow {
             let e_rej = entity.clone();
             let e_gsave = entity.clone();
             let e_gpost = entity.clone();
+            let e_gkind = entity.clone();
+            let e_gphase = entity.clone();
             let e_dpost = entity.clone();
             let e_ddel = entity.clone();
             let e_dedit = entity.clone();
             let e_dsave = entity.clone();
             let e_dcancel = entity.clone();
+            let e_dephase = entity.clone();
+            let e_dchphase = entity.clone();
             let e_ropen = entity.clone();
             let e_rsub = entity.clone();
             let e_rcancel = entity.clone();
@@ -2210,6 +2395,12 @@ impl Render for PrReviewWindow {
                             return;
                         }
                         let now = Utc::now();
+                        let kind = this.general_composer_kind;
+                        let target_phase_id = if kind == ManualCommentKind::AgentContext {
+                            this.general_composer_phase_id.clone()
+                        } else {
+                            None
+                        };
                         let draft = ManualDraftComment {
                             id: format!("draft-gen-{}", now.timestamp_nanos_opt().unwrap_or(0)),
                             comment_type: ReviewCommentType::General,
@@ -2219,6 +2410,8 @@ impl Render for PrReviewWindow {
                             end_line: None,
                             body,
                             posted: false,
+                            kind,
+                            target_phase_id,
                             created_at: now,
                             updated_at: now,
                         };
@@ -2242,6 +2435,8 @@ impl Render for PrReviewWindow {
                             end_line: None,
                             body,
                             posted: false,
+                            kind: ManualCommentKind::PrComment,
+                            target_phase_id: None,
                             created_at: now,
                             updated_at: now,
                         };
@@ -2253,6 +2448,18 @@ impl Render for PrReviewWindow {
                             window,
                             cx,
                         );
+                    });
+                }),
+                on_set_general_composer_kind: Rc::new(move |kind, _, cx| {
+                    e_gkind.update(cx, |this, cx| {
+                        this.general_composer_kind = kind;
+                        cx.notify();
+                    });
+                }),
+                on_set_general_composer_phase: Rc::new(move |phase, _, cx| {
+                    e_gphase.update(cx, |this, cx| {
+                        this.general_composer_phase_id = phase;
+                        cx.notify();
                     });
                 }),
                 on_post_manual_draft: Rc::new(move |draft, window, cx| {
@@ -2267,6 +2474,7 @@ impl Render for PrReviewWindow {
                 on_start_edit_draft: Rc::new(move |draft, window, cx| {
                     e_dedit.update(cx, |this, cx| {
                         this.editing_draft_id = Some(draft.id);
+                        this.edit_draft_phase_id = draft.target_phase_id;
                         this.edit_draft_input
                             .update(cx, |s, cx| s.set_value(draft.body, window, cx));
                         cx.notify();
@@ -2279,6 +2487,9 @@ impl Render for PrReviewWindow {
                             return;
                         }
                         draft.body = body;
+                        if draft.is_agent_context() {
+                            draft.target_phase_id = this.edit_draft_phase_id.clone();
+                        }
                         draft.updated_at = Utc::now();
                         this.save_manual_draft(draft, None, window, cx);
                     });
@@ -2286,7 +2497,21 @@ impl Render for PrReviewWindow {
                 on_cancel_edit_draft: Rc::new(move |_, cx| {
                     e_dcancel.update(cx, |this, cx| {
                         this.editing_draft_id = None;
+                        this.edit_draft_phase_id = None;
                         cx.notify();
+                    });
+                }),
+                on_set_edit_draft_phase: Rc::new(move |phase, _, cx| {
+                    e_dephase.update(cx, |this, cx| {
+                        this.edit_draft_phase_id = phase;
+                        cx.notify();
+                    });
+                }),
+                on_change_draft_phase: Rc::new(move |mut draft, phase, window, cx| {
+                    e_dchphase.update(cx, |this, cx| {
+                        draft.target_phase_id = phase;
+                        draft.updated_at = Utc::now();
+                        this.save_manual_draft(draft, None, window, cx);
                     });
                 }),
                 on_open_reply: Rc::new(move |tid, window, cx| {
@@ -2323,6 +2548,7 @@ impl Render for PrReviewWindow {
                 self.overview_loading,
                 self.overview_error.as_deref(),
                 self.review.as_ref(),
+                &self.phases,
                 self.mode,
                 &general_drafts,
                 &general_threads,
@@ -2335,8 +2561,11 @@ impl Render for PrReviewWindow {
                 &self.expanded_rejected,
                 &self.expanded_resolved_threads,
                 &self.general_composer_input,
+                self.general_composer_kind,
+                self.general_composer_phase_id.as_deref(),
                 self.editing_draft_id.as_deref(),
                 &self.edit_draft_input,
+                self.edit_draft_phase_id.as_deref(),
                 self.replying_thread_id,
                 &self.reply_input,
                 &ov_cb,

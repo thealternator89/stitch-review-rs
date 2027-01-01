@@ -35,6 +35,14 @@ pub fn color_blue_surface() -> Hsla {
     hsla(212.0 / 360.0, 0.70, 0.50, 0.12)
 }
 
+pub fn color_purple() -> Hsla {
+    hsla(265.0 / 360.0, 0.78, 0.62, 1.0)
+}
+
+pub fn color_purple_surface() -> Hsla {
+    hsla(265.0 / 360.0, 0.70, 0.55, 0.14)
+}
+
 pub fn code_snippet_bg() -> Hsla {
     hsla(0.0, 0.0, 0.12, 1.0)
 }

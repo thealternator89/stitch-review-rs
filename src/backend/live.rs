@@ -583,6 +583,7 @@ fn review_to_list_item(
         is_finished: review.finished_at.is_some() && !is_stale,
         is_hidden: false,
         manual_draft_count: 0,
+        agent_context_count: 0,
         flag_count: 0,
         finished_file_count: 0,
         total_file_count: review.diff_files.len(),
@@ -615,6 +616,7 @@ fn remote_pr_to_list_item(
         is_finished: false,
         is_hidden: false,
         manual_draft_count: 0,
+        agent_context_count: 0,
         flag_count: 0,
         finished_file_count: 0,
         total_file_count: 0,
@@ -627,6 +629,7 @@ fn apply_workspace_summary(
     list_fetched_at: Option<DateTime<Utc>>,
 ) {
     item.manual_draft_count = ws.manual_draft_count;
+    item.agent_context_count = ws.agent_context_count;
     item.flag_count = ws.flag_count;
     item.finished_file_count = ws.finished_file_count;
 
@@ -1848,6 +1851,9 @@ impl ReviewBackend for LiveBackend {
         mut comment: ManualDraftComment,
         line_length: Option<usize>,
     ) -> anyhow::Result<PrWorkspaceState> {
+        if comment.is_agent_context() {
+            anyhow::bail!("Agent context comments are local-only and cannot be posted to the PR.");
+        }
         let settings = self.cached_settings.read().await.clone();
         let Some(provider) = create_code_review_provider_for_host(&settings, pr_key.host_type)?
         else {
@@ -1953,11 +1959,38 @@ impl ReviewBackend for LiveBackend {
         side: Option<DiffLineSide>,
         line: Option<usize>,
         commit_sha: Option<String>,
+        target_phase_id: Option<String>,
     ) -> anyhow::Result<PrWorkspaceState> {
         let db = self.db.clone();
         let key = pr_key.clone();
         let ws = tokio::task::spawn_blocking(move || {
-            db.toggle_pr_flag(&key, &file_path, side, line, commit_sha.as_deref(), Utc::now())
+            db.toggle_pr_flag(
+                &key,
+                &file_path,
+                side,
+                line,
+                commit_sha.as_deref(),
+                target_phase_id.as_deref(),
+                Utc::now(),
+            )
+        })
+        .await??;
+        self.emit(BackendEvent::PrWorkspaceUpdated(pr_key.clone()));
+        self.emit(BackendEvent::PrListChanged);
+        Ok(ws)
+    }
+
+    async fn set_pr_flag_phase(
+        &self,
+        pr_key: &PrKey,
+        flag_id: &str,
+        target_phase_id: Option<String>,
+    ) -> anyhow::Result<PrWorkspaceState> {
+        let db = self.db.clone();
+        let key = pr_key.clone();
+        let fid = flag_id.to_string();
+        let ws = tokio::task::spawn_blocking(move || {
+            db.set_pr_flag_phase(&key, &fid, target_phase_id.as_deref())
         })
         .await??;
         self.emit(BackendEvent::PrWorkspaceUpdated(pr_key.clone()));
@@ -3853,6 +3886,7 @@ mod tests {
             is_finished: false,
             is_hidden: false,
             manual_draft_count: 0,
+            agent_context_count: 0,
             flag_count: 0,
             finished_file_count: 0,
             total_file_count: 0,

@@ -118,6 +118,13 @@ pub trait ReviewBackend: Send + Sync {
         side: Option<DiffLineSide>,
         line: Option<usize>,
         commit_sha: Option<String>,
+        target_phase_id: Option<String>,
+    ) -> anyhow::Result<PrWorkspaceState>;
+    async fn set_pr_flag_phase(
+        &self,
+        pr_key: &PrKey,
+        flag_id: &str,
+        target_phase_id: Option<String>,
     ) -> anyhow::Result<PrWorkspaceState>;
     async fn set_file_finished(
         &self,

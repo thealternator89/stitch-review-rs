@@ -1,4 +1,137 @@
-use crate::domain::{KnownDoc, PrDiffFile, ReviewComment, ReviewCommentType};
+use crate::domain::{DiffLineSide, KnownDoc, PrDiffFile, ReviewComment, ReviewCommentType};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewerAgentInput {
+    pub flags: Vec<PromptFlag>,
+    pub context_comments: Vec<PromptContextComment>,
+}
+
+impl ReviewerAgentInput {
+    pub fn is_empty(&self) -> bool {
+        self.flags.is_empty() && self.context_comments.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptFlag {
+    pub file_path: String,
+    pub side: Option<DiffLineSide>,
+    pub line: Option<usize>,
+    pub target_phase_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptContextComment {
+    pub comment_type: ReviewCommentType,
+    pub file: Option<String>,
+    pub side: DiffLineSide,
+    pub start_line: Option<usize>,
+    pub end_line: Option<usize>,
+    pub body: String,
+    pub target_phase_label: Option<String>,
+}
+
+fn format_diff_side_label(side: DiffLineSide) -> &'static str {
+    match side {
+        DiffLineSide::Original => "original/deleted",
+        DiffLineSide::Modified => "modified",
+    }
+}
+
+fn format_reviewer_agent_input_block(input: &ReviewerAgentInput, for_critic: bool) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+
+    let mut sections = Vec::new();
+    if for_critic {
+        sections.push(
+            "The human reviewer explicitly flagged the following areas and/or provided these context notes for this review.\nGive extra weight to proposed comments that directly investigate or address these flagged locations or reviewer notes; do not reject them as nitpicks or out-of-scope unless they are factually incorrect, inaccurate, or already resolved."
+                .to_string(),
+        );
+    } else {
+        sections.push(
+            "The human reviewer flagged specific areas and/or provided context notes for this review.\nGive special consideration and heightened scrutiny to these files, lines, and questions/notes when applying `<phase_guidelines>`.\nStill only emit comments when you find genuine, actionable issues — never emit \"looks good\" comments if everything is safe."
+                .to_string(),
+        );
+    }
+
+    if !input.flags.is_empty() {
+        let mut lines = vec!["Flagged areas:".to_string()];
+        for flag in &input.flags {
+            let loc = match flag.line {
+                Some(line) => {
+                    let side_str = format_diff_side_label(flag.side.unwrap_or_default());
+                    format!("`{}` (line {line}, {side_str})", flag.file_path)
+                }
+                None => format!("`{}` (entire file)", flag.file_path),
+            };
+            let phase_suffix = if for_critic {
+                flag.target_phase_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|l| format!(" [Target: {l}]"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            lines.push(format!("- {loc}{phase_suffix}"));
+        }
+        sections.push(lines.join("\n"));
+    }
+
+    if !input.context_comments.is_empty() {
+        let mut lines = vec!["Reviewer context & questions:".to_string()];
+        for note in &input.context_comments {
+            let loc = match note.comment_type {
+                ReviewCommentType::General => "General PR note".to_string(),
+                ReviewCommentType::File => match note.file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(file) => format!("`{file}` (entire file)"),
+                    None => "General PR note".to_string(),
+                },
+                ReviewCommentType::Line => match note.file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(file) => {
+                        let side_str = format_diff_side_label(note.side);
+                        match (note.start_line, note.end_line) {
+                            (Some(s), Some(e)) if s != e => {
+                                format!("`{file}` (lines {s}-{e}, {side_str})")
+                            }
+                            (Some(s), _) => format!("`{file}` (line {s}, {side_str})"),
+                            (None, Some(e)) => format!("`{file}` (line {e}, {side_str})"),
+                            (None, None) => format!("`{file}` (entire file)"),
+                        }
+                    }
+                    None => "General PR note".to_string(),
+                },
+            };
+            let phase_suffix = if for_critic {
+                note.target_phase_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|l| format!(" [Target: {l}]"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let body_indented = note
+                .body
+                .trim()
+                .lines()
+                .map(|l| format!("  {l}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            lines.push(format!("- {loc}{phase_suffix}:\n{body_indented}"));
+        }
+        sections.push(lines.join("\n"));
+    }
+
+    format!(
+        "\n<reviewer_flagged_areas_and_context>\n{}\n</reviewer_flagged_areas_and_context>\n",
+        sections.join("\n\n")
+    )
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn build_phase_review_prompt(
@@ -10,6 +143,7 @@ pub fn build_phase_review_prompt(
     known_docs: &[KnownDoc],
     custom_instructions: &str,
     persona_guidelines: &str,
+    reviewer_focus: &ReviewerAgentInput,
 ) -> String {
     let persona_instruction = if persona_guidelines.trim().is_empty() {
         String::new()
@@ -57,6 +191,8 @@ pub fn build_phase_review_prompt(
         )
     };
 
+    let reviewer_focus_block = format_reviewer_agent_input_block(reviewer_focus, false);
+
     let custom_instructions_block = if custom_instructions.trim().is_empty() {
         String::new()
     } else {
@@ -76,7 +212,7 @@ pub fn build_phase_review_prompt(
 <phase_guidelines>
 {phase_content}
 </phase_guidelines>
-{custom_instructions_block}
+{reviewer_focus_block}{custom_instructions_block}
 ## Constraints & Scope
 - Read-only: inspect the repository without modifying, creating, or deleting any files or running mutating commands.
 - Inspect the changed files and use git history (`git diff` or `git log`) to identify the exact added and modified lines.
@@ -105,6 +241,7 @@ pub fn build_critic_prompt(
     pr_description: &str,
     persona_guidelines: &str,
     critic_instruction: &str,
+    reviewer_focus: &ReviewerAgentInput,
 ) -> String {
     let count = comments.len();
     let comments_formatted = comments
@@ -163,9 +300,11 @@ pub fn build_critic_prompt(
         )
     };
 
+    let reviewer_focus_block = format_reviewer_agent_input_block(reviewer_focus, true);
+
     format!(
         r#"Evaluate the {count} draft pull request review comments below and decide the disposition of each.
-{critic_instruction_block}{pr_description_block}{persona_instruction}
+{critic_instruction_block}{pr_description_block}{persona_instruction}{reviewer_focus_block}
 <proposed_comments>
 {comments_formatted}
 </proposed_comments>
@@ -235,6 +374,7 @@ mod tests {
             &[],
             "\n  ",
             "",
+            &ReviewerAgentInput::default(),
         );
         assert!(minimal.contains(
             r#"Review the Pull Request changes in the repository for phase "Security Audit"."#
@@ -245,6 +385,7 @@ mod tests {
         assert!(!minimal.contains("<pr_description>"));
         assert!(!minimal.contains("<linked_story>"));
         assert!(!minimal.contains("<available_documentation>"));
+        assert!(!minimal.contains("<reviewer_flagged_areas_and_context>"));
         assert!(!minimal.contains("<custom_instructions>"));
         assert!(minimal.contains(
             r#"{"type": "general", "comment": "Your review comment in Markdown format"}"#
@@ -266,12 +407,95 @@ mod tests {
             &docs,
             "  Focus on edge cases  ",
             "  Be concise  ",
+            &ReviewerAgentInput::default(),
         );
         assert!(full.contains("<review_focus>\nApply these focus and tone guidelines to your review:\nBe concise\n</review_focus>"));
         assert!(full.contains("<pr_description>\nAdds JWT validation\n</pr_description>"));
         assert!(full.contains("<linked_story>\nTicket ID: 99\n</linked_story>"));
         assert!(full.contains("<available_documentation>\nFetch any of these documents with the `request_documentation` tool using its ID:\n- \"Auth Architecture\" (ID: 12345)\n</available_documentation>"));
         assert!(full.contains("<custom_instructions>\nFocus on edge cases\n</custom_instructions>"));
+        assert!(!full.contains("<reviewer_flagged_areas_and_context>"));
+    }
+
+    #[test]
+    fn phase_and_critic_prompts_format_reviewer_flags_and_context_comments() {
+        let files = vec![PrDiffFile {
+            path: "src/auth.rs".into(),
+            status: PrDiffStatus::Modified,
+        }];
+        let focus = ReviewerAgentInput {
+            flags: vec![
+                PromptFlag {
+                    file_path: "src/auth.rs".into(),
+                    side: None,
+                    line: None,
+                    target_phase_label: None,
+                },
+                PromptFlag {
+                    file_path: "src/auth.rs".into(),
+                    side: Some(DiffLineSide::Original),
+                    line: Some(12),
+                    target_phase_label: Some("Security Audit".into()),
+                },
+            ],
+            context_comments: vec![
+                PromptContextComment {
+                    comment_type: ReviewCommentType::General,
+                    file: None,
+                    side: DiffLineSide::Modified,
+                    start_line: None,
+                    end_line: None,
+                    body: "Focus on token rotation.".into(),
+                    target_phase_label: None,
+                },
+                PromptContextComment {
+                    comment_type: ReviewCommentType::File,
+                    file: Some("src/auth.rs".into()),
+                    side: DiffLineSide::Modified,
+                    start_line: None,
+                    end_line: None,
+                    body: "Whole file note.".into(),
+                    target_phase_label: Some("Security Audit".into()),
+                },
+                PromptContextComment {
+                    comment_type: ReviewCommentType::Line,
+                    file: Some("src/auth.rs".into()),
+                    side: DiffLineSide::Modified,
+                    start_line: Some(40),
+                    end_line: Some(44),
+                    body: "Line one\nLine two".into(),
+                    target_phase_label: Some("Security Audit".into()),
+                },
+            ],
+        };
+
+        let phase_prompt = build_phase_review_prompt(
+            "Security Audit",
+            "Check auth.",
+            &files,
+            "",
+            "",
+            &[],
+            "",
+            "",
+            &focus,
+        );
+        assert!(phase_prompt.contains("<reviewer_flagged_areas_and_context>"));
+        assert!(phase_prompt.contains("never emit \"looks good\" comments if everything is safe."));
+        assert!(phase_prompt.contains("- `src/auth.rs` (entire file)"));
+        assert!(phase_prompt.contains("- `src/auth.rs` (line 12, original/deleted)"));
+        assert!(phase_prompt.contains("- General PR note:\n  Focus on token rotation."));
+        assert!(phase_prompt.contains("- `src/auth.rs` (entire file):\n  Whole file note."));
+        assert!(phase_prompt.contains("- `src/auth.rs` (lines 40-44, modified):\n  Line one\n  Line two"));
+        assert!(!phase_prompt.contains("[Target: Security Audit]"));
+
+        let critic_prompt = build_critic_prompt(&[], "", "", "", &focus);
+        assert!(critic_prompt.contains("<reviewer_flagged_areas_and_context>"));
+        assert!(critic_prompt.contains("Give extra weight to proposed comments"));
+        assert!(critic_prompt.contains("- `src/auth.rs` (line 12, original/deleted) [Target: Security Audit]"));
+        assert!(critic_prompt.contains("- `src/auth.rs` (entire file) [Target: Security Audit]:\n  Whole file note."));
+        assert!(critic_prompt.contains("- `src/auth.rs` (lines 40-44, modified) [Target: Security Audit]:\n  Line one\n  Line two"));
+        assert!(critic_prompt.contains("- General PR note:\n  Focus on token rotation."));
     }
 
     #[test]
@@ -311,7 +535,13 @@ mod tests {
             },
         ];
 
-        let prompt = build_critic_prompt(&comments, "  PR Desc  ", "  Mentor tone  ", "  Be strict  ");
+        let prompt = build_critic_prompt(
+            &comments,
+            "  PR Desc  ",
+            "  Mentor tone  ",
+            "  Be strict  ",
+            &ReviewerAgentInput::default(),
+        );
         assert!(prompt.contains(
             "Evaluate the 2 draft pull request review comments below and decide the disposition of each."
         ));
@@ -324,9 +554,16 @@ mod tests {
         assert!(prompt.contains(r#"<comment index="2" type="general">"#));
         assert!(prompt.contains("account for every input comment (`1` through `2`) in an action."));
 
-        let minimal = build_critic_prompt(&comments, " ", "", "");
+        let minimal = build_critic_prompt(
+            &comments,
+            " ",
+            "",
+            "",
+            &ReviewerAgentInput::default(),
+        );
         assert!(!minimal.contains("<critic_instructions>"));
         assert!(!minimal.contains("<pr_description>"));
         assert!(!minimal.contains("<review_focus>"));
+        assert!(!minimal.contains("<reviewer_flagged_areas_and_context>"));
     }
 }

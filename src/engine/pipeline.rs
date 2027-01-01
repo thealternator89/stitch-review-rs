@@ -10,12 +10,16 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::domain::{
-    AppSettings, CopilotModelInfo, CopilotUsage, KnownDoc, PersistedPrReview, PhaseProgress,
-    PhaseRunStatus, PhaseUsage, PrDiffFile, PrErrorInfo, PrMetadata, ReviewComment,
-    ReviewCommentStatus, ReviewCommentType, ReviewPhase, TicketData, resolve_billing_multiplier,
+    AppSettings, CopilotModelInfo, CopilotUsage, KnownDoc, ManualDraftComment,
+    PersistedPrReview, PhaseProgress, PhaseRunStatus, PhaseUsage, PrDiffFile, PrErrorInfo, PrFlag,
+    PrMetadata, PrWorkspaceState, ReviewComment, ReviewCommentStatus, ReviewCommentType,
+    ReviewPhase, TicketData, resolve_billing_multiplier,
 };
 use crate::engine::critic::apply_critic_decisions;
-use crate::engine::prompts::{build_critic_prompt, build_phase_review_prompt};
+use crate::engine::prompts::{
+    PromptContextComment, PromptFlag, ReviewerAgentInput, build_critic_prompt,
+    build_phase_review_prompt,
+};
 use crate::engine::scheduler::{
     JobExecutionContext, JobExecutionOutcome, JobProgressUpdate, ReviewJobExecutor,
 };
@@ -81,6 +85,167 @@ pub fn phase_attaches(phase: &ReviewPhase, kind: &str) -> bool {
         .attach
         .iter()
         .any(|a| a.trim().eq_ignore_ascii_case(kind))
+}
+
+fn normalize_rel_path(path: &str) -> String {
+    let mut s = path.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    s.trim_start_matches('/').to_string()
+}
+
+fn matches_phase_target(target_phase_id: Option<&str>, phase_id: &str) -> bool {
+    match target_phase_id.map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(target) => target.eq_ignore_ascii_case(phase_id.trim()),
+    }
+}
+
+pub fn build_phase_agent_input(
+    phase: &ReviewPhase,
+    eligible_files: &[PrDiffFile],
+    flags: &[PrFlag],
+    context_comments: &[ManualDraftComment],
+) -> ReviewerAgentInput {
+    let eligible_set: HashSet<String> = eligible_files
+        .iter()
+        .map(|f| normalize_rel_path(&f.path))
+        .collect();
+
+    let prompt_flags = flags
+        .iter()
+        .filter(|f| {
+            matches_phase_target(f.target_phase_id.as_deref(), &phase.id)
+                && eligible_set.contains(&normalize_rel_path(&f.file_path))
+        })
+        .map(|f| PromptFlag {
+            file_path: normalize_rel_path(&f.file_path),
+            side: f.side,
+            line: f.line,
+            target_phase_label: f
+                .target_phase_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|_| phase.title.clone()),
+        })
+        .collect();
+
+    let prompt_context = context_comments
+        .iter()
+        .filter(|d| {
+            d.is_agent_context()
+                && !d.body.trim().is_empty()
+                && matches_phase_target(d.target_phase_id.as_deref(), &phase.id)
+                && (d.comment_type == ReviewCommentType::General
+                    || d.file.is_none()
+                    || d.file
+                        .as_deref()
+                        .is_some_and(|fp| eligible_set.contains(&normalize_rel_path(fp))))
+        })
+        .map(|d| PromptContextComment {
+            comment_type: d.comment_type,
+            file: d.file.as_deref().map(normalize_rel_path),
+            side: d.side,
+            start_line: d.start_line,
+            end_line: d.end_line,
+            body: d.body.trim().to_string(),
+            target_phase_label: d
+                .target_phase_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|_| phase.title.clone()),
+        })
+        .collect();
+
+    ReviewerAgentInput {
+        flags: prompt_flags,
+        context_comments: prompt_context,
+    }
+}
+
+pub fn build_critic_agent_input(
+    active_tasks: &[(ReviewPhase, Vec<PrDiffFile>)],
+    flags: &[PrFlag],
+    context_comments: &[ManualDraftComment],
+) -> ReviewerAgentInput {
+    let phase_titles: HashMap<String, String> = active_tasks
+        .iter()
+        .map(|(p, _)| (p.id.trim().to_ascii_lowercase(), p.title.clone()))
+        .collect();
+    let eligible_sets: Vec<(&ReviewPhase, HashSet<String>)> = active_tasks
+        .iter()
+        .map(|(p, files)| {
+            let set = files
+                .iter()
+                .map(|f| normalize_rel_path(&f.path))
+                .collect::<HashSet<_>>();
+            (p, set)
+        })
+        .collect();
+
+    let resolve_label = |target: Option<&str>| -> Option<String> {
+        let trimmed = target.map(str::trim).filter(|s| !s.is_empty())?;
+        Some(
+            phase_titles
+                .get(&trimmed.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_else(|| trimmed.to_string()),
+        )
+    };
+
+    let mut seen_flags = HashSet::new();
+    let mut prompt_flags = Vec::new();
+    for f in flags {
+        let norm_file = normalize_rel_path(&f.file_path);
+        let matched = eligible_sets.iter().any(|(phase, set)| {
+            matches_phase_target(f.target_phase_id.as_deref(), &phase.id)
+                && set.contains(&norm_file)
+        });
+        if matched && seen_flags.insert(f.id.clone()) {
+            prompt_flags.push(PromptFlag {
+                file_path: norm_file,
+                side: f.side,
+                line: f.line,
+                target_phase_label: resolve_label(f.target_phase_id.as_deref()),
+            });
+        }
+    }
+
+    let mut seen_ctx = HashSet::new();
+    let mut prompt_context = Vec::new();
+    for d in context_comments {
+        if !d.is_agent_context() || d.body.trim().is_empty() {
+            continue;
+        }
+        let is_general = d.comment_type == ReviewCommentType::General || d.file.is_none();
+        let norm_file = d.file.as_deref().map(normalize_rel_path);
+        let matched = eligible_sets.iter().any(|(phase, set)| {
+            matches_phase_target(d.target_phase_id.as_deref(), &phase.id)
+                && (is_general
+                    || norm_file
+                        .as_deref()
+                        .is_some_and(|fp| set.contains(fp)))
+        });
+        if matched && seen_ctx.insert(d.id.clone()) {
+            prompt_context.push(PromptContextComment {
+                comment_type: d.comment_type,
+                file: norm_file,
+                side: d.side,
+                start_line: d.start_line,
+                end_line: d.end_line,
+                body: d.body.trim().to_string(),
+                target_phase_label: resolve_label(d.target_phase_id.as_deref()),
+            });
+        }
+    }
+
+    ReviewerAgentInput {
+        flags: prompt_flags,
+        context_comments: prompt_context,
+    }
 }
 
 fn parse_optional_usize(val: Option<&Value>) -> Option<usize> {
@@ -694,6 +859,35 @@ impl ReviewJobExecutor for PipelineExecutor {
             active_tasks.push((phase.clone(), eligible));
         }
 
+        // 6.5. Snapshot reviewer flags & agent context comments from SQLite
+        let workspace_snapshot: PrWorkspaceState = {
+            let db_ws = self.db.clone();
+            let pr_key_ws = ctx.pr_key.clone();
+            tokio::task::spawn_blocking(move || db_ws.get_pr_workspace(&pr_key_ws))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+        };
+        let captured_flags: Vec<PrFlag> = workspace_snapshot.flags;
+        let captured_context_all: Vec<ManualDraftComment> = workspace_snapshot
+            .drafts
+            .into_iter()
+            .filter(|d| d.is_agent_context())
+            .collect();
+        let captured_flag_ids: Vec<String> = captured_flags.iter().map(|f| f.id.clone()).collect();
+        let captured_context_ids: Vec<String> =
+            captured_context_all.iter().map(|d| d.id.clone()).collect();
+        let captured_context_comments: Vec<ManualDraftComment> = captured_context_all
+            .into_iter()
+            .filter(|d| !d.body.trim().is_empty())
+            .collect();
+        let critic_agent_input = build_critic_agent_input(
+            &active_tasks,
+            &captured_flags,
+            &captured_context_comments,
+        );
+
         // 7. Parallel Phase Worker Pool (bounded by P and Global SessionPool G)
         let mut raw_comments: Vec<ReviewComment> = Vec::new();
         let mut phase_usages: Vec<PhaseUsage> = Vec::new();
@@ -701,6 +895,8 @@ impl ReviewJobExecutor for PipelineExecutor {
 
         if !active_tasks.is_empty() {
             let tasks_arc = Arc::new(active_tasks);
+            let flags_arc = Arc::new(captured_flags);
+            let context_arc = Arc::new(captured_context_comments);
             let next_task_idx = Arc::new(AtomicUsize::new(0));
             let first_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let collected_comments: Arc<Mutex<Vec<ReviewComment>>> =
@@ -716,6 +912,8 @@ impl ReviewJobExecutor for PipelineExecutor {
 
             for _ in 0..worker_count {
                 let tasks_arc = tasks_arc.clone();
+                let flags_arc = flags_arc.clone();
+                let context_arc = context_arc.clone();
                 let next_task_idx = next_task_idx.clone();
                 let first_error = first_error.clone();
                 let collected_comments = collected_comments.clone();
@@ -799,6 +997,12 @@ impl ReviewJobExecutor for PipelineExecutor {
                             &[]
                         };
 
+                        let phase_reviewer_focus = build_phase_agent_input(
+                            phase,
+                            eligible_files,
+                            &flags_arc,
+                            &context_arc,
+                        );
                         let prompt = build_phase_review_prompt(
                             &phase.title,
                             &phase.body,
@@ -808,6 +1012,7 @@ impl ReviewJobExecutor for PipelineExecutor {
                             phase_docs,
                             &custom_instructions,
                             &persona_guidelines,
+                            &phase_reviewer_focus,
                         );
 
                         let session = match copilot
@@ -1001,6 +1206,7 @@ impl ReviewJobExecutor for PipelineExecutor {
                     &pr_description,
                     &persona_guidelines,
                     &critic_instruction,
+                    &critic_agent_input,
                 );
 
                 let session = match self
@@ -1183,6 +1389,13 @@ impl ReviewJobExecutor for PipelineExecutor {
             };
             db_save.save_pr_review(&review)?;
             let _ = db_save.clear_pr_manual_finished(&pr_key_for_save);
+            if !captured_flag_ids.is_empty() || !captured_context_ids.is_empty() {
+                let _ = db_save.clear_pr_agent_inputs(
+                    &pr_key_for_save,
+                    &captured_flag_ids,
+                    &captured_context_ids,
+                );
+            }
             Ok(review)
         })
         .await;
@@ -1696,5 +1909,171 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase_and_critic_agent_input_routing_enforces_target_and_strict_globs() {
+        use crate::domain::{DiffLineSide, ManualCommentKind, PrDiffStatus};
+        let now = Utc::now();
+
+        let sec_phase = ReviewPhase {
+            id: "020-security.md".into(),
+            title: "Security Audit".into(),
+            ..Default::default()
+        };
+        let ui_phase = ReviewPhase {
+            id: "030-ui.md".into(),
+            title: "UI Review".into(),
+            ..Default::default()
+        };
+
+        let sec_files = vec![PrDiffFile {
+            path: "src/auth/token.rs".into(),
+            status: PrDiffStatus::Modified,
+        }];
+        let ui_files = vec![PrDiffFile {
+            path: "src/ui/button.rs".into(),
+            status: PrDiffStatus::Modified,
+        }];
+
+        let flags = vec![
+            // Targeted to security, matches security eligible files (with Windows backslash)
+            PrFlag {
+                id: "f-sec".into(),
+                file_path: r"src\auth\token.rs".into(),
+                side: Some(DiffLineSide::Modified),
+                line: Some(15),
+                commit_sha: None,
+                target_phase_id: Some("020-security.md".into()),
+                created_at: now,
+            },
+            // All phases, matches UI only
+            PrFlag {
+                id: "f-all-ui".into(),
+                file_path: "src/ui/button.rs".into(),
+                side: None,
+                line: None,
+                commit_sha: None,
+                target_phase_id: None,
+                created_at: now,
+            },
+            // Targeted to security, but file NOT in security's eligible files (strict glob filtering)
+            PrFlag {
+                id: "f-sec-excluded".into(),
+                file_path: "src/ui/button.rs".into(),
+                side: None,
+                line: None,
+                commit_sha: None,
+                target_phase_id: Some("020-security.md".into()),
+                created_at: now,
+            },
+            // Targeted to a phase that did not run
+            PrFlag {
+                id: "f-skipped".into(),
+                file_path: "src/auth/token.rs".into(),
+                side: None,
+                line: None,
+                commit_sha: None,
+                target_phase_id: Some("099-skipped.md".into()),
+                created_at: now,
+            },
+        ];
+
+        let context_comments = vec![
+            // General note for all phases
+            ManualDraftComment {
+                id: "c-gen-all".into(),
+                comment_type: ReviewCommentType::General,
+                file: None,
+                side: DiffLineSide::Modified,
+                start_line: None,
+                end_line: None,
+                body: "Check backwards compat.".into(),
+                posted: false,
+                kind: ManualCommentKind::AgentContext,
+                target_phase_id: None,
+                created_at: now,
+                updated_at: now,
+            },
+            // General note targeted to UI only
+            ManualDraftComment {
+                id: "c-gen-ui".into(),
+                comment_type: ReviewCommentType::General,
+                file: None,
+                side: DiffLineSide::Modified,
+                start_line: None,
+                end_line: None,
+                body: "Check keyboard navigation.".into(),
+                posted: false,
+                kind: ManualCommentKind::AgentContext,
+                target_phase_id: Some("030-ui.md".into()),
+                created_at: now,
+                updated_at: now,
+            },
+            // Regular PR comment draft — must NEVER be included
+            ManualDraftComment {
+                id: "c-pr-draft".into(),
+                comment_type: ReviewCommentType::General,
+                file: None,
+                side: DiffLineSide::Modified,
+                start_line: None,
+                end_line: None,
+                body: "Draft for PR.".into(),
+                posted: false,
+                kind: ManualCommentKind::PrComment,
+                target_phase_id: None,
+                created_at: now,
+                updated_at: now,
+            },
+            // File note for security matching security's file
+            ManualDraftComment {
+                id: "c-sec-file".into(),
+                comment_type: ReviewCommentType::File,
+                file: Some("src/auth/token.rs".into()),
+                side: DiffLineSide::Modified,
+                start_line: None,
+                end_line: None,
+                body: "Audit rotation logic.".into(),
+                posted: false,
+                kind: ManualCommentKind::AgentContext,
+                target_phase_id: Some("020-security.md".into()),
+                created_at: now,
+                updated_at: now,
+            },
+        ];
+
+        let sec_in = build_phase_agent_input(&sec_phase, &sec_files, &flags, &context_comments);
+        assert_eq!(sec_in.flags.len(), 1);
+        assert_eq!(sec_in.flags[0].file_path, "src/auth/token.rs");
+        assert_eq!(sec_in.context_comments.len(), 2);
+        assert!(sec_in.context_comments.iter().any(|c| c.body == "Check backwards compat."));
+        assert!(sec_in.context_comments.iter().any(|c| c.body == "Audit rotation logic."));
+
+        let ui_in = build_phase_agent_input(&ui_phase, &ui_files, &flags, &context_comments);
+        assert_eq!(ui_in.flags.len(), 1);
+        assert_eq!(ui_in.flags[0].file_path, "src/ui/button.rs");
+        assert_eq!(ui_in.context_comments.len(), 2);
+        assert!(ui_in.context_comments.iter().any(|c| c.body == "Check backwards compat."));
+        assert!(ui_in.context_comments.iter().any(|c| c.body == "Check keyboard navigation."));
+
+        // Critic receives deduplicated union of items matched by ran phases with resolved titles
+        let active_tasks = vec![(sec_phase, sec_files), (ui_phase, ui_files)];
+        let critic_in = build_critic_agent_input(&active_tasks, &flags, &context_comments);
+        assert_eq!(critic_in.flags.len(), 2);
+        assert_eq!(
+            critic_in.flags[0].target_phase_label.as_deref(),
+            Some("Security Audit")
+        );
+        assert_eq!(critic_in.flags[1].target_phase_label, None);
+        assert_eq!(critic_in.context_comments.len(), 3);
+        assert_eq!(critic_in.context_comments[0].target_phase_label, None);
+        assert_eq!(
+            critic_in.context_comments[1].target_phase_label.as_deref(),
+            Some("UI Review")
+        );
+        assert_eq!(
+            critic_in.context_comments[2].target_phase_label.as_deref(),
+            Some("Security Audit")
+        );
     }
 }

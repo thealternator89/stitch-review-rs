@@ -1882,6 +1882,7 @@ mod tests {
             is_finished: false,
             is_hidden,
             manual_draft_count: 0,
+            agent_context_count: 0,
             flag_count: 0,
             finished_file_count: 0,
             total_file_count: 0,

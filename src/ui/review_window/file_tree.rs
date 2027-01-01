@@ -13,12 +13,14 @@ use gpui_kit::{
 
 use crate::domain::{FileReviewStatus, PrChangedFile, PrDiffStatus};
 use crate::ui::theme::{
-    color_amber, color_amber_surface, color_blue, color_blue_surface, color_green, color_red,
+    color_amber, color_amber_surface, color_blue, color_blue_surface, color_green, color_purple,
+    color_purple_surface, color_red,
 };
 
 #[derive(Debug, Clone, Default)]
 pub struct FileIndicators {
     pub pending_drafts: usize,
+    pub agent_notes: usize,
     pub flags: usize,
     pub unresolved_threads: usize,
     pub status: Option<FileReviewStatus>,
@@ -122,6 +124,7 @@ pub fn render_file_tree_sidebar(
     collapsed_dirs: &HashSet<String>,
     indicators: &HashMap<String, FileIndicators>,
     general_pending_drafts: usize,
+    general_agent_notes: usize,
     general_unresolved_threads: usize,
     loading_overview: bool,
     callbacks: &FileTreeCallbacks,
@@ -234,6 +237,22 @@ pub fn render_file_tree_sidebar(
                                         .text_color(color_blue())
                                         .child(Icon::new(LucideIcon::MessageSquare).xsmall())
                                         .child(format!("{general_unresolved_threads}")),
+                                )
+                            })
+                            .when(general_agent_notes > 0, |el| {
+                                el.child(
+                                    h_flex()
+                                        .gap_0p5()
+                                        .items_center()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(999.))
+                                        .bg(color_purple_surface())
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(color_purple())
+                                        .child(Icon::new(LucideIcon::Sparkles).xsmall())
+                                        .child(format!("{general_agent_notes}")),
                                 )
                             })
                             .when(general_pending_drafts > 0, |el| {
@@ -470,6 +489,24 @@ fn flatten_tree_nodes(
                                 .gap_1()
                                 .items_center()
                                 .flex_shrink_0()
+                                .when(ind.agent_notes > 0, |el| {
+                                    el.child(
+                                        h_flex()
+                                            .gap_0p5()
+                                            .items_center()
+                                            .px_1()
+                                            .py_0p5()
+                                            .rounded(px(999.))
+                                            .bg(color_purple_surface())
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(color_purple())
+                                            .child(Icon::new(LucideIcon::Sparkles).xsmall())
+                                            .when(ind.agent_notes > 1, |e| {
+                                                e.child(format!("{}", ind.agent_notes))
+                                            }),
+                                    )
+                                })
                                 .when(ind.flags > 0, |el| {
                                     el.child(
                                         h_flex()
