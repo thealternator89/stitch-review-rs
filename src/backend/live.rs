@@ -9,11 +9,13 @@ use tokio::sync::{RwLock, Semaphore, broadcast, watch};
 
 use crate::backend::{BackendEvent, ConnectorKind, ReviewBackend, WorkerPoolStatus};
 use crate::domain::{
-    AppSettings, CommentLocationOverride, CommentPostEdit, CopilotAuthStatus, CopilotModelInfo,
-    GitCloneProtocol, GitHubLoginState, PersistedPrReview, PhaseProgress, PhaseRunStatus,
-    PostPrCommentRequest, PrKey, PrListItem, PrMetadata, PrReviewState, PrSearchType, PrTab,
-    RepoLocationStatus, ReviewComment, ReviewCommentStatus, ReviewCommentType, ReviewFileContent,
-    ReviewFileSource, ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot, SecretUpdates,
+    AppSettings, CommentAttribution, CommentLocationOverride, CommentPostEdit, CopilotAuthStatus,
+    CopilotModelInfo, DiffLineSide, ExistingPrCommentThread, GitCloneProtocol, GitHubLoginState,
+    ManualDraftComment, PersistedPrReview, PhaseProgress, PhaseRunStatus, PostPrCommentRequest,
+    PrChangedFile, PrDiffStatus, PrFileDiffContent, PrKey, PrListItem, PrMetadata, PrOverviewData,
+    PrReviewState, PrSearchType, PrTab, PrVoteAction, PrWorkspaceState, RepoLocationStatus,
+    ReviewComment, ReviewCommentStatus, ReviewCommentType, ReviewFileContent, ReviewFileSource,
+    ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot, SecretUpdates, TicketData,
     UsageTelemetrySummary, WorktreeCheckResult, WorktreeCleanResult,
     build_code_context_from_lines, can_hide_pr, default_parallelism, is_phase_model_missing,
     is_review_stale, is_visible_in_tab, lookup_remembered_author_persona, max_parallelism_limit,
@@ -23,7 +25,10 @@ use crate::domain::{
 use crate::engine::pipeline::{PipelineExecutor, pr_lookup_identifier};
 use crate::engine::scheduler::{ReviewJobExecutor, ReviewQueueScheduler, SchedulerOverlay};
 use crate::infrastructure::copilot::CopilotService;
-use crate::infrastructure::database::{Database, PrReviewSummary};
+use crate::infrastructure::database::{Database, PrReviewSummary, PrWorkspaceSummary};
+use crate::infrastructure::diff::{
+    build_full_context_unified_diff, is_likely_binary, split_file_lines, wrap_patch_as_git_diff,
+};
 use crate::infrastructure::git::{
     GitService, extract_file_context, extract_file_line_length, normalize_safe_rel_path,
     resolve_repo_path,
@@ -38,6 +43,7 @@ use crate::infrastructure::providers::confluence::ConfluenceClient;
 use crate::infrastructure::providers::github::GitHubClient;
 use crate::infrastructure::providers::{
     CodeReviewProvider, create_code_review_provider, create_code_review_provider_for_host,
+    create_issue_tracker_provider,
 };
 use crate::infrastructure::runtime::runtime;
 use crate::infrastructure::settings::SettingsStore;
@@ -293,6 +299,38 @@ impl LiveBackend {
             .clamp(1, max_g)
     }
 
+    async fn resolve_cached_pr_metadata(&self, pr_key: &PrKey) -> Option<PrMetadata> {
+        {
+            let cache = self.remote_prs.read().await;
+            if let Some(pr) = cache
+                .assigned
+                .iter()
+                .chain(cache.created.iter())
+                .chain(cache.all.iter())
+                .chain(cache.url_resolved.iter())
+                .find(|p| PrKey::from_metadata(p) == *pr_key)
+            {
+                return Some(pr.clone());
+            }
+        }
+        let db = self.db.clone();
+        let key = pr_key.clone();
+        tokio::task::spawn_blocking(move || {
+            db.get_pr_review(&key)
+                .ok()
+                .flatten()
+                .map(|r| r.metadata)
+                .or_else(|| {
+                    db.list_pr_workspace_summaries()
+                        .ok()
+                        .and_then(|map| map.get(&key).and_then(|s| s.metadata.clone()))
+                })
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn load_reviewed_map(&self) -> anyhow::Result<(Vec<PersistedPrReview>, HashMap<PrKey, PersistedPrReview>)> {
         let db = self.db.clone();
         let reviews = tokio::task::spawn_blocking(move || db.list_pr_reviews()).await??;
@@ -544,6 +582,10 @@ fn review_to_list_item(
         is_stale,
         is_finished: review.finished_at.is_some() && !is_stale,
         is_hidden: false,
+        manual_draft_count: 0,
+        flag_count: 0,
+        finished_file_count: 0,
+        total_file_count: review.diff_files.len(),
     }
 }
 
@@ -572,6 +614,39 @@ fn remote_pr_to_list_item(
         is_stale: false,
         is_finished: false,
         is_hidden: false,
+        manual_draft_count: 0,
+        flag_count: 0,
+        finished_file_count: 0,
+        total_file_count: 0,
+    }
+}
+
+fn apply_workspace_summary(
+    item: &mut PrListItem,
+    ws: &PrWorkspaceSummary,
+    list_fetched_at: Option<DateTime<Utc>>,
+) {
+    item.manual_draft_count = ws.manual_draft_count;
+    item.flag_count = ws.flag_count;
+    item.finished_file_count = ws.finished_file_count;
+
+    // For unreviewed PRs (Ready), manual_finished_at governs is_finished and staleness.
+    if item.state == PrReviewState::Ready
+        && let Some(finished_at) = ws.manual_finished_at
+    {
+        let remote_is_fresh = list_fetched_at.is_none_or(|t| t >= finished_at);
+        let stale = remote_is_fresh
+            && ws
+                .finished_commit_sha
+                .as_deref()
+                .is_some_and(|sha| is_review_stale(sha, &item.metadata));
+        if stale {
+            item.is_stale = true;
+            item.is_finished = false;
+            item.reviewed_commit_sha = ws.finished_commit_sha.clone();
+        } else {
+            item.is_finished = true;
+        }
     }
 }
 
@@ -624,6 +699,7 @@ fn is_remote_pr_visible_in_tab(
     pr: &PrMetadata,
     list_fetched_at: Option<DateTime<Utc>>,
     reviewed_summaries: &HashMap<PrKey, &PrReviewSummary>,
+    workspace_summaries: &HashMap<PrKey, PrWorkspaceSummary>,
     overlay: &SchedulerOverlay,
 ) -> bool {
     let key = PrKey::from_metadata(pr);
@@ -634,6 +710,18 @@ fn is_remote_pr_visible_in_tab(
         return is_visible_in_tab(tab, PrReviewState::Pending, false, false);
     }
     let Some(summary) = reviewed_summaries.get(&key) else {
+        if let Some(ws) = workspace_summaries.get(&key)
+            && let Some(finished_at) = ws.manual_finished_at
+        {
+            let remote_is_fresh = list_fetched_at.is_none_or(|t| t >= finished_at);
+            let is_stale = remote_is_fresh
+                && ws
+                    .finished_commit_sha
+                    .as_deref()
+                    .is_some_and(|sha| is_review_stale(sha, pr));
+            let is_finished = !is_stale;
+            return is_visible_in_tab(tab, PrReviewState::Ready, is_stale, is_finished);
+        }
         return is_visible_in_tab(tab, PrReviewState::Ready, false, false);
     };
     let remote_is_fresh = list_fetched_at.is_none_or(|t| t >= summary.reviewed_at);
@@ -853,13 +941,21 @@ async fn post_comment_with_provider(
     };
 
     let pr_ref = pr_lookup_identifier(provider, &review.metadata);
+    let attribution = if edited {
+        CommentAttribution::Assisted
+    } else {
+        CommentAttribution::Generated
+    };
     let request = PostPrCommentRequest {
         comment_type,
         file,
+        side: DiffLineSide::Modified,
+        start_line: line,
         line,
+        start_line_length: None,
         line_length,
         comment: final_text.clone(),
-        edited,
+        attribution,
         thread_id: comment.thread_id,
     };
 
@@ -890,15 +986,19 @@ impl ReviewBackend for LiveBackend {
 
     async fn list_prs(&self, tab: PrTab) -> anyhow::Result<Vec<PrListItem>> {
         let db_hid = self.db.clone();
-        let (reviews_res, hidden_res, overlay) = tokio::join!(
+        let db_ws = self.db.clone();
+        let (reviews_res, hidden_res, ws_res, overlay) = tokio::join!(
             self.load_reviewed_map(),
             tokio::task::spawn_blocking(move || db_hid.list_hidden_pr_keys()),
+            tokio::task::spawn_blocking(move || db_ws.list_pr_workspace_summaries()),
             self.scheduler.snapshot_overlays(),
         );
         let (reviews, reviewed_map) = reviews_res?;
         let hidden_keys = hidden_res??;
+        let workspace_summaries = ws_res??;
         let cache = self.remote_prs.read().await;
         let remote_lookup = build_remote_lookup(&cache);
+        let list_fetched_at = cache.list_fetched_at;
 
         let mut items: Vec<PrListItem> = match tab {
             PrTab::Active => {
@@ -965,6 +1065,9 @@ impl ReviewBackend for LiveBackend {
         drop(cache);
 
         for item in &mut items {
+            if let Some(ws) = workspace_summaries.get(&item.key) {
+                apply_workspace_summary(item, ws, list_fetched_at);
+            }
             apply_overlay(item, &overlay);
             item.is_hidden = can_hide_pr(item.state) && hidden_keys.contains(&item.key);
         }
@@ -975,13 +1078,16 @@ impl ReviewBackend for LiveBackend {
     async fn tab_counts(&self) -> anyhow::Result<HashMap<PrTab, usize>> {
         let db_sum = self.db.clone();
         let db_hid = self.db.clone();
-        let (summaries_res, hidden_res, overlay) = tokio::join!(
+        let db_ws = self.db.clone();
+        let (summaries_res, hidden_res, ws_res, overlay) = tokio::join!(
             tokio::task::spawn_blocking(move || db_sum.list_pr_review_summaries()),
             tokio::task::spawn_blocking(move || db_hid.list_hidden_pr_keys()),
+            tokio::task::spawn_blocking(move || db_ws.list_pr_workspace_summaries()),
             self.scheduler.snapshot_overlays(),
         );
         let summaries = summaries_res??;
         let hidden_keys = hidden_res??;
+        let workspace_summaries = ws_res??;
         let cache = self.remote_prs.read().await;
         let remote_lookup = build_remote_lookup(&cache);
         let reviewed_count = summaries
@@ -1028,6 +1134,7 @@ impl ReviewBackend for LiveBackend {
                         pr,
                         cache.list_fetched_at,
                         &summary_map,
+                        &workspace_summaries,
                         &overlay,
                     )
             })
@@ -1043,6 +1150,7 @@ impl ReviewBackend for LiveBackend {
                         pr,
                         cache.list_fetched_at,
                         &summary_map,
+                        &workspace_summaries,
                         &overlay,
                     )
             })
@@ -1412,16 +1520,517 @@ impl ReviewBackend for LiveBackend {
         &self,
         pr_key: &PrKey,
         finished: bool,
-    ) -> anyhow::Result<PersistedPrReview> {
+    ) -> anyhow::Result<Option<PersistedPrReview>> {
+        let metadata = self.resolve_cached_pr_metadata(pr_key).await;
+        let head_sha = metadata.as_ref().and_then(|m| m.head_commit_sha.clone());
         let db = self.db.clone();
         let key = pr_key.clone();
         let updated = tokio::task::spawn_blocking(move || {
-            db.set_pr_review_finished(&key, finished, Utc::now())
+            let effective_sha = head_sha.or_else(|| {
+                db.get_pr_review(&key)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.commit_sha)
+            });
+            db.set_pr_finished(
+                &key,
+                metadata.as_ref(),
+                effective_sha.as_deref(),
+                finished,
+                Utc::now(),
+            )
         })
         .await??;
         self.emit(BackendEvent::PrListChanged);
+        self.emit(BackendEvent::PrWorkspaceUpdated(pr_key.clone()));
         self.emit(BackendEvent::ReviewResultUpdated(pr_key.clone()));
         Ok(updated)
+    }
+
+    async fn get_pr_overview(&self, pr_key: &PrKey) -> anyhow::Result<PrOverviewData> {
+        const MAX_LINKED_TICKETS: usize = 5;
+        let settings = self.cached_settings.read().await.clone();
+        let cached_meta = self.resolve_cached_pr_metadata(pr_key).await;
+        let db_rev = self.db.clone();
+        let key_rev = pr_key.clone();
+        let persisted_review =
+            tokio::task::spawn_blocking(move || db_rev.get_pr_review(&key_rev)).await??;
+
+        let mut base_meta = cached_meta
+            .or_else(|| persisted_review.as_ref().map(|r| r.metadata.clone()))
+            .ok_or_else(|| {
+                anyhow::anyhow!("PR #{} ({}) was not found.", pr_key.pr_id, pr_key.repository_name)
+            })?;
+
+        let provider_opt = create_code_review_provider_for_host(&settings, pr_key.host_type)?;
+        let Some(provider) = provider_opt else {
+            // Fall back to cached/persisted metadata when no provider is configured.
+            let files = persisted_review
+                .as_ref()
+                .map(|r| {
+                    r.diff_files
+                        .iter()
+                        .map(|f| PrChangedFile {
+                            path: f.path.clone(),
+                            previous_path: None,
+                            status: f.status,
+                            additions: None,
+                            deletions: None,
+                            fingerprint: None,
+                            patch: None,
+                            is_binary: false,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Ok(PrOverviewData {
+                head_commit_sha: base_meta.head_commit_sha.clone(),
+                base_commit_sha: None,
+                metadata: base_meta,
+                files,
+                threads: Vec::new(),
+                reviewers: Vec::new(),
+                linked_tickets: Vec::new(),
+            });
+        };
+
+        let local_repo = resolve_repo_path(&settings, &base_meta.repository_name);
+        let remote_url = match local_repo {
+            Some(ref repo_path) => self.git.get_remote_url(repo_path).await.ok(),
+            None => None,
+        };
+        let pr_ref = pr_lookup_identifier(provider.as_ref(), &base_meta);
+
+        let (details_res, files_res, threads_res, reviewers_res, ticket_ids_res) = tokio::join!(
+            provider.get_pr_details(&pr_ref, remote_url.as_deref()),
+            provider.get_pr_changed_files(&pr_ref, remote_url.as_deref()),
+            provider.get_pr_comment_threads(&pr_ref, remote_url.as_deref()),
+            provider.get_pr_reviewers(&pr_ref, remote_url.as_deref()),
+            provider.get_linked_tickets(&pr_ref, remote_url.as_deref()),
+        );
+
+        if let Ok(fresh) = details_res {
+            base_meta = merge_remote_metadata(&base_meta, &fresh);
+        }
+
+        let (base_commit_sha, head_from_files, files) = match files_res {
+            Ok((b, h, list)) => (b, h, list),
+            Err(_) => {
+                let fallback = persisted_review
+                    .as_ref()
+                    .map(|r| {
+                        r.diff_files
+                            .iter()
+                            .map(|f| PrChangedFile {
+                                path: f.path.clone(),
+                                previous_path: None,
+                                status: f.status,
+                                additions: None,
+                                deletions: None,
+                                fingerprint: None,
+                                patch: None,
+                                is_binary: false,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (None, None, fallback)
+            }
+        };
+
+        let head_commit_sha = head_from_files.or_else(|| base_meta.head_commit_sha.clone());
+        if base_meta.head_commit_sha.is_none() {
+            base_meta.head_commit_sha = head_commit_sha.clone();
+        }
+
+        let threads = threads_res.unwrap_or_default();
+        let reviewers = reviewers_res.unwrap_or_default();
+
+        let mut linked_tickets = Vec::new();
+        if let Ok(ids) = ticket_ids_res
+            && !ids.is_empty()
+            && let Ok(Some(issue_provider)) = create_issue_tracker_provider(&settings)
+        {
+            for id in ids.into_iter().take(MAX_LINKED_TICKETS) {
+                match issue_provider.fetch_ticket(&id).await {
+                    Ok(t) => linked_tickets.push(t),
+                    Err(_) => linked_tickets.push(TicketData {
+                        id: Some(id.clone()),
+                        title: format!("Ticket #{id}"),
+                        description: String::new(),
+                        acceptance_criteria: None,
+                    }),
+                }
+            }
+        }
+
+        let db_meta = self.db.clone();
+        let key_meta = pr_key.clone();
+        let meta_save = base_meta.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            db_meta.upsert_pr_workspace_metadata(&key_meta, &meta_save)
+        })
+        .await;
+
+        Ok(PrOverviewData {
+            metadata: base_meta,
+            base_commit_sha,
+            head_commit_sha,
+            files,
+            threads,
+            reviewers,
+            linked_tickets,
+        })
+    }
+
+    async fn get_pr_file_diff(
+        &self,
+        pr_key: &PrKey,
+        file: &PrChangedFile,
+        base_sha: Option<&str>,
+        head_sha: Option<&str>,
+    ) -> anyhow::Result<PrFileDiffContent> {
+        const MAX_REMOTE_DIFF_FILE_BYTES: usize = 2 * 1024 * 1024;
+        if file.is_binary {
+            return Ok(PrFileDiffContent {
+                path: file.path.clone(),
+                fingerprint: file.fingerprint.clone(),
+                unified_patch: String::new(),
+                is_binary: true,
+                modified_lines: Vec::new(),
+                original_lines: Vec::new(),
+            });
+        }
+
+        let settings = self.cached_settings.read().await.clone();
+        let meta = self.resolve_cached_pr_metadata(pr_key).await;
+        let local_repo = meta
+            .as_ref()
+            .and_then(|m| resolve_repo_path(&settings, &m.repository_name));
+        let remote_url = match local_repo {
+            Some(ref repo_path) => self.git.get_remote_url(repo_path).await.ok(),
+            None => None,
+        };
+        let provider = create_code_review_provider_for_host(&settings, pr_key.host_type)?;
+        let pr_ref = match (provider.as_ref(), meta.as_ref()) {
+            (Some(p), Some(m)) => Some(pr_lookup_identifier(p.as_ref(), m)),
+            _ => Some(pr_key.pr_id.clone()),
+        };
+
+        let orig_path = file.previous_path.as_deref().unwrap_or(&file.path);
+        let fetch_side = |sha_opt: Option<&str>, path: &str, skip: bool| {
+            let provider = provider.clone();
+            let pr_ref = pr_ref.clone();
+            let remote_url = remote_url.clone();
+            let local_repo = local_repo.clone();
+            let git = self.git.clone();
+            let sha = sha_opt.map(ToString::to_string);
+            let path = path.to_string();
+            async move {
+                if skip {
+                    return None;
+                }
+                let sha = sha.filter(|s| !s.trim().is_empty())?;
+                // Remote-first: fetch via provider API without requiring a local clone.
+                if let (Some(p), Some(r)) = (provider.as_ref(), pr_ref.as_deref())
+                    && let Ok(Some(text)) = p
+                        .get_file_at_commit(r, &sha, &path, remote_url.as_deref())
+                        .await
+                {
+                    return Some(text);
+                }
+                // Fallback: non-destructive local git show if cloned locally.
+                if let Some(ref repo_path) = local_repo
+                    && let Ok(lines) = git.read_file_at_commit(repo_path, &sha, &path).await
+                {
+                    return Some(lines.join("\n"));
+                }
+                None
+            }
+        };
+
+        let (orig_opt, mod_opt) = tokio::join!(
+            fetch_side(base_sha, orig_path, file.status == PrDiffStatus::Added),
+            fetch_side(head_sha, &file.path, file.status == PrDiffStatus::Deleted),
+        );
+
+        let too_large = orig_opt
+            .as_deref()
+            .is_some_and(|s| s.len() > MAX_REMOTE_DIFF_FILE_BYTES)
+            || mod_opt
+                .as_deref()
+                .is_some_and(|s| s.len() > MAX_REMOTE_DIFF_FILE_BYTES);
+        let looks_binary = orig_opt.as_deref().is_some_and(is_likely_binary)
+            || mod_opt.as_deref().is_some_and(is_likely_binary);
+
+        if looks_binary {
+            return Ok(PrFileDiffContent {
+                path: file.path.clone(),
+                fingerprint: file.fingerprint.clone(),
+                unified_patch: String::new(),
+                is_binary: true,
+                modified_lines: Vec::new(),
+                original_lines: Vec::new(),
+            });
+        }
+
+        let file_clone = file.clone();
+        let content = tokio::task::spawn_blocking(move || {
+            let have_full = !too_large
+                && match file_clone.status {
+                    PrDiffStatus::Added => mod_opt.is_some(),
+                    PrDiffStatus::Deleted => orig_opt.is_some(),
+                    _ => orig_opt.is_some() || mod_opt.is_some(),
+                };
+            let unified_patch = if have_full {
+                build_full_context_unified_diff(
+                    &file_clone.path,
+                    file_clone.previous_path.as_deref(),
+                    file_clone.status,
+                    orig_opt.as_deref(),
+                    mod_opt.as_deref(),
+                )
+            } else {
+                wrap_patch_as_git_diff(&file_clone)
+            };
+            let modified_lines = split_file_lines(mod_opt.as_deref());
+            let original_lines = split_file_lines(orig_opt.as_deref());
+            PrFileDiffContent {
+                path: file_clone.path,
+                fingerprint: file_clone.fingerprint,
+                unified_patch,
+                is_binary: false,
+                modified_lines,
+                original_lines,
+            }
+        })
+        .await?;
+
+        Ok(content)
+    }
+
+    async fn get_pr_workspace(&self, pr_key: &PrKey) -> anyhow::Result<PrWorkspaceState> {
+        let db = self.db.clone();
+        let key = pr_key.clone();
+        tokio::task::spawn_blocking(move || db.get_pr_workspace(&key)).await?
+    }
+
+    async fn save_manual_draft(
+        &self,
+        pr_key: &PrKey,
+        draft: ManualDraftComment,
+    ) -> anyhow::Result<PrWorkspaceState> {
+        let db = self.db.clone();
+        let key = pr_key.clone();
+        let ws = tokio::task::spawn_blocking(move || db.save_manual_draft(&key, &draft)).await??;
+        self.emit(BackendEvent::PrWorkspaceUpdated(pr_key.clone()));
+        self.emit(BackendEvent::PrListChanged);
+        Ok(ws)
+    }
+
+    async fn delete_manual_draft(
+        &self,
+        pr_key: &PrKey,
+        draft_id: &str,
+    ) -> anyhow::Result<PrWorkspaceState> {
+        let db = self.db.clone();
+        let key = pr_key.clone();
+        let id = draft_id.to_string();
+        let ws = tokio::task::spawn_blocking(move || db.delete_manual_draft(&key, &id)).await??;
+        self.emit(BackendEvent::PrWorkspaceUpdated(pr_key.clone()));
+        self.emit(BackendEvent::PrListChanged);
+        Ok(ws)
+    }
+
+    async fn post_manual_comment(
+        &self,
+        pr_key: &PrKey,
+        mut comment: ManualDraftComment,
+        line_length: Option<usize>,
+    ) -> anyhow::Result<PrWorkspaceState> {
+        let settings = self.cached_settings.read().await.clone();
+        let Some(provider) = create_code_review_provider_for_host(&settings, pr_key.host_type)?
+        else {
+            anyhow::bail!(
+                "{} connector is not configured. Open Settings -> Connectors & Auth to add credentials.",
+                pr_key.host_type.label()
+            );
+        };
+        let meta = self
+            .resolve_cached_pr_metadata(pr_key)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("PR #{} metadata not found.", pr_key.pr_id))?;
+        let local_repo = resolve_repo_path(&settings, &meta.repository_name);
+        let remote_url = match local_repo {
+            Some(ref repo_path) => self.git.get_remote_url(repo_path).await.ok(),
+            None => None,
+        };
+        let pr_ref = pr_lookup_identifier(provider.as_ref(), &meta);
+        let request = PostPrCommentRequest {
+            comment_type: comment.comment_type,
+            file: comment.file.clone(),
+            side: comment.side,
+            start_line: comment.start_line,
+            line: comment.end_line.or(comment.start_line),
+            start_line_length: None,
+            line_length,
+            comment: comment.body.trim().to_string(),
+            attribution: CommentAttribution::None,
+            thread_id: None,
+        };
+        if request.comment.is_empty() {
+            anyhow::bail!("Comment text cannot be empty.");
+        }
+        provider
+            .post_pr_comment(&pr_ref, &request, remote_url.as_deref())
+            .await?;
+
+        comment.posted = true;
+        comment.updated_at = Utc::now();
+        let db = self.db.clone();
+        let key = pr_key.clone();
+        let ws = tokio::task::spawn_blocking(move || db.save_manual_draft(&key, &comment)).await??;
+        self.emit(BackendEvent::PrWorkspaceUpdated(pr_key.clone()));
+        self.emit(BackendEvent::PrListChanged);
+        Ok(ws)
+    }
+
+    async fn reply_to_remote_thread(
+        &self,
+        pr_key: &PrKey,
+        thread_id: u64,
+        comment_type: ReviewCommentType,
+        body: String,
+    ) -> anyhow::Result<Vec<ExistingPrCommentThread>> {
+        let trimmed = body.trim().to_string();
+        if trimmed.is_empty() {
+            anyhow::bail!("Reply text cannot be empty.");
+        }
+        let settings = self.cached_settings.read().await.clone();
+        let Some(provider) = create_code_review_provider_for_host(&settings, pr_key.host_type)?
+        else {
+            anyhow::bail!(
+                "{} connector is not configured. Open Settings -> Connectors & Auth to add credentials.",
+                pr_key.host_type.label()
+            );
+        };
+        let meta = self
+            .resolve_cached_pr_metadata(pr_key)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("PR #{} metadata not found.", pr_key.pr_id))?;
+        let local_repo = resolve_repo_path(&settings, &meta.repository_name);
+        let remote_url = match local_repo {
+            Some(ref repo_path) => self.git.get_remote_url(repo_path).await.ok(),
+            None => None,
+        };
+        let pr_ref = pr_lookup_identifier(provider.as_ref(), &meta);
+        let req = PostPrCommentRequest {
+            comment_type,
+            file: None,
+            side: DiffLineSide::Modified,
+            start_line: None,
+            line: None,
+            start_line_length: None,
+            line_length: None,
+            comment: trimmed,
+            attribution: CommentAttribution::None,
+            thread_id: Some(thread_id),
+        };
+        provider
+            .post_pr_comment(&pr_ref, &req, remote_url.as_deref())
+            .await?;
+        let threads = provider
+            .get_pr_comment_threads(&pr_ref, remote_url.as_deref())
+            .await?;
+        self.emit(BackendEvent::PrWorkspaceUpdated(pr_key.clone()));
+        Ok(threads)
+    }
+
+    async fn toggle_pr_flag(
+        &self,
+        pr_key: &PrKey,
+        file_path: String,
+        side: Option<DiffLineSide>,
+        line: Option<usize>,
+        commit_sha: Option<String>,
+    ) -> anyhow::Result<PrWorkspaceState> {
+        let db = self.db.clone();
+        let key = pr_key.clone();
+        let ws = tokio::task::spawn_blocking(move || {
+            db.toggle_pr_flag(&key, &file_path, side, line, commit_sha.as_deref(), Utc::now())
+        })
+        .await??;
+        self.emit(BackendEvent::PrWorkspaceUpdated(pr_key.clone()));
+        self.emit(BackendEvent::PrListChanged);
+        Ok(ws)
+    }
+
+    async fn set_file_finished(
+        &self,
+        pr_key: &PrKey,
+        file_path: String,
+        fingerprint: Option<String>,
+        commit_sha: Option<String>,
+        finished: bool,
+    ) -> anyhow::Result<PrWorkspaceState> {
+        let db = self.db.clone();
+        let key = pr_key.clone();
+        let ws = tokio::task::spawn_blocking(move || {
+            db.set_file_finished(
+                &key,
+                &file_path,
+                fingerprint.as_deref(),
+                commit_sha.as_deref(),
+                finished,
+                Utc::now(),
+            )
+        })
+        .await??;
+        self.emit(BackendEvent::PrWorkspaceUpdated(pr_key.clone()));
+        self.emit(BackendEvent::PrListChanged);
+        Ok(ws)
+    }
+
+    async fn submit_pr_vote(
+        &self,
+        pr_key: &PrKey,
+        action: PrVoteAction,
+        summary: Option<String>,
+    ) -> anyhow::Result<()> {
+        let settings = self.cached_settings.read().await.clone();
+        let Some(provider) = create_code_review_provider_for_host(&settings, pr_key.host_type)?
+        else {
+            anyhow::bail!(
+                "{} connector is not configured. Open Settings -> Connectors & Auth to add credentials.",
+                pr_key.host_type.label()
+            );
+        };
+        let meta = self
+            .resolve_cached_pr_metadata(pr_key)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("PR #{} metadata not found.", pr_key.pr_id))?;
+        let local_repo = resolve_repo_path(&settings, &meta.repository_name);
+        let remote_url = match local_repo {
+            Some(ref repo_path) => self.git.get_remote_url(repo_path).await.ok(),
+            None => None,
+        };
+        let pr_ref = pr_lookup_identifier(provider.as_ref(), &meta);
+        provider
+            .submit_pr_vote(&pr_ref, action, summary.as_deref(), remote_url.as_deref())
+            .await?;
+
+        let db = self.db.clone();
+        let key = pr_key.clone();
+        let meta_save = meta.clone();
+        let head_sha = meta.head_commit_sha.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            db.set_pr_finished(&key, Some(&meta_save), head_sha.as_deref(), true, Utc::now())
+        })
+        .await??;
+        self.emit(BackendEvent::PrWorkspaceUpdated(pr_key.clone()));
+        self.emit(BackendEvent::ReviewResultUpdated(pr_key.clone()));
+        self.emit(BackendEvent::PrListChanged);
+        Ok(())
     }
 
     async fn get_review_file_content(
@@ -2685,9 +3294,9 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].0, "42");
         assert_eq!(calls[0].1.line_length, Some(14));
-        assert!(!calls[0].1.edited);
+        assert_eq!(calls[0].1.attribution, CommentAttribution::Generated);
         assert_eq!(calls[1].1.thread_id, Some(777));
-        assert!(calls[1].1.edited);
+        assert_eq!(calls[1].1.attribution, CommentAttribution::Assisted);
         assert_eq!(calls[1].1.comment, "Edited reply text");
     }
 
@@ -2991,20 +3600,20 @@ mod tests {
         assert_eq!(calls[0].file.as_deref(), Some("src/lib.rs"));
         assert_eq!(calls[0].line, Some(14));
         assert_eq!(calls[0].line_length, Some(17));
-        assert!(!calls[0].edited);
+        assert_eq!(calls[0].attribution, CommentAttribution::Generated);
 
-        // Call 1: line move + text edit -> edited = true
+        // Call 1: line move + text edit -> Assisted
         assert_eq!(calls[1].comment_type, ReviewCommentType::Line);
         assert_eq!(calls[1].line, Some(22));
-        assert!(calls[1].edited);
+        assert_eq!(calls[1].attribution, CommentAttribution::Assisted);
         assert_eq!(calls[1].comment, "Updated wording");
 
-        // Call 2: detach to general with unchanged text -> General, edited = false
+        // Call 2: detach to general with unchanged text -> General, Generated
         assert_eq!(calls[2].comment_type, ReviewCommentType::General);
         assert_eq!(calls[2].file, None);
         assert_eq!(calls[2].line, None);
         assert_eq!(calls[2].line_length, None);
-        assert!(!calls[2].edited);
+        assert_eq!(calls[2].attribution, CommentAttribution::Generated);
     }
 
     #[tokio::test]
@@ -3243,6 +3852,10 @@ mod tests {
             is_stale: true,
             is_finished: false,
             is_hidden: false,
+            manual_draft_count: 0,
+            flag_count: 0,
+            finished_file_count: 0,
+            total_file_count: 0,
         };
         let mut overlay = SchedulerOverlay::default();
         overlay.active.insert(key.clone(), Some("Running...".into()));
@@ -3725,7 +4338,11 @@ mod tests {
         assert_eq!(backend.tab_counts().await.unwrap()[&PrTab::Active], 1);
 
         // Mark finished -> hidden from Reviewed and Active, still visible in All as Finished
-        let finished = backend.set_review_finished(&key, true).await.unwrap();
+        let finished = backend
+            .set_review_finished(&key, true)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(finished.finished_at.is_some());
         assert!(finished.viewed_at.is_some());
 
@@ -3762,7 +4379,11 @@ mod tests {
             let mut cache = backend.remote_prs.write().await;
             cache.all[0].head_commit_sha = Some("sha-old".into());
         }
-        let unfinished = backend.set_review_finished(&key, false).await.unwrap();
+        let unfinished = backend
+            .set_review_finished(&key, false)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(unfinished.finished_at.is_none());
         assert_eq!(backend.tab_counts().await.unwrap()[&PrTab::Reviewed], 1);
         let all_unfinished = backend.list_prs(PrTab::All).await.unwrap();

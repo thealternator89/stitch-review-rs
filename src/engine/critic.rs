@@ -155,6 +155,18 @@ pub fn apply_critic_decisions(
                     c.context = None;
                     c.code_lines = None;
                 }
+                ReviewCommentType::File => {
+                    let explicit_file = obj
+                        .get("file")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    c.file = explicit_file.or_else(|| orig.file.clone());
+                    c.line = None;
+                    c.context = None;
+                    c.code_lines = None;
+                }
                 ReviewCommentType::Line => {
                     let explicit_file = obj
                         .get("file")
@@ -245,6 +257,12 @@ pub fn apply_critic_decisions(
             match target_type {
                 ReviewCommentType::General => {
                     c.file = None;
+                    c.line = None;
+                    c.context = None;
+                    c.code_lines = None;
+                }
+                ReviewCommentType::File => {
+                    c.file = explicit_file.or_else(|| base.file.clone());
                     c.line = None;
                     c.context = None;
                     c.code_lines = None;

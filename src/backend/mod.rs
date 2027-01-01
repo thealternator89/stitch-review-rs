@@ -8,9 +8,11 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 
 use crate::domain::{
-    AppSettings, CommentPostEdit, CopilotAuthStatus, CopilotModelInfo, GitCloneProtocol,
-    GitHubLoginState, PersistedPrReview, PrErrorInfo, PrKey, PrListItem, PrMetadata, PrTab,
-    RepoLocationStatus, ReviewFileContent, ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot,
+    AppSettings, CommentPostEdit, CopilotAuthStatus, CopilotModelInfo, DiffLineSide,
+    ExistingPrCommentThread, GitCloneProtocol, GitHubLoginState, ManualDraftComment,
+    PersistedPrReview, PrChangedFile, PrErrorInfo, PrFileDiffContent, PrKey, PrListItem,
+    PrMetadata, PrOverviewData, PrTab, PrVoteAction, PrWorkspaceState, RepoLocationStatus,
+    ReviewCommentType, ReviewFileContent, ReviewJobConfig, ReviewPhase, ReviewProgressSnapshot,
     SecretUpdates, UsageTelemetrySummary, WorktreeCheckResult, WorktreeCleanResult,
 };
 use crate::infrastructure::updater::{UpdateReleaseInfo, UpdateSnapshot};
@@ -41,6 +43,7 @@ pub enum BackendEvent {
         error: PrErrorInfo,
     },
     ReviewResultUpdated(PrKey),
+    PrWorkspaceUpdated(PrKey),
     WorkerPoolChanged(WorkerPoolStatus),
     AuthStatusChanged(CopilotAuthStatus),
     GitHubLoginUpdated(GitHubLoginState),
@@ -75,7 +78,61 @@ pub trait ReviewBackend: Send + Sync {
         &self,
         pr_key: &PrKey,
         finished: bool,
-    ) -> anyhow::Result<PersistedPrReview>;
+    ) -> anyhow::Result<Option<PersistedPrReview>>;
+    async fn get_pr_overview(&self, pr_key: &PrKey) -> anyhow::Result<PrOverviewData>;
+    async fn get_pr_file_diff(
+        &self,
+        pr_key: &PrKey,
+        file: &PrChangedFile,
+        base_sha: Option<&str>,
+        head_sha: Option<&str>,
+    ) -> anyhow::Result<PrFileDiffContent>;
+    async fn get_pr_workspace(&self, pr_key: &PrKey) -> anyhow::Result<PrWorkspaceState>;
+    async fn save_manual_draft(
+        &self,
+        pr_key: &PrKey,
+        draft: ManualDraftComment,
+    ) -> anyhow::Result<PrWorkspaceState>;
+    async fn delete_manual_draft(
+        &self,
+        pr_key: &PrKey,
+        draft_id: &str,
+    ) -> anyhow::Result<PrWorkspaceState>;
+    async fn post_manual_comment(
+        &self,
+        pr_key: &PrKey,
+        comment: ManualDraftComment,
+        line_length: Option<usize>,
+    ) -> anyhow::Result<PrWorkspaceState>;
+    async fn reply_to_remote_thread(
+        &self,
+        pr_key: &PrKey,
+        thread_id: u64,
+        comment_type: ReviewCommentType,
+        body: String,
+    ) -> anyhow::Result<Vec<ExistingPrCommentThread>>;
+    async fn toggle_pr_flag(
+        &self,
+        pr_key: &PrKey,
+        file_path: String,
+        side: Option<DiffLineSide>,
+        line: Option<usize>,
+        commit_sha: Option<String>,
+    ) -> anyhow::Result<PrWorkspaceState>;
+    async fn set_file_finished(
+        &self,
+        pr_key: &PrKey,
+        file_path: String,
+        fingerprint: Option<String>,
+        commit_sha: Option<String>,
+        finished: bool,
+    ) -> anyhow::Result<PrWorkspaceState>;
+    async fn submit_pr_vote(
+        &self,
+        pr_key: &PrKey,
+        action: PrVoteAction,
+        summary: Option<String>,
+    ) -> anyhow::Result<()>;
     async fn get_review_file_content(
         &self,
         pr_key: &PrKey,

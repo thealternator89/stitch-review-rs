@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_CONTEXT_LINES: usize = 25;
@@ -44,9 +45,27 @@ pub struct CodeContextLine {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum CommentAttribution {
+    #[default]
+    None,
+    Generated,
+    Assisted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiffLineSide {
+    Original,
+    #[default]
+    Modified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ReviewCommentType {
     #[default]
     General,
+    File,
     Line,
 }
 
@@ -119,6 +138,8 @@ impl ReviewComment {
 pub struct ExistingPrCommentLineRange {
     pub start_line: Option<usize>,
     pub end_line: Option<usize>,
+    #[serde(default)]
+    pub side: DiffLineSide,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,11 +201,51 @@ pub struct ReviewFileContent {
 pub struct PostPrCommentRequest {
     pub comment_type: ReviewCommentType,
     pub file: Option<String>,
+    pub side: DiffLineSide,
+    pub start_line: Option<usize>,
     pub line: Option<usize>,
+    pub start_line_length: Option<usize>,
     pub line_length: Option<usize>,
     pub comment: String,
-    pub edited: bool,
+    pub attribution: CommentAttribution,
     pub thread_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualDraftComment {
+    pub id: String,
+    pub comment_type: ReviewCommentType,
+    pub file: Option<String>,
+    #[serde(default)]
+    pub side: DiffLineSide,
+    pub start_line: Option<usize>,
+    pub end_line: Option<usize>,
+    pub body: String,
+    #[serde(default)]
+    pub posted: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrFlag {
+    pub id: String,
+    pub file_path: String,
+    pub side: Option<DiffLineSide>,
+    pub line: Option<usize>,
+    pub commit_sha: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrFileReviewState {
+    pub file_path: String,
+    pub finished_at: DateTime<Utc>,
+    pub file_fingerprint: Option<String>,
+    pub commit_sha: Option<String>,
 }
 
 #[cfg(test)]

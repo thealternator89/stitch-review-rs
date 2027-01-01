@@ -114,6 +114,7 @@ pub fn build_critic_prompt(
             let num = idx + 1;
             let type_str = match c.comment_type {
                 ReviewCommentType::General => "general",
+                ReviewCommentType::File => "file",
                 ReviewCommentType::Line => "line",
             };
             let mut attrs = format!(r#"index="{num}" type="{type_str}""#);

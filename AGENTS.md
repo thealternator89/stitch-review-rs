@@ -27,9 +27,9 @@ Before modifying code, review [README.md](README.md) for feature and setup detai
    - On failure/cancellation: a first-time review reverts to `Ready`; a re-review of an already-`Reviewed` PR reverts to `Reviewed` and preserves the prior completed review intact.
    - A `Reviewed` PR stays `Reviewed` forever (persisted in SQLite), even after it is merged or closed on the remote. Re-review overwrites the latest persisted review record on success.
 
-2. **In-Progress PRs Cannot Open in a Review Window**
-   - Clicking a `Reviewed` PR opens (or focuses) a dedicated `ReviewResultsWindow` deduplicated by `PrKey`. Multiple PR results windows may be open simultaneously.
-   - Clicking a `Reviewing` PR opens the slide-in `Review Progress` subview inside the tray popup—**never** a standalone review window.
+2. **Mission Control Review Window & Background AI Reviews**
+   - Clicking any PR in any canonical state (`Ready`, `Pending`, `Reviewing`, or `Reviewed`) opens (or focuses) a dedicated `PrReviewWindow` (Mission Control) deduplicated by `PrKey`. Multiple PR windows may be open simultaneously.
+   - AI review comments only appear once the AI review completes (never partial in-progress findings). Closing the review window while an AI review is running must **not** cancel the background review; progress remains observable inside the window's live progress drawer and the tray popup.
 
 3. **Global (`G`) + Per-PR (`P`) `SessionPool` Concurrency**
    - Never spawn unbounded Copilot sessions. Every phase execution and Critic pass must hold a `SessionPermit` from the single shared `SessionPool` (bounded by `global_parallelism`, `G`) **and** respect the job's `per_pr_parallelism` cap (`P`, `1..=G`).

@@ -303,10 +303,7 @@ pub fn render_pr_row(
         }
     };
 
-    let row_click_state = item.state;
-    let row_click_key = key.clone();
     let row_click_item = item.clone();
-    let on_view_prog = callbacks.on_view_progress.clone();
     let on_open_res = callbacks.on_open_results.clone();
 
     let stale_notice = (item.state == PrReviewState::Reviewed && item.is_stale).then(|| {
@@ -353,22 +350,11 @@ pub fn render_pr_row(
         })
         .bg(theme.sidebar)
         .when(item.is_hidden, |el| el.opacity(0.75))
-        .when(
-            matches!(
-                row_click_state,
-                PrReviewState::Reviewing | PrReviewState::Reviewed
-            ),
-            |el| {
-                el.cursor_pointer().on_click(move |_, window, cx| {
-                    // In-progress PRs NEVER open a ReviewResultsWindow:
-                    if row_click_state == PrReviewState::Reviewing {
-                        on_view_prog(row_click_key.clone(), window, cx);
-                    } else if row_click_state == PrReviewState::Reviewed {
-                        on_open_res(row_click_item.clone(), window, cx);
-                    }
-                })
-            },
-        )
+        .cursor_pointer()
+        .on_click(move |_, window, cx| {
+            // Every PR state opens the Mission Control window.
+            on_open_res(row_click_item.clone(), window, cx);
+        })
         // Top row: PR #ID + repo pill + state pill + optional hide/unhide button
         .child(
             h_flex()
@@ -447,6 +433,43 @@ pub fn render_pr_row(
                 .text_color(theme.foreground)
                 .truncate()
                 .child(pr.title.clone()),
+        )
+        // Optional manual Mission Control progress pills
+        .when(
+            item.manual_draft_count > 0 || item.flag_count > 0 || item.finished_file_count > 0,
+            |el| {
+                let mut parts = Vec::new();
+                if item.manual_draft_count > 0 {
+                    parts.push(format!(
+                        "{} draft{}",
+                        item.manual_draft_count,
+                        if item.manual_draft_count == 1 { "" } else { "s" }
+                    ));
+                }
+                if item.flag_count > 0 {
+                    parts.push(format!(
+                        "{} flag{}",
+                        item.flag_count,
+                        if item.flag_count == 1 { "" } else { "s" }
+                    ));
+                }
+                if item.finished_file_count > 0 {
+                    if item.total_file_count > 0 {
+                        parts.push(format!(
+                            "{}/{} files",
+                            item.finished_file_count, item.total_file_count
+                        ));
+                    } else {
+                        parts.push(format!("{} files done", item.finished_file_count));
+                    }
+                }
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(parts.join(" · ")),
+                )
+            },
         )
         // Optional stale notice
         .when_some(stale_notice, |el, notice| {

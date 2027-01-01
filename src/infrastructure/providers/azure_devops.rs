@@ -4,11 +4,12 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::domain::{
-    ExistingPrCommentLineRange, ExistingPrCommentThread, ExistingPrThreadComment, ParsedPrUrl,
-    ParsedRemoteUrl, PostPrCommentRequest, PrHostType, PrMetadata, PrSearchType,
+    CommentAttribution, DiffLineSide, ExistingPrCommentLineRange, ExistingPrCommentThread,
+    ExistingPrThreadComment, ParsedPrUrl, ParsedRemoteUrl, PostPrCommentRequest, PrChangedFile,
+    PrDiffStatus, PrHostType, PrMetadata, PrReviewer, PrSearchType, PrVoteAction,
     ReviewCommentType, TicketData,
 };
-use crate::infrastructure::constants::format_pr_comment_with_attribution;
+use crate::infrastructure::constants::format_pr_comment_body;
 use crate::infrastructure::git::{normalize_safe_rel_path, validate_commit_ref};
 use crate::infrastructure::providers::{
     CodeReviewProvider, IssueTrackerProvider, build_http_client, percent_decode,
@@ -58,6 +59,13 @@ impl AzureDevOpsClient {
     fn patch(&self, url: &str) -> reqwest::RequestBuilder {
         self.http
             .patch(url)
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .header(reqwest::header::ACCEPT, "application/json")
+    }
+
+    fn put(&self, url: &str) -> reqwest::RequestBuilder {
+        self.http
+            .put(url)
             .header(reqwest::header::AUTHORIZATION, self.auth_header())
             .header(reqwest::header::ACCEPT, "application/json")
     }
@@ -437,7 +445,7 @@ impl CodeReviewProvider for AzureDevOpsClient {
         } else {
             format!("/{}", urlencoding_segment(&project))
         };
-        let content = format_pr_comment_with_attribution(&request.comment, request.edited);
+        let content = format_pr_comment_body(&request.comment, request.attribution);
 
         if let Some(thread_id) = request.thread_id {
             let reply_url = format!(
@@ -476,34 +484,7 @@ impl CodeReviewProvider for AzureDevOpsClient {
             "{org_url}{proj_prefix}/_apis/git/repositories/{}/pullRequests/{pr_id}/threads?api-version={AZURE_API_VERSION}",
             urlencoding_segment(&repo_id)
         );
-        let mut payload = json!({
-            "status": 1,
-            "comments": [{
-                "parentCommentId": 0,
-                "content": content,
-                "commentType": 1
-            }]
-        });
-
-        if request.comment_type == ReviewCommentType::Line
-            && let (Some(file), Some(line)) = (request.file.as_deref(), request.line)
-        {
-            let trimmed = file.trim().replace('\\', "/");
-            let file_path = if trimmed.starts_with('/') {
-                trimmed
-            } else {
-                format!("/{trimmed}")
-            };
-            let (end_line, end_offset) = match request.line_length {
-                Some(len) => (line, len + 1),
-                None => (line + 1, 1),
-            };
-            payload["threadContext"] = json!({
-                "filePath": file_path,
-                "rightFileStart": { "line": line, "offset": 1 },
-                "rightFileEnd": { "line": end_line, "offset": end_offset }
-            });
-        }
+        let payload = build_azure_thread_payload(&content, request);
 
         let resp = self.post(&thread_url).json(&payload).send().await?;
         let status = resp.status();
@@ -562,6 +543,164 @@ impl CodeReviewProvider for AzureDevOpsClient {
             anyhow::bail!("Azure DevOps get_file_at_commit failed (HTTP {status}): {detail}");
         }
         Ok(Some(resp.text().await?))
+    }
+
+    async fn get_pr_changed_files(
+        &self,
+        pr_url_or_id: &str,
+        remote_url: Option<&str>,
+    ) -> anyhow::Result<(Option<String>, Option<String>, Vec<PrChangedFile>)> {
+        let (org_url, project, pr_id) = self.resolve_target(pr_url_or_id, remote_url)?;
+        let details = self.get_pr_details(pr_url_or_id, remote_url).await?;
+        let repo_id = details.repository_id.unwrap_or(details.repository_name);
+        let proj_prefix = if project.is_empty() {
+            String::new()
+        } else {
+            format!("/{}", urlencoding_segment(&project))
+        };
+
+        let iters_url = format!(
+            "{org_url}{proj_prefix}/_apis/git/repositories/{}/pullRequests/{pr_id}/iterations?api-version={AZURE_API_VERSION}",
+            urlencoding_segment(&repo_id)
+        );
+        let resp = self.get(&iters_url).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let detail = format_azure_error_body(&body);
+            anyhow::bail!("Azure DevOps get iterations failed (HTTP {status}): {detail}");
+        }
+        let iters_json: Value = resp.json().await?;
+        let Some(latest_iter) = iters_json
+            .get("value")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.last())
+        else {
+            return Ok((None, details.head_commit_sha, Vec::new()));
+        };
+        let iter_id = latest_iter
+            .get("id")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1);
+        let base_sha = latest_iter
+            .pointer("/commonRefCommit/commitId")
+            .or_else(|| latest_iter.pointer("/targetRefCommit/commitId"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let head_sha = latest_iter
+            .pointer("/sourceRefCommit/commitId")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or(details.head_commit_sha);
+
+        let mut files = Vec::new();
+        let mut skip: usize = 0;
+        let top: usize = 200;
+        for _ in 0..10 {
+            let changes_url = format!(
+                "{org_url}{proj_prefix}/_apis/git/repositories/{}/pullRequests/{pr_id}/iterations/{iter_id}/changes",
+                urlencoding_segment(&repo_id)
+            );
+            let resp = self
+                .get(&changes_url)
+                .query(&[
+                    ("$top", top.to_string()),
+                    ("$skip", skip.to_string()),
+                    ("api-version", AZURE_API_VERSION.to_string()),
+                ])
+                .send()
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                let detail = format_azure_error_body(&body);
+                anyhow::bail!("Azure DevOps get iteration changes failed (HTTP {status}): {detail}");
+            }
+            let changes_json: Value = resp.json().await?;
+            let (batch, next_skip) = parse_azure_iteration_changes(&changes_json);
+            files.extend(batch);
+            match next_skip {
+                Some(ns) if ns > skip => skip = ns,
+                _ => break,
+            }
+        }
+
+        Ok((base_sha, head_sha, files))
+    }
+
+    async fn get_pr_reviewers(
+        &self,
+        pr_url_or_id: &str,
+        remote_url: Option<&str>,
+    ) -> anyhow::Result<Vec<PrReviewer>> {
+        let (org_url, project, pr_id) = self.resolve_target(pr_url_or_id, remote_url)?;
+        let proj_prefix = if project.is_empty() {
+            String::new()
+        } else {
+            format!("/{}", urlencoding_segment(&project))
+        };
+        let url = format!(
+            "{org_url}{proj_prefix}/_apis/git/pullrequests/{pr_id}?api-version={AZURE_API_VERSION}"
+        );
+        let resp = self.get(&url).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let detail = format_azure_error_body(&body);
+            anyhow::bail!("Azure DevOps get_pr_reviewers failed (HTTP {status}): {detail}");
+        }
+        let json: Value = resp.json().await?;
+        Ok(parse_azure_reviewers(&json))
+    }
+
+    async fn submit_pr_vote(
+        &self,
+        pr_url_or_id: &str,
+        action: PrVoteAction,
+        summary: Option<&str>,
+        remote_url: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let vote = azure_vote_code(action)?;
+        let (org_url, project, pr_id) = self.resolve_target(pr_url_or_id, remote_url)?;
+        let details = self.get_pr_details(pr_url_or_id, remote_url).await?;
+        let repo_id = details.repository_id.unwrap_or(details.repository_name);
+        let (user_id, _) = self.fetch_connection_user().await?;
+        let proj_prefix = if project.is_empty() {
+            String::new()
+        } else {
+            format!("/{}", urlencoding_segment(&project))
+        };
+        let url = format!(
+            "{org_url}{proj_prefix}/_apis/git/repositories/{}/pullRequests/{pr_id}/reviewers/{}?api-version={AZURE_API_VERSION}",
+            urlencoding_segment(&repo_id),
+            urlencoding_segment(&user_id)
+        );
+        let resp = self.put(&url).json(&json!({ "vote": vote })).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let detail = format_azure_error_body(&body);
+            anyhow::bail!("Azure DevOps submit_pr_vote failed (HTTP {status}): {detail}");
+        }
+
+        if let Some(msg) = summary.map(str::trim).filter(|s| !s.is_empty()) {
+            let req = PostPrCommentRequest {
+                comment_type: ReviewCommentType::General,
+                file: None,
+                side: DiffLineSide::Modified,
+                start_line: None,
+                line: None,
+                start_line_length: None,
+                line_length: None,
+                comment: msg.to_string(),
+                attribution: CommentAttribution::None,
+                thread_id: None,
+            };
+            self.post_pr_comment(pr_url_or_id, &req, remote_url).await?;
+        }
+        Ok(())
     }
 }
 
@@ -960,19 +1099,35 @@ pub fn parse_azure_threads_response(value: &Value) -> Vec<ExistingPrCommentThrea
             .map(|p| p.trim_start_matches('/').to_string())
             .filter(|p| !p.is_empty());
 
-        let start_line = thread
-            .pointer("/threadContext/rightFileStart/line")
-            .or_else(|| thread.pointer("/threadContext/leftFileStart/line"))
-            .and_then(|v| v.as_u64())
-            .map(|n| n as usize);
-        let end_line = thread
-            .pointer("/threadContext/rightFileEnd/line")
-            .or_else(|| thread.pointer("/threadContext/leftFileEnd/line"))
-            .and_then(|v| v.as_u64())
-            .map(|n| n as usize);
+        let has_right = thread.pointer("/threadContext/rightFileStart/line").is_some()
+            || thread.pointer("/threadContext/rightFileEnd/line").is_some();
+        let has_left = thread.pointer("/threadContext/leftFileStart/line").is_some()
+            || thread.pointer("/threadContext/leftFileEnd/line").is_some();
+        let side = if has_left && !has_right {
+            DiffLineSide::Original
+        } else {
+            DiffLineSide::Modified
+        };
+
+        let start_line = match side {
+            DiffLineSide::Original => thread.pointer("/threadContext/leftFileStart/line"),
+            DiffLineSide::Modified => thread.pointer("/threadContext/rightFileStart/line"),
+        }
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+        let end_line = match side {
+            DiffLineSide::Original => thread.pointer("/threadContext/leftFileEnd/line"),
+            DiffLineSide::Modified => thread.pointer("/threadContext/rightFileEnd/line"),
+        }
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
 
         let comment_type = if file.is_some() {
-            ReviewCommentType::Line
+            if start_line.is_some() || end_line.is_some() {
+                ReviewCommentType::Line
+            } else {
+                ReviewCommentType::File
+            }
         } else {
             ReviewCommentType::General
         };
@@ -980,6 +1135,7 @@ pub fn parse_azure_threads_response(value: &Value) -> Vec<ExistingPrCommentThrea
             Some(ExistingPrCommentLineRange {
                 start_line,
                 end_line,
+                side,
             })
         } else {
             None
@@ -996,6 +1152,181 @@ pub fn parse_azure_threads_response(value: &Value) -> Vec<ExistingPrCommentThrea
         });
     }
     out
+}
+
+fn azure_vote_code(action: PrVoteAction) -> anyhow::Result<i32> {
+    match action {
+        PrVoteAction::Approve => Ok(10),
+        PrVoteAction::ApproveWithSuggestions => Ok(5),
+        PrVoteAction::WaitForAuthor => Ok(-5),
+        PrVoteAction::Reject => Ok(-10),
+        other => anyhow::bail!("Vote action '{}' is not supported on Azure DevOps.", other.label()),
+    }
+}
+
+fn build_azure_thread_payload(content: &str, request: &PostPrCommentRequest) -> Value {
+    let mut payload = json!({
+        "status": 1,
+        "comments": [{
+            "parentCommentId": 0,
+            "content": content,
+            "commentType": 1
+        }]
+    });
+
+    if let Some(file) = request.file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = file.replace('\\', "/");
+        let file_path = if normalized.starts_with('/') {
+            normalized
+        } else {
+            format!("/{normalized}")
+        };
+        match request.comment_type {
+            ReviewCommentType::File => {
+                payload["threadContext"] = json!({
+                    "filePath": file_path
+                });
+            }
+            ReviewCommentType::Line => {
+                if let Some(end_line) = request.line {
+                    let start_line = request.start_line.unwrap_or(end_line).min(end_line);
+                    let (final_end_line, end_offset) = match request.line_length {
+                        Some(len) => (end_line, len + 1),
+                        None => (end_line + 1, 1),
+                    };
+                    let (start_key, end_key) = match request.side {
+                        DiffLineSide::Original => ("leftFileStart", "leftFileEnd"),
+                        DiffLineSide::Modified => ("rightFileStart", "rightFileEnd"),
+                    };
+                    payload["threadContext"] = json!({
+                        "filePath": file_path,
+                        start_key: { "line": start_line, "offset": 1 },
+                        end_key: { "line": final_end_line, "offset": end_offset }
+                    });
+                }
+            }
+            ReviewCommentType::General => {}
+        }
+    }
+
+    payload
+}
+
+pub fn parse_azure_iteration_changes(value: &Value) -> (Vec<PrChangedFile>, Option<usize>) {
+    let entries = value
+        .get("changeEntries")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut files = Vec::new();
+    for entry in entries {
+        let change_type = entry
+            .get("changeType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_folder = entry
+            .pointer("/item/isFolder")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if is_folder {
+            continue;
+        }
+        let status = if change_type.contains("rename") {
+            PrDiffStatus::Renamed
+        } else if change_type.contains("add") {
+            PrDiffStatus::Added
+        } else if change_type.contains("delete") {
+            PrDiffStatus::Deleted
+        } else if change_type.contains("edit") {
+            PrDiffStatus::Modified
+        } else {
+            PrDiffStatus::Unknown
+        };
+        let path_raw = entry
+            .pointer("/item/path")
+            .or_else(|| entry.get("originalPath"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .replace('\\', "/");
+        let path = path_raw.trim_start_matches('/').to_string();
+        if path.is_empty() {
+            continue;
+        }
+        let previous_path = entry
+            .get("originalPath")
+            .and_then(|v| v.as_str())
+            .map(|p| p.trim().replace('\\', "/").trim_start_matches('/').to_string())
+            .filter(|p| !p.is_empty() && *p != path);
+        let orig_oid = entry
+            .pointer("/item/originalObjectId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let obj_oid = entry
+            .pointer("/item/objectId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let fingerprint = if !orig_oid.is_empty() || !obj_oid.is_empty() {
+            Some(format!("{orig_oid}:{obj_oid}"))
+        } else {
+            None
+        };
+        files.push(PrChangedFile {
+            path,
+            previous_path,
+            status,
+            additions: None,
+            deletions: None,
+            fingerprint,
+            patch: None,
+            is_binary: false,
+        });
+    }
+    let next_skip = value
+        .get("nextSkip")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .filter(|&n| n > 0);
+    (files, next_skip)
+}
+
+pub fn parse_azure_reviewers(value: &Value) -> Vec<PrReviewer> {
+    let Some(arr) = value.get("reviewers").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .map(|r| {
+            let vote = r.get("vote").and_then(|v| v.as_i64()).unwrap_or(0);
+            let vote_label = match vote {
+                10 => "Approved",
+                5 => "Approved with suggestions",
+                -5 => "Waiting for author",
+                -10 => "Rejected",
+                _ => "No vote",
+            }
+            .to_string();
+            PrReviewer {
+                display_name: r
+                    .get("displayName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Reviewer")
+                    .to_string(),
+                unique_name: r
+                    .get("uniqueName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                vote_label,
+                is_approved: vote >= 5,
+                is_rejected: vote <= -5,
+                is_required: r
+                    .get("isRequired")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            }
+        })
+        .collect()
 }
 
 fn connection_data_url(org_url: &str) -> String {
@@ -1214,5 +1545,80 @@ mod tests {
         let formatted = format_azure_error_body(&long_text);
         assert_eq!(formatted.chars().count(), 243);
         assert!(formatted.ends_with("..."));
+    }
+
+    #[test]
+    fn builds_azure_payloads_for_left_right_multiline_and_file_comments() {
+        let left_multi = PostPrCommentRequest {
+            comment_type: ReviewCommentType::Line,
+            file: Some("src/lib.rs".into()),
+            side: DiffLineSide::Original,
+            start_line: Some(10),
+            line: Some(14),
+            start_line_length: None,
+            line_length: Some(20),
+            comment: "Deleted range".into(),
+            attribution: CommentAttribution::None,
+            thread_id: None,
+        };
+        let payload = build_azure_thread_payload("Deleted range", &left_multi);
+        assert_eq!(payload["threadContext"]["filePath"], "/src/lib.rs");
+        assert_eq!(payload["threadContext"]["leftFileStart"]["line"], 10);
+        assert_eq!(payload["threadContext"]["leftFileEnd"]["line"], 14);
+        assert_eq!(payload["threadContext"]["leftFileEnd"]["offset"], 21);
+        assert!(payload["threadContext"].get("rightFileStart").is_none());
+
+        let file_req = PostPrCommentRequest {
+            comment_type: ReviewCommentType::File,
+            file: Some("src/main.rs".into()),
+            side: DiffLineSide::Modified,
+            start_line: None,
+            line: None,
+            start_line_length: None,
+            line_length: None,
+            comment: "Whole file note".into(),
+            attribution: CommentAttribution::None,
+            thread_id: None,
+        };
+        let file_payload = build_azure_thread_payload("Whole file note", &file_req);
+        assert_eq!(file_payload["threadContext"]["filePath"], "/src/main.rs");
+        assert!(file_payload["threadContext"].get("rightFileStart").is_none());
+        assert!(file_payload["threadContext"].get("leftFileStart").is_none());
+    }
+
+    #[test]
+    fn parses_azure_left_side_and_file_threads_and_votes() {
+        let threads_json = json!({
+            "value": [
+                {
+                    "id": 1,
+                    "status": "active",
+                    "comments": [{ "id": 1, "content": "Old line", "author": { "displayName": "A" } }],
+                    "threadContext": {
+                        "filePath": "/src/a.rs",
+                        "leftFileStart": { "line": 3 },
+                        "leftFileEnd": { "line": 5 }
+                    }
+                },
+                {
+                    "id": 2,
+                    "status": "fixed",
+                    "comments": [{ "id": 1, "content": "File note", "author": { "displayName": "B" } }],
+                    "threadContext": { "filePath": "/src/b.rs" }
+                }
+            ]
+        });
+        let threads = parse_azure_threads_response(&threads_json);
+        assert_eq!(threads.len(), 2);
+        assert_eq!(threads[0].comment_type, ReviewCommentType::Line);
+        assert_eq!(threads[0].line_range.as_ref().unwrap().side, DiffLineSide::Original);
+        assert_eq!(threads[1].comment_type, ReviewCommentType::File);
+        assert!(threads[1].is_resolved);
+
+        assert_eq!(azure_vote_code(PrVoteAction::Approve).unwrap(), 10);
+        assert_eq!(azure_vote_code(PrVoteAction::ApproveWithSuggestions).unwrap(), 5);
+        assert_eq!(azure_vote_code(PrVoteAction::WaitForAuthor).unwrap(), -5);
+        assert_eq!(azure_vote_code(PrVoteAction::Reject).unwrap(), -10);
+        assert!(azure_vote_code(PrVoteAction::RequestChanges).is_err());
     }
 }

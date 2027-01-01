@@ -5,11 +5,11 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::domain::{
-    ExistingPrCommentLineRange, ExistingPrCommentThread, ExistingPrThreadComment, ParsedPrUrl,
-    ParsedRemoteUrl, PostPrCommentRequest, PrHostType, PrMetadata, PrSearchType,
-    ReviewCommentType, TicketData,
+    DiffLineSide, ExistingPrCommentLineRange, ExistingPrCommentThread, ExistingPrThreadComment,
+    ParsedPrUrl, ParsedRemoteUrl, PostPrCommentRequest, PrChangedFile, PrDiffStatus, PrHostType,
+    PrMetadata, PrReviewer, PrSearchType, PrVoteAction, ReviewCommentType, TicketData,
 };
-use crate::infrastructure::constants::format_pr_comment_with_attribution;
+use crate::infrastructure::constants::format_pr_comment_body;
 use crate::infrastructure::git::{normalize_safe_rel_path, validate_commit_ref};
 use crate::infrastructure::providers::{
     CodeReviewProvider, IssueTrackerProvider, build_http_client,
@@ -237,10 +237,13 @@ impl CodeReviewProvider for GitHubClient {
         remote_url: Option<&str>,
     ) -> anyhow::Result<()> {
         let (owner, repo, number) = self.resolve_pr_coords(pr_url_or_id, remote_url)?;
-        let body_text = format_pr_comment_with_attribution(&request.comment, request.edited);
+        let body_text = format_pr_comment_body(&request.comment, request.attribution);
 
         if let Some(thread_id) = request.thread_id
-            && request.comment_type == ReviewCommentType::Line
+            && matches!(
+                request.comment_type,
+                ReviewCommentType::Line | ReviewCommentType::File
+            )
         {
             let url = format!(
                 "{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{number}/comments/{thread_id}/replies"
@@ -258,8 +261,11 @@ impl CodeReviewProvider for GitHubClient {
             return Ok(());
         }
 
-        if request.comment_type == ReviewCommentType::Line
-            && let (Some(file), Some(line)) = (request.file.as_deref(), request.line)
+        if matches!(
+            request.comment_type,
+            ReviewCommentType::Line | ReviewCommentType::File
+        ) && let Some(file) = request.file.as_deref()
+            && (request.comment_type == ReviewCommentType::File || request.line.is_some())
         {
             let pr_url = format!("{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{number}");
             let pr_resp = self.get(&pr_url).send().await?;
@@ -276,17 +282,8 @@ impl CodeReviewProvider for GitHubClient {
 
             let comment_url =
                 format!("{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{number}/comments");
-            let resp = self
-                .post(&comment_url)
-                .json(&json!({
-                    "body": body_text,
-                    "commit_id": commit_id,
-                    "path": file.trim().trim_start_matches('/').replace('\\', "/"),
-                    "line": line,
-                    "side": "RIGHT"
-                }))
-                .send()
-                .await?;
+            let payload = build_github_comment_payload(&body_text, commit_id, file, request);
+            let resp = self.post(&comment_url).json(&payload).send().await?;
             let status = resp.status();
             if !status.is_success() {
                 let text = resp.text().await.unwrap_or_default();
@@ -351,6 +348,113 @@ impl CodeReviewProvider for GitHubClient {
             anyhow::bail!("GitHub get_file_at_commit failed (HTTP {status}): {text}");
         }
         Ok(Some(resp.text().await?))
+    }
+
+    async fn get_pr_changed_files(
+        &self,
+        pr_url_or_id: &str,
+        remote_url: Option<&str>,
+    ) -> anyhow::Result<(Option<String>, Option<String>, Vec<PrChangedFile>)> {
+        let (owner, repo, number) = self.resolve_pr_coords(pr_url_or_id, remote_url)?;
+        let pr_url = format!("{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{number}");
+        let pr_resp = self.get(&pr_url).send().await?;
+        let pr_status = pr_resp.status();
+        if !pr_status.is_success() {
+            let body = pr_resp.text().await.unwrap_or_default();
+            anyhow::bail!("GitHub get_pr_changed_files PR details failed (HTTP {pr_status}): {body}");
+        }
+        let pr_json: Value = pr_resp.json().await?;
+        let base_sha = pr_json
+            .pointer("/base/sha")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let head_sha = pr_json
+            .pointer("/head/sha")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut files = Vec::new();
+        for page in 1..=5u32 {
+            let url = format!("{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{number}/files");
+            let resp = self
+                .get(&url)
+                .query(&[("per_page", "100"), ("page", &page.to_string())])
+                .send()
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                anyhow::bail!("GitHub list PR files failed (HTTP {status}): {body}");
+            }
+            let items: Vec<Value> = resp.json().await.unwrap_or_default();
+            let count = items.len();
+            for item in &items {
+                if let Some(f) = parse_github_changed_file(item) {
+                    files.push(f);
+                }
+            }
+            if count < 100 {
+                break;
+            }
+        }
+
+        Ok((base_sha, head_sha, files))
+    }
+
+    async fn get_pr_reviewers(
+        &self,
+        pr_url_or_id: &str,
+        remote_url: Option<&str>,
+    ) -> anyhow::Result<Vec<PrReviewer>> {
+        let (owner, repo, number) = self.resolve_pr_coords(pr_url_or_id, remote_url)?;
+        let pr_url = format!("{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{number}");
+        let rev_url =
+            format!("{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{number}/reviews?per_page=100");
+        let (pr_resp, rev_resp) = tokio::join!(self.get(&pr_url).send(), self.get(&rev_url).send());
+        let pr_resp = pr_resp?;
+        if !pr_resp.status().is_success() {
+            let status = pr_resp.status();
+            let body = pr_resp.text().await.unwrap_or_default();
+            anyhow::bail!("GitHub get_pr_reviewers PR failed (HTTP {status}): {body}");
+        }
+        let pr_json: Value = pr_resp.json().await?;
+        let reviews_json: Vec<Value> = match rev_resp {
+            Ok(r) if r.status().is_success() => r.json().await.unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        Ok(parse_github_reviewers(&pr_json, &reviews_json))
+    }
+
+    async fn submit_pr_vote(
+        &self,
+        pr_url_or_id: &str,
+        action: PrVoteAction,
+        summary: Option<&str>,
+        remote_url: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let event = github_review_event(action)?;
+        let body_text = summary.map(str::trim).unwrap_or("");
+        if action.requires_summary(PrHostType::GitHub) && body_text.is_empty() {
+            anyhow::bail!(
+                "A summary comment is required when submitting '{}'.",
+                action.label()
+            );
+        }
+        let (owner, repo, number) = self.resolve_pr_coords(pr_url_or_id, remote_url)?;
+        let url = format!("{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{number}/reviews");
+        let payload = json!({
+            "event": event,
+            "body": body_text
+        });
+        let resp = self.post(&url).json(&payload).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            anyhow::bail!("GitHub submit_pr_vote failed (HTTP {status}): {text}");
+        }
+        Ok(())
     }
 }
 
@@ -662,21 +766,50 @@ pub fn group_github_comments(
                 .get("path")
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim_start_matches('/').to_string());
-            let line = item
+            let subject_type = item
+                .get("subject_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let side = if item
+                .get("side")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("LEFT"))
+            {
+                DiffLineSide::Original
+            } else {
+                DiffLineSide::Modified
+            };
+            let end_line = item
                 .get("line")
                 .or_else(|| item.get("original_line"))
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize);
+            let start_line = item
+                .get("start_line")
+                .or_else(|| item.get("original_start_line"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .or(end_line);
+            let comment_type = if subject_type.eq_ignore_ascii_case("file") || end_line.is_none() {
+                ReviewCommentType::File
+            } else {
+                ReviewCommentType::Line
+            };
             ExistingPrCommentThread {
                 id: root_id,
                 status: "active".to_string(),
                 is_resolved: false,
-                comment_type: ReviewCommentType::Line,
+                comment_type,
                 file,
-                line_range: line.map(|l| ExistingPrCommentLineRange {
-                    start_line: Some(l),
-                    end_line: Some(l),
-                }),
+                line_range: if comment_type == ReviewCommentType::Line {
+                    Some(ExistingPrCommentLineRange {
+                        start_line,
+                        end_line,
+                        side,
+                    })
+                } else {
+                    None
+                },
                 comments: Vec::new(),
             }
         });
@@ -730,6 +863,169 @@ pub fn group_github_comments(
     }
 
     out
+}
+
+fn github_review_event(action: PrVoteAction) -> anyhow::Result<&'static str> {
+    match action {
+        PrVoteAction::Approve => Ok("APPROVE"),
+        PrVoteAction::RequestChanges => Ok("REQUEST_CHANGES"),
+        PrVoteAction::Comment => Ok("COMMENT"),
+        other => anyhow::bail!("Vote action '{}' is not supported on GitHub.", other.label()),
+    }
+}
+
+fn build_github_comment_payload(
+    body_text: &str,
+    commit_id: &str,
+    file: &str,
+    request: &PostPrCommentRequest,
+) -> Value {
+    let path = file.trim().trim_start_matches('/').replace('\\', "/");
+    if request.comment_type == ReviewCommentType::File {
+        return json!({
+            "body": body_text,
+            "commit_id": commit_id,
+            "path": path,
+            "subject_type": "file"
+        });
+    }
+    let side_str = match request.side {
+        DiffLineSide::Original => "LEFT",
+        DiffLineSide::Modified => "RIGHT",
+    };
+    let end_line = request.line.unwrap_or(1);
+    let mut payload = json!({
+        "body": body_text,
+        "commit_id": commit_id,
+        "path": path,
+        "line": end_line,
+        "side": side_str
+    });
+    if let Some(start_line) = request.start_line
+        && start_line < end_line
+    {
+        payload["start_line"] = json!(start_line);
+        payload["start_side"] = json!(side_str);
+    }
+    payload
+}
+
+fn parse_github_changed_file(item: &Value) -> Option<PrChangedFile> {
+    let path = item
+        .get("filename")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_start_matches('/').replace('\\', "/"))
+        .filter(|s| !s.is_empty())?;
+    let previous_path = item
+        .get("previous_filename")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_start_matches('/').replace('\\', "/"))
+        .filter(|s| !s.is_empty() && *s != path);
+    let status = match item
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "added" => PrDiffStatus::Added,
+        "removed" | "deleted" => PrDiffStatus::Deleted,
+        "modified" | "changed" => PrDiffStatus::Modified,
+        "renamed" => PrDiffStatus::Renamed,
+        _ => PrDiffStatus::Unknown,
+    };
+    let additions = item.get("additions").and_then(|v| v.as_u64()).map(|n| n as usize);
+    let deletions = item.get("deletions").and_then(|v| v.as_u64()).map(|n| n as usize);
+    let fingerprint = item
+        .get("sha")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let patch = item
+        .get("patch")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let is_binary = patch.is_none()
+        && additions.unwrap_or(0) == 0
+        && deletions.unwrap_or(0) == 0
+        && !matches!(status, PrDiffStatus::Renamed);
+    Some(PrChangedFile {
+        path,
+        previous_path,
+        status,
+        additions,
+        deletions,
+        fingerprint,
+        patch,
+        is_binary,
+    })
+}
+
+fn parse_github_reviewers(pr_json: &Value, reviews_json: &[Value]) -> Vec<PrReviewer> {
+    let mut by_login: HashMap<String, PrReviewer> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+
+    if let Some(requested) = pr_json.get("requested_reviewers").and_then(|v| v.as_array()) {
+        for user in requested {
+            if let Some(login) = user.get("login").and_then(|v| v.as_str()) {
+                let key = login.to_ascii_lowercase();
+                if let std::collections::hash_map::Entry::Vacant(e) = by_login.entry(key.clone()) {
+                    order.push(key);
+                    e.insert(PrReviewer {
+                        display_name: login.to_string(),
+                        unique_name: login.to_string(),
+                        vote_label: "Requested".to_string(),
+                        is_approved: false,
+                        is_rejected: false,
+                        is_required: false,
+                    });
+                }
+            }
+        }
+    }
+
+    for review in reviews_json {
+        let Some(login) = review.pointer("/user/login").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let state = review
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if state == "PENDING" || state == "DISMISSED" {
+            continue;
+        }
+        let (vote_label, is_approved, is_rejected) = match state.as_str() {
+            "APPROVED" => ("Approved", true, false),
+            "CHANGES_REQUESTED" => ("Changes requested", false, true),
+            "COMMENTED" => ("Commented", false, false),
+            _ => continue,
+        };
+        let key = login.to_ascii_lowercase();
+        let entry = by_login.entry(key.clone()).or_insert_with(|| {
+            order.push(key);
+            PrReviewer {
+                display_name: login.to_string(),
+                unique_name: login.to_string(),
+                vote_label: String::new(),
+                is_approved: false,
+                is_rejected: false,
+                is_required: false,
+            }
+        });
+        // Keep decisive states over later plain comments when iterating chronologically.
+        if vote_label != "Commented" || (!entry.is_approved && !entry.is_rejected) {
+            entry.vote_label = vote_label.to_string();
+            entry.is_approved = is_approved;
+            entry.is_rejected = is_rejected;
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|k| by_login.remove(&k))
+        .collect()
 }
 
 fn parse_search_issue_pr(item: &Value) -> Option<PrMetadata> {
@@ -919,5 +1215,51 @@ mod tests {
         let meta = parse_pull_details(&item, "octocat", "hello-world");
         assert_eq!(meta.head_commit_sha.as_deref(), Some("gh_head_abc"));
         assert_eq!(meta.merge_commit_sha.as_deref(), Some("gh_merge_def"));
+    }
+
+    #[test]
+    fn builds_github_comment_payloads_for_left_multiline_and_file() {
+        let multi = PostPrCommentRequest {
+            comment_type: ReviewCommentType::Line,
+            file: Some("/src/app.rs".into()),
+            side: DiffLineSide::Original,
+            start_line: Some(3),
+            line: Some(7),
+            start_line_length: None,
+            line_length: None,
+            comment: "Check deletion".into(),
+            attribution: crate::domain::CommentAttribution::None,
+            thread_id: None,
+        };
+        let payload = build_github_comment_payload("Check deletion", "sha123", "/src/app.rs", &multi);
+        assert_eq!(payload["path"], "src/app.rs");
+        assert_eq!(payload["side"], "LEFT");
+        assert_eq!(payload["start_side"], "LEFT");
+        assert_eq!(payload["start_line"], 3);
+        assert_eq!(payload["line"], 7);
+
+        let file_req = PostPrCommentRequest {
+            comment_type: ReviewCommentType::File,
+            file: Some("README.md".into()),
+            side: DiffLineSide::Modified,
+            start_line: None,
+            line: None,
+            start_line_length: None,
+            line_length: None,
+            comment: "File note".into(),
+            attribution: crate::domain::CommentAttribution::None,
+            thread_id: None,
+        };
+        let file_payload = build_github_comment_payload("File note", "sha123", "README.md", &file_req);
+        assert_eq!(file_payload["subject_type"], "file");
+        assert!(file_payload.get("line").is_none());
+
+        assert_eq!(github_review_event(PrVoteAction::Approve).unwrap(), "APPROVE");
+        assert_eq!(
+            github_review_event(PrVoteAction::RequestChanges).unwrap(),
+            "REQUEST_CHANGES"
+        );
+        assert_eq!(github_review_event(PrVoteAction::Comment).unwrap(), "COMMENT");
+        assert!(github_review_event(PrVoteAction::WaitForAuthor).is_err());
     }
 }

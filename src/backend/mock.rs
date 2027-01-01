@@ -10,16 +10,20 @@ use tokio::sync::{RwLock, broadcast, watch};
 use crate::backend::{BackendEvent, ConnectorKind, ReviewBackend, WorkerPoolStatus};
 use crate::domain::{
     AppSettings, CodeContextLine, CommentLocationOverride, CommentPostEdit, CopilotAuthInfo,
-    CopilotAuthSource, CopilotAuthStatus, CopilotModelInfo, CopilotUsage, GitCloneProtocol,
-    GitHubLoginState, PersistedPrReview, PhaseMode, PhaseProgress, PhaseRunStatus, PhaseUsage,
-    PrDiffFile, PrDiffStatus, PrErrorInfo, PrHostType, PrKey, PrListItem, PrMetadata,
-    PrReviewerSettingsConfig, PrTab, RepoAutoClonePlan, RepoConflictReason, RepoLocationStatus,
-    RepoNameConflict, ReviewComment, ReviewCommentStatus, ReviewCommentType, ReviewFileContent,
-    ReviewFileSource, ReviewJobConfig, ReviewPersona, ReviewPhase, ReviewProgressSnapshot,
-    SecretUpdates, UsageTelemetrySummary, WorktreeCheckResult, WorktreeCleanResult,
+    CopilotAuthSource, CopilotAuthStatus, CopilotModelInfo, CopilotUsage, DiffLineSide,
+    ExistingPrCommentLineRange, ExistingPrCommentThread, ExistingPrThreadComment, GitCloneProtocol,
+    GitHubLoginState, ManualDraftComment, PersistedPrReview, PhaseMode, PhaseProgress,
+    PhaseRunStatus, PhaseUsage, PrChangedFile, PrDiffFile, PrDiffStatus, PrErrorInfo,
+    PrFileDiffContent, PrFileReviewState, PrFlag, PrHostType, PrKey, PrListItem, PrMetadata,
+    PrOverviewData, PrReviewer, PrReviewerSettingsConfig, PrTab, PrVoteAction, PrWorkspaceState,
+    RepoAutoClonePlan, RepoConflictReason, RepoLocationStatus, RepoNameConflict, ReviewComment,
+    ReviewCommentStatus, ReviewCommentType, ReviewFileContent, ReviewFileSource, ReviewJobConfig,
+    ReviewPersona, ReviewPhase, ReviewProgressSnapshot, SecretUpdates, TicketData,
+    UsageTelemetrySummary, WorktreeCheckResult, WorktreeCleanResult,
     build_code_context_from_lines, can_hide_pr, is_review_stale, is_visible_in_tab,
     lookup_remembered_repo_path, parse_any_pr_url, resolve_billing_multiplier, system_cpu_count,
 };
+use crate::infrastructure::diff::{build_full_context_unified_diff, split_file_lines};
 use crate::infrastructure::git::{build_clone_urls, resolve_expected_repo, safe_repo_dir_name};
 use crate::infrastructure::runtime::runtime;
 use crate::infrastructure::updater::{
@@ -46,6 +50,10 @@ struct MockState {
     auth_status: CopilotAuthStatus,
     cancel_channels: HashMap<PrKey, watch::Sender<bool>>,
     hidden_prs: HashSet<PrKey>,
+    workspaces: HashMap<PrKey, PrWorkspaceState>,
+    threads: HashMap<PrKey, Vec<ExistingPrCommentThread>>,
+    next_thread_id: u64,
+    pr131_refreshed: bool,
     conflicting_repos: HashMap<String, RepoConflictReason>,
     active_sessions: usize,
     demo_started: bool,
@@ -130,8 +138,15 @@ impl ReviewBackend for MockBackend {
         let mut items: Vec<PrListItem> = guard
             .prs
             .iter()
-            .filter(|rec| is_in_tab(rec, tab))
-            .map(|rec| to_pr_list_item(rec, is_record_hidden(rec, &guard.hidden_prs)))
+            .filter(|rec| is_in_tab(rec, tab, &guard.workspaces))
+            .map(|rec| {
+                let key = PrKey::from_metadata(&rec.metadata);
+                to_pr_list_item(
+                    rec,
+                    is_record_hidden(rec, &guard.hidden_prs),
+                    guard.workspaces.get(&key),
+                )
+            })
             .collect();
 
         if tab == PrTab::Active {
@@ -161,7 +176,10 @@ impl ReviewBackend for MockBackend {
             let count = guard
                 .prs
                 .iter()
-                .filter(|r| is_in_tab(r, tab) && !is_record_hidden(r, &guard.hidden_prs))
+                .filter(|r| {
+                    is_in_tab(r, tab, &guard.workspaces)
+                        && !is_record_hidden(r, &guard.hidden_prs)
+                })
                 .count();
             counts.insert(tab, count);
         }
@@ -176,6 +194,7 @@ impl ReviewBackend for MockBackend {
                 && rec.metadata.head_commit_sha.as_deref() == Some("7c31d90a")
             {
                 rec.metadata.head_commit_sha = Some("b4e92f1c".into());
+                guard.pr131_refreshed = true;
             }
         }
         self.emit(BackendEvent::PrListChanged);
@@ -193,7 +212,8 @@ impl ReviewBackend for MockBackend {
         let unhidden = guard.hidden_prs.remove(&key);
         if let Some(existing) = guard.prs.iter().find(|r| PrKey::from_metadata(&r.metadata) == key)
         {
-            let item = to_pr_list_item(existing, false);
+            let key_lookup = key.clone();
+            let item = to_pr_list_item(existing, false, guard.workspaces.get(&key_lookup));
             drop(guard);
             if unhidden {
                 self.emit(BackendEvent::PrListChanged);
@@ -230,7 +250,7 @@ impl ReviewBackend for MockBackend {
             progress: None,
             review: None,
         };
-        let item = to_pr_list_item(&new_rec, false);
+        let item = to_pr_list_item(&new_rec, false, None);
         guard.prs.insert(0, new_rec);
         drop(guard);
 
@@ -441,7 +461,7 @@ impl ReviewBackend for MockBackend {
         &self,
         pr_key: &PrKey,
         finished: bool,
-    ) -> anyhow::Result<PersistedPrReview> {
+    ) -> anyhow::Result<Option<PersistedPrReview>> {
         let updated = {
             let mut guard = self.state.write().await;
             let rec = guard
@@ -449,25 +469,344 @@ impl ReviewBackend for MockBackend {
                 .iter_mut()
                 .find(|r| PrKey::from_metadata(&r.metadata) == *pr_key)
                 .ok_or_else(|| anyhow::anyhow!("PR not found"))?;
-            let review = rec
-                .review
-                .as_mut()
-                .ok_or_else(|| anyhow::anyhow!("No persisted review found"))?;
             let now = Utc::now();
-            if finished {
-                review.finished_at = Some(now);
-                if review.viewed_at.is_none() {
-                    review.viewed_at = Some(now);
+            let head_sha = rec.metadata.head_commit_sha.clone();
+            let review_out = if let Some(ref mut review) = rec.review {
+                if finished {
+                    review.finished_at = Some(now);
+                    if review.viewed_at.is_none() {
+                        review.viewed_at = Some(now);
+                    }
+                } else {
+                    review.finished_at = None;
                 }
+                Some(review.clone())
             } else {
-                review.finished_at = None;
+                None
+            };
+            let ws = guard.workspaces.entry(pr_key.clone()).or_default();
+            if finished {
+                ws.manual_finished_at = Some(now);
+                ws.finished_commit_sha = head_sha;
+            } else {
+                ws.manual_finished_at = None;
+                ws.finished_commit_sha = None;
             }
-            review.clone()
+            review_out
         };
 
         self.emit(BackendEvent::PrListChanged);
+        self.emit(BackendEvent::PrWorkspaceUpdated(pr_key.clone()));
         self.emit(BackendEvent::ReviewResultUpdated(pr_key.clone()));
         Ok(updated)
+    }
+
+    async fn get_pr_overview(&self, pr_key: &PrKey) -> anyhow::Result<PrOverviewData> {
+        let guard = self.state.read().await;
+        let rec = guard
+            .prs
+            .iter()
+            .find(|r| PrKey::from_metadata(&r.metadata) == *pr_key)
+            .ok_or_else(|| anyhow::anyhow!("PR not found"))?;
+        let pr131_bumped = guard.pr131_refreshed && rec.metadata.id == "131";
+        let files = build_mock_changed_files_for_pr(&rec.metadata.id, pr131_bumped);
+        let threads = guard.threads.get(pr_key).cloned().unwrap_or_default();
+        let reviewers = build_mock_reviewers(rec.metadata.host_type);
+        let linked_tickets = vec![TicketData {
+            id: Some("AB#4821".into()),
+            title: "Harden token refresh retry & connection pool limits".into(),
+            description: "Ensure concurrent requests do not race on refresh tokens and bound SQLite/HTTP pool sizes under backpressure.".into(),
+            acceptance_criteria: Some("- Single-flight refresh lock\n- Exponential backoff capped at 30s\n- Unit tests for cancellation".into()),
+        }];
+        Ok(PrOverviewData {
+            metadata: rec.metadata.clone(),
+            base_commit_sha: Some("base0001".into()),
+            head_commit_sha: rec.metadata.head_commit_sha.clone(),
+            files,
+            threads,
+            reviewers,
+            linked_tickets,
+        })
+    }
+
+    async fn get_pr_file_diff(
+        &self,
+        _pr_key: &PrKey,
+        file: &PrChangedFile,
+        _base_sha: Option<&str>,
+        _head_sha: Option<&str>,
+    ) -> anyhow::Result<PrFileDiffContent> {
+        if file.is_binary {
+            return Ok(PrFileDiffContent {
+                path: file.path.clone(),
+                fingerprint: file.fingerprint.clone(),
+                unified_patch: String::new(),
+                is_binary: true,
+                modified_lines: Vec::new(),
+                original_lines: Vec::new(),
+            });
+        }
+        let (orig, modi) = build_mock_file_pair(&file.path, file.status);
+        let unified_patch = build_full_context_unified_diff(
+            &file.path,
+            file.previous_path.as_deref(),
+            file.status,
+            orig.as_deref(),
+            modi.as_deref(),
+        );
+        Ok(PrFileDiffContent {
+            path: file.path.clone(),
+            fingerprint: file.fingerprint.clone(),
+            unified_patch,
+            is_binary: false,
+            modified_lines: split_file_lines(modi.as_deref()),
+            original_lines: split_file_lines(orig.as_deref()),
+        })
+    }
+
+    async fn get_pr_workspace(&self, pr_key: &PrKey) -> anyhow::Result<PrWorkspaceState> {
+        let guard = self.state.read().await;
+        Ok(guard.workspaces.get(pr_key).cloned().unwrap_or_default())
+    }
+
+    async fn save_manual_draft(
+        &self,
+        pr_key: &PrKey,
+        draft: ManualDraftComment,
+    ) -> anyhow::Result<PrWorkspaceState> {
+        let ws = {
+            let mut guard = self.state.write().await;
+            let entry = guard.workspaces.entry(pr_key.clone()).or_default();
+            if let Some(existing) = entry.drafts.iter_mut().find(|d| d.id == draft.id) {
+                *existing = draft;
+            } else {
+                entry.drafts.push(draft);
+            }
+            entry.clone()
+        };
+        self.emit(BackendEvent::PrWorkspaceUpdated(pr_key.clone()));
+        self.emit(BackendEvent::PrListChanged);
+        Ok(ws)
+    }
+
+    async fn delete_manual_draft(
+        &self,
+        pr_key: &PrKey,
+        draft_id: &str,
+    ) -> anyhow::Result<PrWorkspaceState> {
+        let ws = {
+            let mut guard = self.state.write().await;
+            let entry = guard.workspaces.entry(pr_key.clone()).or_default();
+            entry.drafts.retain(|d| d.id != draft_id);
+            entry.clone()
+        };
+        self.emit(BackendEvent::PrWorkspaceUpdated(pr_key.clone()));
+        self.emit(BackendEvent::PrListChanged);
+        Ok(ws)
+    }
+
+    async fn post_manual_comment(
+        &self,
+        pr_key: &PrKey,
+        mut comment: ManualDraftComment,
+        _line_length: Option<usize>,
+    ) -> anyhow::Result<PrWorkspaceState> {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let trimmed = comment.body.trim().to_string();
+        if trimmed.is_empty() {
+            anyhow::bail!("Comment text cannot be empty.");
+        }
+        let now = Utc::now();
+        comment.body = trimmed.clone();
+        comment.posted = true;
+        comment.updated_at = now;
+
+        let ws = {
+            let mut guard = self.state.write().await;
+            let thread_id = guard.next_thread_id;
+            guard.next_thread_id += 1;
+            let line_range = if comment.comment_type == ReviewCommentType::Line {
+                Some(ExistingPrCommentLineRange {
+                    start_line: comment.start_line,
+                    end_line: comment.end_line.or(comment.start_line),
+                    side: comment.side,
+                })
+            } else {
+                None
+            };
+            guard
+                .threads
+                .entry(pr_key.clone())
+                .or_default()
+                .push(ExistingPrCommentThread {
+                    id: thread_id,
+                    status: "active".into(),
+                    is_resolved: false,
+                    comment_type: comment.comment_type,
+                    file: comment.file.clone(),
+                    line_range,
+                    comments: vec![ExistingPrThreadComment {
+                        id: Some(thread_id * 10 + 1),
+                        author: "You".into(),
+                        content: trimmed,
+                        published_date: Some(now.to_rfc3339()),
+                    }],
+                });
+            let entry = guard.workspaces.entry(pr_key.clone()).or_default();
+            if let Some(existing) = entry.drafts.iter_mut().find(|d| d.id == comment.id) {
+                *existing = comment;
+            } else {
+                entry.drafts.push(comment);
+            }
+            entry.clone()
+        };
+        self.emit(BackendEvent::PrWorkspaceUpdated(pr_key.clone()));
+        self.emit(BackendEvent::PrListChanged);
+        Ok(ws)
+    }
+
+    async fn reply_to_remote_thread(
+        &self,
+        pr_key: &PrKey,
+        thread_id: u64,
+        _comment_type: ReviewCommentType,
+        body: String,
+    ) -> anyhow::Result<Vec<ExistingPrCommentThread>> {
+        let trimmed = body.trim().to_string();
+        if trimmed.is_empty() {
+            anyhow::bail!("Reply text cannot be empty.");
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let threads = {
+            let mut guard = self.state.write().await;
+            let list = guard.threads.entry(pr_key.clone()).or_default();
+            if let Some(thread) = list.iter_mut().find(|t| t.id == thread_id) {
+                let next_id = thread.comments.len() as u64 + 1;
+                thread.comments.push(ExistingPrThreadComment {
+                    id: Some(thread_id * 100 + next_id),
+                    author: "You".into(),
+                    content: trimmed,
+                    published_date: Some(Utc::now().to_rfc3339()),
+                });
+                thread.is_resolved = false;
+                thread.status = "active".into();
+            }
+            list.clone()
+        };
+        self.emit(BackendEvent::PrWorkspaceUpdated(pr_key.clone()));
+        Ok(threads)
+    }
+
+    async fn toggle_pr_flag(
+        &self,
+        pr_key: &PrKey,
+        file_path: String,
+        side: Option<DiffLineSide>,
+        line: Option<usize>,
+        commit_sha: Option<String>,
+    ) -> anyhow::Result<PrWorkspaceState> {
+        let ws = {
+            let mut guard = self.state.write().await;
+            let entry = guard.workspaces.entry(pr_key.clone()).or_default();
+            let before = entry.flags.len();
+            entry
+                .flags
+                .retain(|f| !(f.file_path == file_path && f.side == side && f.line == line));
+            if entry.flags.len() == before {
+                let now = Utc::now();
+                entry.flags.push(PrFlag {
+                    id: format!(
+                        "mock-flag-{}-{}-{}",
+                        now.timestamp_nanos_opt().unwrap_or(0),
+                        line.unwrap_or(0),
+                        entry.flags.len()
+                    ),
+                    file_path,
+                    side,
+                    line,
+                    commit_sha,
+                    created_at: now,
+                });
+            }
+            entry.clone()
+        };
+        self.emit(BackendEvent::PrWorkspaceUpdated(pr_key.clone()));
+        self.emit(BackendEvent::PrListChanged);
+        Ok(ws)
+    }
+
+    async fn set_file_finished(
+        &self,
+        pr_key: &PrKey,
+        file_path: String,
+        fingerprint: Option<String>,
+        commit_sha: Option<String>,
+        finished: bool,
+    ) -> anyhow::Result<PrWorkspaceState> {
+        let ws = {
+            let mut guard = self.state.write().await;
+            let entry = guard.workspaces.entry(pr_key.clone()).or_default();
+            if finished {
+                entry.file_reviews.insert(
+                    file_path.clone(),
+                    PrFileReviewState {
+                        file_path,
+                        finished_at: Utc::now(),
+                        file_fingerprint: fingerprint,
+                        commit_sha,
+                    },
+                );
+            } else {
+                entry.file_reviews.remove(&file_path);
+            }
+            entry.clone()
+        };
+        self.emit(BackendEvent::PrWorkspaceUpdated(pr_key.clone()));
+        self.emit(BackendEvent::PrListChanged);
+        Ok(ws)
+    }
+
+    async fn submit_pr_vote(
+        &self,
+        pr_key: &PrKey,
+        action: PrVoteAction,
+        summary: Option<String>,
+    ) -> anyhow::Result<()> {
+        let host = pr_key.host_type;
+        if action.requires_summary(host)
+            && summary.as_deref().map(str::trim).unwrap_or("").is_empty()
+        {
+            anyhow::bail!(
+                "A summary comment is required when submitting '{}'.",
+                action.label()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if let Some(msg) = summary.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            let mut guard = self.state.write().await;
+            let tid = guard.next_thread_id;
+            guard.next_thread_id += 1;
+            guard
+                .threads
+                .entry(pr_key.clone())
+                .or_default()
+                .push(ExistingPrCommentThread {
+                    id: tid,
+                    status: "active".into(),
+                    is_resolved: false,
+                    comment_type: ReviewCommentType::General,
+                    file: None,
+                    line_range: None,
+                    comments: vec![ExistingPrThreadComment {
+                        id: Some(tid * 10 + 1),
+                        author: "You".into(),
+                        content: msg,
+                        published_date: Some(Utc::now().to_rfc3339()),
+                    }],
+                });
+        }
+        let _ = self.set_review_finished(pr_key, true).await?;
+        Ok(())
     }
 
     async fn get_review_file_content(
@@ -622,7 +961,32 @@ impl ReviewBackend for MockBackend {
                 }
             }
 
-            review.clone()
+            let posted_thread_reply = original_comment.thread_id.map(|tid| {
+                (
+                    tid,
+                    trimmed_edit
+                        .clone()
+                        .unwrap_or_else(|| original_comment.comment.clone()),
+                )
+            });
+            let result = review.clone();
+
+            if let Some((tid, reply_body)) = posted_thread_reply
+                && let Some(list) = guard.threads.get_mut(pr_key)
+                && let Some(thread) = list.iter_mut().find(|t| t.id == tid)
+            {
+                let next_id = thread.comments.len() as u64 + 1;
+                thread.comments.push(ExistingPrThreadComment {
+                    id: Some(tid * 100 + next_id),
+                    author: "You".into(),
+                    content: reply_body,
+                    published_date: Some(Utc::now().to_rfc3339()),
+                });
+                thread.is_resolved = false;
+                thread.status = "active".into();
+            }
+
+            result
         };
 
         self.emit(BackendEvent::ReviewResultUpdated(pr_key.clone()));
@@ -1428,6 +1792,10 @@ async fn run_mock_pipeline(
             rec.tabs.insert(PrTab::Reviewed);
             rec.active_status_snippet = None;
             rec.last_error = None;
+            if let Some(ws) = guard.workspaces.get_mut(&key) {
+                ws.manual_finished_at = None;
+                ws.finished_commit_sha = None;
+            }
         }
         (snap_out, compute_worker_status(&guard))
     };
@@ -1603,29 +1971,47 @@ fn is_in_active_tab(rec: &MockPrRecord) -> bool {
             .is_some_and(|r| r.viewed_at.is_none() && r.finished_at.is_none()))
 }
 
-fn is_record_stale(rec: &MockPrRecord) -> bool {
-    rec.state == crate::domain::PrReviewState::Reviewed
-        && rec
+fn is_record_stale(rec: &MockPrRecord, ws: Option<&PrWorkspaceState>) -> bool {
+    if rec.state == crate::domain::PrReviewState::Reviewed {
+        return rec
             .review
             .as_ref()
-            .is_some_and(|rev| is_review_stale(&rev.commit_sha, &rec.metadata))
+            .is_some_and(|rev| is_review_stale(&rev.commit_sha, &rec.metadata));
+    }
+    if let Some(w) = ws
+        && w.manual_finished_at.is_some()
+        && let Some(sha) = w.finished_commit_sha.as_deref()
+    {
+        return is_review_stale(sha, &rec.metadata);
+    }
+    false
 }
 
-fn is_record_finished(rec: &MockPrRecord) -> bool {
-    rec.state == crate::domain::PrReviewState::Reviewed
-        && !is_record_stale(rec)
-        && rec
+fn is_record_finished(rec: &MockPrRecord, ws: Option<&PrWorkspaceState>) -> bool {
+    if is_record_stale(rec, ws) {
+        return false;
+    }
+    if rec.state == crate::domain::PrReviewState::Reviewed {
+        return rec
             .review
             .as_ref()
-            .is_some_and(|rev| rev.finished_at.is_some())
+            .is_some_and(|rev| rev.finished_at.is_some());
+    }
+    ws.is_some_and(|w| w.manual_finished_at.is_some())
 }
 
-fn is_in_tab(rec: &MockPrRecord, tab: PrTab) -> bool {
+fn is_in_tab(
+    rec: &MockPrRecord,
+    tab: PrTab,
+    workspaces: &HashMap<PrKey, PrWorkspaceState>,
+) -> bool {
+    let key = PrKey::from_metadata(&rec.metadata);
+    let ws = workspaces.get(&key);
     if tab == PrTab::Active {
         is_in_active_tab(rec)
     } else {
         rec.tabs.contains(&tab)
-            && is_visible_in_tab(tab, rec.state, is_record_stale(rec), is_record_finished(rec))
+            && is_visible_in_tab(tab, rec.state, is_record_stale(rec, ws), is_record_finished(rec, ws))
     }
 }
 
@@ -1633,10 +2019,14 @@ fn is_record_hidden(rec: &MockPrRecord, hidden_prs: &HashSet<PrKey>) -> bool {
     can_hide_pr(rec.state) && hidden_prs.contains(&PrKey::from_metadata(&rec.metadata))
 }
 
-fn to_pr_list_item(rec: &MockPrRecord, is_hidden: bool) -> PrListItem {
-    let is_stale = is_record_stale(rec);
-    let is_finished = is_record_finished(rec);
-    let (comment_count, posted_count, reviewed_at, viewed_at, reviewed_commit_sha, is_stale) =
+fn to_pr_list_item(
+    rec: &MockPrRecord,
+    is_hidden: bool,
+    ws: Option<&PrWorkspaceState>,
+) -> PrListItem {
+    let is_stale = is_record_stale(rec, ws);
+    let is_finished = is_record_finished(rec, ws);
+    let (comment_count, posted_count, reviewed_at, viewed_at, reviewed_commit_sha) =
         if let Some(ref rev) = rec.review {
             let active: Vec<&ReviewComment> = if rev.critic_ran {
                 rev.critiqued_comments
@@ -1653,10 +2043,9 @@ fn to_pr_list_item(rec: &MockPrRecord, is_hidden: bool) -> PrListItem {
                 Some(rev.reviewed_at),
                 rev.viewed_at,
                 Some(rev.commit_sha.clone()),
-                is_stale,
             )
         } else {
-            (None, None, None, None, None, false)
+            (None, None, None, None, ws.and_then(|w| w.finished_commit_sha.clone()))
         };
 
     PrListItem {
@@ -1674,6 +2063,341 @@ fn to_pr_list_item(rec: &MockPrRecord, is_hidden: bool) -> PrListItem {
         is_stale,
         is_finished,
         is_hidden,
+        manual_draft_count: ws.map(|w| w.total_pending_manual_draft_count()).unwrap_or(0),
+        flag_count: ws.map(|w| w.flags.len()).unwrap_or(0),
+        finished_file_count: ws.map(|w| w.file_reviews.len()).unwrap_or(0),
+        total_file_count: if rec.metadata.id == "127" { 1 } else { 5 },
+    }
+}
+
+fn build_mock_changed_files_for_pr(pr_id: &str, pr131_bumped: bool) -> Vec<PrChangedFile> {
+    if pr_id == "127" {
+        return vec![PrChangedFile {
+            path: "src/jwt/validator.rs".into(),
+            previous_path: None,
+            status: PrDiffStatus::Modified,
+            additions: Some(3),
+            deletions: Some(2),
+            fingerprint: Some("fp-jwt-v1".into()),
+            patch: None,
+            is_binary: false,
+        }];
+    }
+    build_mock_changed_files(pr131_bumped)
+}
+
+fn build_mock_changed_files(pr131_bumped: bool) -> Vec<PrChangedFile> {
+    let token_fp = if pr131_bumped { "fp-token-v2" } else { "fp-token-v1" };
+    vec![
+        PrChangedFile {
+            path: "src/auth/token_refresh.rs".into(),
+            previous_path: None,
+            status: PrDiffStatus::Modified,
+            additions: Some(14),
+            deletions: Some(6),
+            fingerprint: Some(token_fp.into()),
+            patch: None,
+            is_binary: false,
+        },
+        PrChangedFile {
+            path: "src/db/pool_manager.rs".into(),
+            previous_path: None,
+            status: PrDiffStatus::Added,
+            additions: Some(32),
+            deletions: Some(0),
+            fingerprint: Some("fp-pool-v1".into()),
+            patch: None,
+            is_binary: false,
+        },
+        PrChangedFile {
+            path: "src/legacy/session_cache.rs".into(),
+            previous_path: None,
+            status: PrDiffStatus::Deleted,
+            additions: Some(0),
+            deletions: Some(18),
+            fingerprint: Some("fp-legacy-v1".into()),
+            patch: None,
+            is_binary: false,
+        },
+        PrChangedFile {
+            path: "src/api/middleware/rate_limit_v2.rs".into(),
+            previous_path: Some("src/api/middleware/rate_limit.rs".into()),
+            status: PrDiffStatus::Renamed,
+            additions: Some(8),
+            deletions: Some(3),
+            fingerprint: Some("fp-rate-v1".into()),
+            patch: None,
+            is_binary: false,
+        },
+        PrChangedFile {
+            path: "ui/components/Banner.tsx".into(),
+            previous_path: None,
+            status: PrDiffStatus::Modified,
+            additions: Some(7),
+            deletions: Some(4),
+            fingerprint: Some("fp-banner-v1".into()),
+            patch: None,
+            is_binary: false,
+        },
+    ]
+}
+
+fn build_mock_file_pair(path: &str, status: PrDiffStatus) -> (Option<String>, Option<String>) {
+    let _ = status;
+    match path {
+        "src/auth/token_refresh.rs" => {
+            let orig: Vec<String> = (1..=80)
+                .map(|ln| match ln {
+                    1 => "use chrono::Utc;".to_string(),
+                    2 => "use anyhow::Result;".to_string(),
+                    6 => "const DEFAULT_TTL_SECS: u64 = 300;".to_string(),
+                    32 => "    let wait_started = Instant::now();".to_string(),
+                    40 => "    let force_refresh = false;".to_string(),
+                    42 => "pub fn refresh_if_expired(&self) -> Result<Token> {".to_string(),
+                    43 => "    let current = self.store.load()?;".to_string(),
+                    44 => "    if current.is_expired(Utc::now()) {".to_string(),
+                    45 => "        return self.request_new_token(&current);".to_string(),
+                    46 => "    }".to_string(),
+                    47 => "    Ok(current)".to_string(),
+                    48 => "}".to_string(),
+                    80 => "// End of src/auth/token_refresh.rs".to_string(),
+                    _ if ln % 10 == 0 => format!("// token_refresh checkpoint line {ln}"),
+                    _ => format!("    // oauth token helper line {ln}"),
+                })
+                .collect();
+            let modi: Vec<String> = (1..=80)
+                .map(|ln| match ln {
+                    1 => "use chrono::Utc;".to_string(),
+                    2 => "use anyhow::Result;".to_string(),
+                    6 => "const EXPIRY_SKEW: Duration = Duration::from_secs(30);".to_string(),
+                    32 => "    let _guard = self.refresh_lock.lock().await;".to_string(),
+                    40 => "    let force_refresh = current.expires_within(EXPIRY_SKEW);".to_string(),
+                    42 => "pub async fn refresh_if_expired(&self) -> Result<Token> {".to_string(),
+                    43 => "    let current = self.store.load()?;".to_string(),
+                    44 => "    if current.needs_refresh(Utc::now()) {".to_string(),
+                    45 => "        return self.request_new_token(&current).await;".to_string(),
+                    46 => "    }".to_string(),
+                    47 => "    Ok(current)".to_string(),
+                    48 => "}".to_string(),
+                    80 => "// End of src/auth/token_refresh.rs".to_string(),
+                    _ if ln % 10 == 0 => format!("// token_refresh checkpoint line {ln}"),
+                    _ => format!("    // oauth token helper line {ln}"),
+                })
+                .collect();
+            (
+                Some(orig.join("\n") + "\n"),
+                Some(modi.join("\n") + "\n"),
+            )
+        }
+        "src/db/pool_manager.rs" => {
+            let lines: Vec<String> = (1..=132)
+                .map(|ln| match ln {
+                    1 => "use std::path::Path;".to_string(),
+                    2 => "use std::sync::Arc;".to_string(),
+                    3 => "use tokio::sync::Semaphore;".to_string(),
+                    4 => String::new(),
+                    5 => "pub struct SqliteConn {".to_string(),
+                    6 => "    path: String,".to_string(),
+                    7 => "}".to_string(),
+                    8 => String::new(),
+                    9 => "impl SqliteConn {".to_string(),
+                    10 => "    pub fn open(path: &Path) -> Result<Self, String> {".to_string(),
+                    11 => "        Ok(Self { path: path.display().to_string() })".to_string(),
+                    12 => "    }".to_string(),
+                    13 => "    pub fn exec(&self, _sql: &str) -> Result<(), String> { Ok(()) }".to_string(),
+                    14 => "}".to_string(),
+                    15 => "let conn = open()?;".to_string(),
+                    26 => "pub async fn acquire(&self) -> anyhow::Result<tokio::sync::OwnedSemaphorePermit> {".to_string(),
+                    27 => "    let fut = self.permits.clone().acquire_owned();".to_string(),
+                    28 => "    let permit = tokio::time::timeout(self.acquire_timeout, fut).await??;".to_string(),
+                    29 => "    Ok(permit)".to_string(),
+                    83 => "// Open and configure a pooled SQLite connection.".to_string(),
+                    84 => "// Ensure WAL mode and timeouts are applied per connection.".to_string(),
+                    85 => "pub fn open_connection(path: &Path) -> Result<SqliteConn> {".to_string(),
+                    86 => "    let conn = SqliteConn::open(path)?;".to_string(),
+                    87 => "    conn.exec(\"PRAGMA busy_timeout = 5000;\")?;".to_string(),
+                    88 => "    conn.exec(\"PRAGMA journal_mode = WAL;\")?;".to_string(),
+                    89 => "    Ok(conn)".to_string(),
+                    90 => "}".to_string(),
+                    108 => "pub struct PoolManager {".to_string(),
+                    109 => "    permits: Arc<Semaphore>,".to_string(),
+                    110 => "pub fn new_pool(max_readers: usize) -> Self {".to_string(),
+                    111 => "    let permits = Arc::new(Semaphore::new(max_readers));".to_string(),
+                    112 => "    Self { permits }".to_string(),
+                    113 => "}".to_string(),
+                    132 => "// End of src/db/pool_manager.rs".to_string(),
+                    _ if ln % 10 == 0 => format!("// pool_manager section marker line {ln}"),
+                    _ if ln % 7 == 0 => format!("    let _metric_{ln} = conn_state_snapshot({ln});"),
+                    _ => format!("    // pooled connection helper line {ln}"),
+                })
+                .collect();
+            (None, Some(lines.join("\n") + "\n"))
+        }
+        "src/legacy/session_cache.rs" => (
+            Some(
+                [
+                    "use std::collections::HashMap;",
+                    "",
+                    "/// Deprecated global cache replaced by `TokenCache`.",
+                    "pub struct LegacySessionCache {",
+                    "    entries: HashMap<String, String>,",
+                    "}",
+                    "",
+                    "impl LegacySessionCache {",
+                    "    pub fn new() -> Self {",
+                    "        Self { entries: HashMap::new() }",
+                    "    }",
+                    "",
+                    "    pub fn get(&self, key: &str) -> Option<&str> {",
+                    "        self.entries.get(key).map(String::as_str)",
+                    "    }",
+                    "",
+                    "    pub fn set(&mut self, key: String, value: String) {",
+                    "        self.entries.insert(key, value);",
+                    "    }",
+                    "}",
+                ]
+                .join("\n")
+                    + "\n",
+            ),
+            None,
+        ),
+        "src/api/middleware/rate_limit_v2.rs" => {
+            let orig: Vec<String> = (1..=64)
+                .map(|ln| match ln {
+                    1 => "use std::sync::Arc;".to_string(),
+                    2 => "use tokio::sync::Mutex;".to_string(),
+                    30 => "let mut buckets = self.inner.lock().unwrap();".to_string(),
+                    31 => "self.telemetry.record_hit(&key);".to_string(),
+                    32 => "buckets.check(key)".to_string(),
+                    64 => "// End of src/api/middleware/rate_limit_v2.rs".to_string(),
+                    _ if ln % 10 == 0 => format!("// rate_limit_v2 checkpoint line {ln}"),
+                    _ => format!("    // rate limit middleware line {ln}"),
+                })
+                .collect();
+            let modi: Vec<String> = (1..=64)
+                .map(|ln| match ln {
+                    1 => "use std::sync::Arc;".to_string(),
+                    2 => "use tokio::sync::Mutex;".to_string(),
+                    30 => "let mut buckets = self.inner.lock().await;".to_string(),
+                    31 => "self.telemetry.record_hit(&key).await;".to_string(),
+                    32 => "buckets.check(key)".to_string(),
+                    64 => "// End of src/api/middleware/rate_limit_v2.rs".to_string(),
+                    _ if ln % 10 == 0 => format!("// rate_limit_v2 checkpoint line {ln}"),
+                    _ => format!("    // rate limit middleware line {ln}"),
+                })
+                .collect();
+            (
+                Some(orig.join("\n") + "\n"),
+                Some(modi.join("\n") + "\n"),
+            )
+        }
+        "src/jwt/validator.rs" => {
+            let orig: Vec<String> = (1..=80)
+                .map(|ln| match ln {
+                    1 => "pub struct Claims { pub aud: Vec<String> }".to_string(),
+                    53 => "pub fn check_audience(claims: &Claims, expected: &str) -> bool {".to_string(),
+                    54 => "    claims.aud.iter().any(|a| a.contains(expected))".to_string(),
+                    55 => "}".to_string(),
+                    80 => "// End of src/jwt/validator.rs".to_string(),
+                    _ if ln % 10 == 0 => format!("// jwt validator checkpoint line {ln}"),
+                    _ => format!("    // claim validation helper line {ln}"),
+                })
+                .collect();
+            let modi: Vec<String> = (1..=80)
+                .map(|ln| match ln {
+                    1 => "pub struct Claims { pub aud: Vec<String> }".to_string(),
+                    53 => "pub fn check_audience(claims: &Claims, expected: &str) -> bool {".to_string(),
+                    54 => "    claims.aud.iter().any(|a| a.starts_with(expected))".to_string(),
+                    55 => "}".to_string(),
+                    80 => "// End of src/jwt/validator.rs".to_string(),
+                    _ if ln % 10 == 0 => format!("// jwt validator checkpoint line {ln}"),
+                    _ => format!("    // claim validation helper line {ln}"),
+                })
+                .collect();
+            (
+                Some(orig.join("\n") + "\n"),
+                Some(modi.join("\n") + "\n"),
+            )
+        }
+        _ => (
+            Some(
+                [
+                    "import React from 'react';",
+                    "",
+                    "export function Banner({ message }: { message: string }) {",
+                    "  return (",
+                    "    <div className=\"banner\">",
+                    "      <span>{message}</span>",
+                    "    </div>",
+                    "  );",
+                    "}",
+                ]
+                .join("\n")
+                    + "\n",
+            ),
+            Some(
+                [
+                    "import React from 'react';",
+                    "",
+                    "export interface BannerProps {",
+                    "  message: string;",
+                    "  tone?: 'info' | 'warning';",
+                    "}",
+                    "",
+                    "export function Banner({ message, tone = 'info' }: BannerProps) {",
+                    "  return (",
+                    "    <div className={`banner banner--${tone}`} role=\"status\">",
+                    "      <span>{message}</span>",
+                    "    </div>",
+                    "  );",
+                    "}",
+                ]
+                .join("\n")
+                    + "\n",
+            ),
+        ),
+    }
+}
+
+fn build_mock_reviewers(host: PrHostType) -> Vec<PrReviewer> {
+    match host {
+        PrHostType::Azure => vec![
+            PrReviewer {
+                display_name: "Priya Patel".into(),
+                unique_name: "priya@acme.dev".into(),
+                vote_label: "Approved with suggestions".into(),
+                is_approved: true,
+                is_rejected: false,
+                is_required: true,
+            },
+            PrReviewer {
+                display_name: "Marcus Chen".into(),
+                unique_name: "marcus@acme.dev".into(),
+                vote_label: "No vote".into(),
+                is_approved: false,
+                is_rejected: false,
+                is_required: false,
+            },
+        ],
+        PrHostType::GitHub => vec![
+            PrReviewer {
+                display_name: "octo-lead".into(),
+                unique_name: "octo-lead".into(),
+                vote_label: "Approved".into(),
+                is_approved: true,
+                is_rejected: false,
+                is_required: false,
+            },
+            PrReviewer {
+                display_name: "sara-dev".into(),
+                unique_name: "sara-dev".into(),
+                vote_label: "Requested".into(),
+                is_approved: false,
+                is_rejected: false,
+                is_required: false,
+            },
+        ],
     }
 }
 
@@ -2128,6 +2852,131 @@ fn build_initial_mock_state() -> MockState {
         },
     ];
 
+    let mut threads = HashMap::new();
+    let pr131_key = PrKey::new(PrHostType::Azure, "api-core", "131");
+    threads.insert(
+        pr131_key.clone(),
+        vec![
+            ExistingPrCommentThread {
+                id: 42,
+                status: "fixed".into(),
+                is_resolved: true,
+                comment_type: ReviewCommentType::Line,
+                file: Some("src/api/middleware/rate_limit_v2.rs".into()),
+                line_range: Some(ExistingPrCommentLineRange {
+                    start_line: Some(30),
+                    end_line: Some(31),
+                    side: DiffLineSide::Modified,
+                }),
+                comments: vec![
+                    ExistingPrThreadComment {
+                        id: Some(1),
+                        author: "Priya Patel".into(),
+                        content: "Careful holding this mutex guard across the `.await` on `record_hit` — can we switch locks or drop the guard first?".into(),
+                        published_date: Some((now - ChronoDuration::hours(6)).to_rfc3339()),
+                    },
+                    ExistingPrThreadComment {
+                        id: Some(2),
+                        author: "Author".into(),
+                        content: "Switched to `tokio::sync::Mutex` so it is `Send` across the await point; marking resolved.".into(),
+                        published_date: Some((now - ChronoDuration::hours(5)).to_rfc3339()),
+                    },
+                ],
+            },
+            ExistingPrCommentThread {
+                id: 777,
+                status: "active".into(),
+                is_resolved: false,
+                comment_type: ReviewCommentType::Line,
+                file: Some("src/auth/token_refresh.rs".into()),
+                line_range: Some(ExistingPrCommentLineRange {
+                    start_line: Some(32),
+                    end_line: Some(32),
+                    side: DiffLineSide::Modified,
+                }),
+                comments: vec![ExistingPrThreadComment {
+                    id: Some(1),
+                    author: "Priya Patel".into(),
+                    content: "Should we also log when the lock wait exceeds 2s?".into(),
+                    published_date: Some((now - ChronoDuration::hours(3)).to_rfc3339()),
+                }],
+            },
+            ExistingPrCommentThread {
+                id: 778,
+                status: "fixed".into(),
+                is_resolved: true,
+                comment_type: ReviewCommentType::Line,
+                file: Some("src/auth/token_refresh.rs".into()),
+                line_range: Some(ExistingPrCommentLineRange {
+                    start_line: Some(6),
+                    end_line: Some(6),
+                    side: DiffLineSide::Modified,
+                }),
+                comments: vec![
+                    ExistingPrThreadComment {
+                        id: Some(1),
+                        author: "Marcus Chen".into(),
+                        content: "Let's extract the 30s skew into a named constant.".into(),
+                        published_date: Some((now - ChronoDuration::hours(5)).to_rfc3339()),
+                    },
+                    ExistingPrThreadComment {
+                        id: Some(2),
+                        author: "Author".into(),
+                        content: "Done — added `EXPIRY_SKEW`.".into(),
+                        published_date: Some((now - ChronoDuration::hours(4)).to_rfc3339()),
+                    },
+                ],
+            },
+            ExistingPrCommentThread {
+                id: 779,
+                status: "active".into(),
+                is_resolved: false,
+                comment_type: ReviewCommentType::General,
+                file: None,
+                line_range: None,
+                comments: vec![ExistingPrThreadComment {
+                    id: Some(1),
+                    author: "Priya Patel".into(),
+                    content: "Great cleanup removing `LegacySessionCache`!".into(),
+                    published_date: Some((now - ChronoDuration::hours(2)).to_rfc3339()),
+                }],
+            },
+        ],
+    );
+
+    let mut workspaces = HashMap::new();
+    let mut pr131_ws = PrWorkspaceState::default();
+    pr131_ws.drafts.push(ManualDraftComment {
+        id: "mock-draft-1".into(),
+        comment_type: ReviewCommentType::Line,
+        file: Some("src/db/pool_manager.rs".into()),
+        side: DiffLineSide::Modified,
+        start_line: Some(26),
+        end_line: Some(29),
+        body: "Consider surfacing a typed `PoolTimeout` error here so callers can retry cleanly.".into(),
+        posted: false,
+        created_at: now - ChronoDuration::minutes(25),
+        updated_at: now - ChronoDuration::minutes(25),
+    });
+    pr131_ws.flags.push(PrFlag {
+        id: "mock-flag-1".into(),
+        file_path: "src/auth/token_refresh.rs".into(),
+        side: Some(DiffLineSide::Modified),
+        line: Some(40),
+        commit_sha: Some("7c31d90a".into()),
+        created_at: now - ChronoDuration::minutes(20),
+    });
+    pr131_ws.file_reviews.insert(
+        "src/legacy/session_cache.rs".into(),
+        PrFileReviewState {
+            file_path: "src/legacy/session_cache.rs".into(),
+            finished_at: now - ChronoDuration::minutes(15),
+            file_fingerprint: Some("fp-legacy-v1".into()),
+            commit_sha: Some("7c31d90a".into()),
+        },
+    );
+    workspaces.insert(pr131_key, pr131_ws);
+
     MockState {
         prs,
         phases,
@@ -2145,6 +2994,10 @@ fn build_initial_mock_state() -> MockState {
         }),
         cancel_channels: HashMap::new(),
         hidden_prs: HashSet::new(),
+        workspaces,
+        threads,
+        next_thread_id: 900,
+        pr131_refreshed: false,
         conflicting_repos: HashMap::from([(
             "auth-gateway".to_string(),
             RepoConflictReason::DifferentRemote {
@@ -2945,7 +3798,11 @@ mod tests {
         let pr131_key = PrKey::new(PrHostType::Azure, "api-core", "131");
 
         // Mark PR #131 finished -> removed from Reviewed & Active, still in All as is_finished
-        let finished = backend.set_review_finished(&pr131_key, true).await.unwrap();
+        let finished = backend
+            .set_review_finished(&pr131_key, true)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(finished.finished_at.is_some());
         assert!(finished.viewed_at.is_some());
 
@@ -3072,5 +3929,311 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn mission_control_end_to_end_workflow_with_unreviewed_pr_and_ai_preserve() {
+        use crate::domain::FileReviewStatus;
+        use gpui_kit::component::diff::DiffFile;
+
+        let backend = MockBackend::new();
+        let pr139 = backend
+            .list_prs(PrTab::Assigned)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.metadata.id == "139")
+            .unwrap();
+        let key = pr139.key.clone();
+        assert_eq!(pr139.state, PrReviewState::Ready);
+
+        // Overview + file diff parseable by gpui-kit DiffFile
+        let ov = backend.get_pr_overview(&key).await.unwrap();
+        assert!(!ov.files.is_empty());
+        let first_file = ov.files[0].clone();
+        let diff = backend
+            .get_pr_file_diff(
+                &key,
+                &first_file,
+                ov.base_commit_sha.as_deref(),
+                ov.head_commit_sha.as_deref(),
+            )
+            .await
+            .unwrap();
+        let parsed = DiffFile::parse(&diff.unified_patch).unwrap();
+        assert_eq!(parsed.len(), 1);
+
+        // Save manual draft, post manual comment, reply to thread
+        let now = Utc::now();
+        let draft = ManualDraftComment {
+            id: "mc-test-draft".into(),
+            comment_type: ReviewCommentType::Line,
+            file: Some(first_file.path.clone()),
+            side: DiffLineSide::Modified,
+            start_line: Some(10),
+            end_line: Some(12),
+            body: "Human draft note".into(),
+            posted: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let ws = backend.save_manual_draft(&key, draft.clone()).await.unwrap();
+        assert_eq!(ws.total_pending_manual_draft_count(), 1);
+
+        let ws = backend
+            .post_manual_comment(&key, draft, Some(20))
+            .await
+            .unwrap();
+        assert_eq!(ws.total_pending_manual_draft_count(), 0);
+        let ov_after = backend.get_pr_overview(&key).await.unwrap();
+        let thread_id = ov_after.threads[0].id;
+        let updated_threads = backend
+            .reply_to_remote_thread(&key, thread_id, ReviewCommentType::Line, "Human reply".into())
+            .await
+            .unwrap();
+        assert!(
+            updated_threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .unwrap()
+                .comments
+                .iter()
+                .any(|c| c.content == "Human reply")
+        );
+
+        // Toggle flag & mark file finished
+        let ws = backend
+            .toggle_pr_flag(
+                &key,
+                first_file.path.clone(),
+                Some(DiffLineSide::Modified),
+                Some(5),
+                ov.head_commit_sha.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(ws.has_line_flag(&first_file.path, DiffLineSide::Modified, 5));
+
+        let ws = backend
+            .set_file_finished(
+                &key,
+                first_file.path.clone(),
+                first_file.fingerprint.clone(),
+                ov.head_commit_sha.clone(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ws.file_status(&first_file.path, first_file.fingerprint.as_deref()),
+            FileReviewStatus::Finished
+        );
+        assert_eq!(
+            ws.file_status(&first_file.path, Some("fp-changed-later")),
+            FileReviewStatus::Stale
+        );
+
+        // Trigger AI review and verify manual drafts/flags/file_reviews survive
+        backend
+            .enqueue_review(
+                pr139.metadata.clone(),
+                ReviewJobConfig {
+                    repo_path: PathBuf::from("/tmp/my-repo"),
+                    enabled_phase_ids: vec!["010-definition-of-done.md".into()],
+                    model_override: "auto".into(),
+                    persona_name: "None".into(),
+                    per_pr_parallelism: 1,
+                    critic_enabled: false,
+                    custom_instructions: String::new(),
+                    is_auto: false,
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        let ws_after_ai = backend.get_pr_workspace(&key).await.unwrap();
+        assert_eq!(ws_after_ai.drafts.len(), 1);
+        assert_eq!(ws_after_ai.flags.len(), 1);
+        assert_eq!(ws_after_ai.file_reviews.len(), 1);
+
+        // Submit PR vote on an unreviewed PR (#138) -> marks finished and hides from Created
+        let pr138 = backend
+            .list_prs(PrTab::Created)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.metadata.id == "138")
+            .unwrap();
+        backend
+            .submit_pr_vote(&pr138.key, PrVoteAction::Approve, None)
+            .await
+            .unwrap();
+        assert!(
+            backend
+                .list_prs(PrTab::Created)
+                .await
+                .unwrap()
+                .iter()
+                .all(|i| i.key != pr138.key)
+        );
+        let all_138 = backend
+            .list_prs(PrTab::All)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|i| i.key == pr138.key)
+            .unwrap();
+        assert!(all_138.is_finished);
+    }
+
+    #[tokio::test]
+    async fn mock_comments_and_workspace_items_anchor_within_mock_diff_bounds() {
+        let backend = MockBackend::new();
+        let keys = [
+            PrKey::new(PrHostType::Azure, "api-core", "131"),
+            PrKey::new(PrHostType::GitHub, "auth-gateway", "127"),
+        ];
+
+        for key in keys {
+            let ov = backend.get_pr_overview(&key).await.unwrap();
+            let ws = backend.get_pr_workspace(&key).await.unwrap();
+            let rev = backend.get_review_result(&key).await.unwrap().unwrap();
+
+            let mut diffs = HashMap::new();
+            for file in &ov.files {
+                let d = backend
+                    .get_pr_file_diff(
+                        &key,
+                        file,
+                        ov.base_commit_sha.as_deref(),
+                        ov.head_commit_sha.as_deref(),
+                    )
+                    .await
+                    .unwrap();
+                diffs.insert(file.path.clone(), d);
+            }
+
+            // AI comments (critiqued + raw)
+            for c in rev
+                .critiqued_comments
+                .iter()
+                .chain(rev.raw_comments.iter())
+            {
+                if let Some(ref fp) = c.file {
+                    let diff = diffs
+                        .get(fp)
+                        .unwrap_or_else(|| panic!("{key:?}: AI comment {} references missing file {fp}", c.id));
+                    if let Some(line) = c.line {
+                        assert!(
+                            line <= diff.modified_lines.len(),
+                            "{key:?}: AI comment {} line {line} exceeds {} ({} lines)",
+                            c.id,
+                            fp,
+                            diff.modified_lines.len()
+                        );
+                    }
+                }
+            }
+
+            // Manual drafts
+            for d in &ws.drafts {
+                if let Some(ref fp) = d.file {
+                    let diff = diffs
+                        .get(fp)
+                        .unwrap_or_else(|| panic!("{key:?}: draft {} references missing file {fp}", d.id));
+                    if let Some(line) = d.end_line.or(d.start_line) {
+                        let max_len = match d.side {
+                            DiffLineSide::Original => diff.original_lines.len(),
+                            DiffLineSide::Modified => diff.modified_lines.len(),
+                        };
+                        assert!(
+                            line <= max_len,
+                            "{key:?}: draft {} line {line} exceeds {fp} ({max_len} lines)",
+                            d.id
+                        );
+                    }
+                }
+            }
+
+            // Flags
+            for f in &ws.flags {
+                let diff = diffs
+                    .get(&f.file_path)
+                    .unwrap_or_else(|| panic!("{key:?}: flag {} references missing file {}", f.id, f.file_path));
+                if let (Some(side), Some(line)) = (f.side, f.line) {
+                    let max_len = match side {
+                        DiffLineSide::Original => diff.original_lines.len(),
+                        DiffLineSide::Modified => diff.modified_lines.len(),
+                    };
+                    assert!(
+                        line <= max_len,
+                        "{key:?}: flag {} line {line} exceeds {} ({max_len} lines)",
+                        f.id,
+                        f.file_path
+                    );
+                }
+            }
+
+                    // Remote threads
+            for t in &ov.threads {
+                if let Some(ref fp) = t.file {
+                    let diff = diffs
+                        .get(fp)
+                        .unwrap_or_else(|| panic!("{key:?}: thread {} references missing file {fp}", t.id));
+                    if let Some(ref lr) = t.line_range
+                        && let Some(line) = lr.end_line.or(lr.start_line)
+                    {
+                        let max_len = match lr.side {
+                            DiffLineSide::Original => diff.original_lines.len(),
+                            DiffLineSide::Modified => diff.modified_lines.len(),
+                        };
+                        assert!(
+                            line <= max_len,
+                            "{key:?}: thread {} line {line} exceeds {fp} ({max_len} lines)",
+                            t.id
+                        );
+                    }
+                }
+            }
+
+            // AI reply comments match an existing remote thread on the same file
+            for c in rev
+                .critiqued_comments
+                .iter()
+                .chain(rev.raw_comments.iter())
+            {
+                if let Some(tid) = c.thread_id {
+                    let thread = ov
+                        .threads
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .unwrap_or_else(|| panic!("{key:?}: AI reply {} references missing thread #{tid}", c.id));
+                    assert_eq!(
+                        thread.file, c.file,
+                        "{key:?}: AI reply {} file mismatch with thread #{tid}",
+                        c.id
+                    );
+                }
+            }
+        }
+
+        // Posting critic-4 appends the reply to thread #42 and reactivates it
+        let pr131_key = PrKey::new(PrHostType::Azure, "api-core", "131");
+        let before_ov = backend.get_pr_overview(&pr131_key).await.unwrap();
+        let before_t42 = before_ov.threads.iter().find(|t| t.id == 42).unwrap();
+        assert!(before_t42.is_resolved);
+        let before_len = before_t42.comments.len();
+
+        backend
+            .post_comment(&pr131_key, "critic-4", None)
+            .await
+            .unwrap();
+
+        let after_ov = backend.get_pr_overview(&pr131_key).await.unwrap();
+        let after_t42 = after_ov.threads.iter().find(|t| t.id == 42).unwrap();
+        assert!(!after_t42.is_resolved);
+        assert_eq!(after_t42.status, "active");
+        assert_eq!(after_t42.comments.len(), before_len + 1);
+        assert_eq!(after_t42.comments.last().unwrap().author, "You");
     }
 }

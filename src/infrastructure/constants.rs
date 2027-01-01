@@ -18,16 +18,32 @@ pub const KEYCHAIN_AZURE_PAT: &str = "azure_pat";
 pub const KEYCHAIN_GITHUB_TOKEN: &str = "github_token";
 pub const KEYCHAIN_CONFLUENCE_TOKEN: &str = "confluence_token";
 
+use crate::domain::CommentAttribution;
+
 pub const PR_COMMENT_ATTRIBUTION_GENERATED: &str = "> Generated with Stitch Review<sup>[^](https://www.thealternator.nz/stitch-review)</sup> and GitHub Copilot<sup>[^](https://github.com/features/copilot)</sup>.";
 pub const PR_COMMENT_ATTRIBUTION_ASSISTED: &str = "> Assisted by Stitch Review<sup>[^](https://www.thealternator.nz/stitch-review)</sup> and GitHub Copilot<sup>[^](https://github.com/features/copilot)</sup>.";
 
+pub fn format_pr_comment_body(body: &str, attribution: CommentAttribution) -> String {
+    let trimmed = body.trim_end();
+    match attribution {
+        CommentAttribution::None => trimmed.to_string(),
+        CommentAttribution::Generated => {
+            format!("{trimmed}\n\n{PR_COMMENT_ATTRIBUTION_GENERATED}")
+        }
+        CommentAttribution::Assisted => {
+            format!("{trimmed}\n\n{PR_COMMENT_ATTRIBUTION_ASSISTED}")
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub fn format_pr_comment_with_attribution(body: &str, edited: bool) -> String {
     let attribution = if edited {
-        PR_COMMENT_ATTRIBUTION_ASSISTED
+        CommentAttribution::Assisted
     } else {
-        PR_COMMENT_ATTRIBUTION_GENERATED
+        CommentAttribution::Generated
     };
-    format!("{}\n\n{}", body.trim_end(), attribution)
+    format_pr_comment_body(body, attribution)
 }
 
 #[cfg(test)]
@@ -35,15 +51,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn attribution_footer_formats_generated_and_assisted() {
-        let generated = format_pr_comment_with_attribution("Please handle null.\n", false);
+    fn attribution_footer_formats_none_generated_and_assisted() {
+        let manual = format_pr_comment_body("Human comment.\n", CommentAttribution::None);
+        assert_eq!(manual, "Human comment.");
+        assert!(!manual.contains("Stitch Review"));
+        assert!(!manual.contains("GitHub Copilot"));
+
+        let generated = format_pr_comment_body("Please handle null.\n", CommentAttribution::Generated);
         assert!(generated.starts_with("Please handle null.\n\n> Generated with Stitch Review"));
         assert!(generated.contains("https://www.thealternator.nz/stitch-review"));
         assert!(generated.contains("GitHub Copilot"));
 
-        let assisted = format_pr_comment_with_attribution("Updated comment", true);
+        let assisted = format_pr_comment_body("Updated comment", CommentAttribution::Assisted);
         assert!(assisted.starts_with("Updated comment\n\n> Assisted by Stitch Review"));
         assert!(assisted.contains("https://www.thealternator.nz/stitch-review"));
         assert!(assisted.contains("GitHub Copilot"));
+
+        assert_eq!(
+            format_pr_comment_with_attribution("Same text", false),
+            format_pr_comment_body("Same text", CommentAttribution::Generated)
+        );
+        assert_eq!(
+            format_pr_comment_with_attribution("Same text", true),
+            format_pr_comment_body("Same text", CommentAttribution::Assisted)
+        );
     }
 }

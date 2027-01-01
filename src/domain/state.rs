@@ -1,10 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::comment::ReviewComment;
+use super::comment::{
+    DiffLineSide, ManualDraftComment, PrFileReviewState, PrFlag, ReviewComment,
+};
 use super::copilot::CopilotUsage;
 use super::phase::{PhaseProgress, PhaseRunStatus};
 use super::pr::{PrDiffFile, PrKey, PrMetadata, PrTab};
@@ -83,6 +85,93 @@ pub struct PrListItem {
     pub is_finished: bool,
     #[serde(default)]
     pub is_hidden: bool,
+    #[serde(default)]
+    pub manual_draft_count: usize,
+    #[serde(default)]
+    pub flag_count: usize,
+    #[serde(default)]
+    pub finished_file_count: usize,
+    #[serde(default)]
+    pub total_file_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileReviewStatus {
+    Unfinished,
+    Finished,
+    Stale,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrWorkspaceState {
+    #[serde(default)]
+    pub drafts: Vec<ManualDraftComment>,
+    #[serde(default)]
+    pub flags: Vec<PrFlag>,
+    #[serde(default)]
+    pub file_reviews: HashMap<String, PrFileReviewState>,
+    #[serde(default)]
+    pub manual_finished_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub finished_commit_sha: Option<String>,
+}
+
+impl PrWorkspaceState {
+    pub fn pending_manual_draft_count_for_file(&self, file_path: &str) -> usize {
+        self.drafts
+            .iter()
+            .filter(|d| !d.posted && d.file.as_deref() == Some(file_path))
+            .count()
+    }
+
+    pub fn pending_general_draft_count(&self) -> usize {
+        self.drafts
+            .iter()
+            .filter(|d| !d.posted && d.file.is_none())
+            .count()
+    }
+
+    pub fn total_pending_manual_draft_count(&self) -> usize {
+        self.drafts.iter().filter(|d| !d.posted).count()
+    }
+
+    pub fn flag_count_for_file(&self, file_path: &str) -> usize {
+        self.flags
+            .iter()
+            .filter(|f| f.file_path == file_path)
+            .count()
+    }
+
+    pub fn has_file_flag(&self, file_path: &str) -> bool {
+        self.flags
+            .iter()
+            .any(|f| f.file_path == file_path && f.line.is_none())
+    }
+
+    pub fn has_line_flag(&self, file_path: &str, side: DiffLineSide, line: usize) -> bool {
+        self.flags
+            .iter()
+            .any(|f| f.file_path == file_path && f.side == Some(side) && f.line == Some(line))
+    }
+
+    pub fn file_status(
+        &self,
+        file_path: &str,
+        current_fingerprint: Option<&str>,
+    ) -> FileReviewStatus {
+        let Some(state) = self.file_reviews.get(file_path) else {
+            return FileReviewStatus::Unfinished;
+        };
+        if let (Some(saved), Some(current)) = (
+            state.file_fingerprint.as_deref().filter(|s| !s.is_empty()),
+            current_fingerprint.filter(|s| !s.is_empty()),
+        ) && saved != current
+        {
+            return FileReviewStatus::Stale;
+        }
+        FileReviewStatus::Finished
+    }
 }
 
 /// Returns `true` when the remote PR's latest commit no longer matches `reviewed_commit_sha`.
@@ -122,9 +211,10 @@ pub fn can_hide_pr(state: PrReviewState) -> bool {
 
 /// Returns `true` when a PR with `state`, `is_stale`, and `is_finished` should be shown in `tab`.
 ///
-/// Non-stale completed reviews are hidden from `Assigned` and `Created` so those tabs stay
-/// focused on actionable PRs; non-stale finished reviews are hidden from `Reviewed` (Completed).
-/// If a completed review becomes stale, staleness takes precedence and it reappears.
+/// Non-stale completed reviews (and manually-finished unreviewed PRs) are hidden from `Assigned`
+/// and `Created` so those tabs stay focused on actionable PRs; non-stale finished reviews are
+/// hidden from `Reviewed` (Completed). If a completed/finished PR becomes stale, staleness takes
+/// precedence and it reappears.
 pub fn is_visible_in_tab(
     tab: PrTab,
     state: PrReviewState,
@@ -132,7 +222,7 @@ pub fn is_visible_in_tab(
     is_finished: bool,
 ) -> bool {
     match tab {
-        PrTab::Assigned | PrTab::Created => state != PrReviewState::Reviewed || is_stale,
+        PrTab::Assigned | PrTab::Created => (!is_finished && state != PrReviewState::Reviewed) || is_stale,
         PrTab::Reviewed => state != PrReviewState::Reviewed || is_stale || !is_finished,
         PrTab::Active | PrTab::All => true,
     }
@@ -238,7 +328,7 @@ mod tests {
                     for is_finished in [false, true] {
                         let expected = match tab {
                             PrTab::Assigned | PrTab::Created => {
-                                state != PrReviewState::Reviewed || is_stale
+                                (!is_finished && state != PrReviewState::Reviewed) || is_stale
                             }
                             PrTab::Reviewed => {
                                 state != PrReviewState::Reviewed || is_stale || !is_finished

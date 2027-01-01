@@ -22,6 +22,7 @@ use crate::ui::theme::{
     color_green_surface, color_red, color_red_surface, target_line_bg, target_line_border,
 };
 
+#[derive(Clone)]
 #[allow(clippy::type_complexity)]
 pub struct CommentCardCallbacks {
     pub on_dismiss: Rc<dyn Fn(String, &mut Window, &mut App)>,
@@ -443,6 +444,7 @@ pub fn render_rejected_comments_section(
 }
 
 #[allow(clippy::type_complexity)]
+#[allow(dead_code)]
 pub fn render_changed_files_panel(
     files: &[PrDiffFile],
     expanded: bool,

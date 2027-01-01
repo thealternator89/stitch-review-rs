@@ -36,7 +36,6 @@ use crate::infrastructure::runtime::spawn_tokio;
 use crate::infrastructure::updater::UpdateStatus;
 use crate::ui::components::dialogs::{
     open_auto_clone_dialog, open_dirty_repo_dialog, open_repo_name_conflict_dialog,
-    open_stale_review_dialog,
 };
 use crate::ui::components::model_dropdown::build_model_select_state;
 use crate::ui::components::titlebar_button_slot;
@@ -1182,7 +1181,6 @@ impl Render for ToolboxPopupView {
         let e_cfg = entity.clone();
         let e_cancel = entity.clone();
         let e_prog = entity.clone();
-        let e_open_rereview = entity.clone();
         let e_err = entity.clone();
         let e_hide = entity.clone();
         let row_callbacks = PrRowCallbacks {
@@ -1212,28 +1210,8 @@ impl Render for ToolboxPopupView {
             on_view_progress: Rc::new(move |key, window, cx| {
                 e_prog.update(cx, |this, cx| this.open_progress_for_pr(key, window, cx));
             }),
-            on_open_results: Rc::new(move |item, window, cx| {
-                if item.is_stale && !WindowManager::has_review_window(&item.key, cx) {
-                    let key_open = item.key.clone();
-                    let pr_rereview = item.metadata.clone();
-                    let ent_rereview = e_open_rereview.clone();
-                    open_stale_review_dialog(
-                        item.metadata,
-                        item.reviewed_commit_sha,
-                        Rc::new(move |_, cx| {
-                            WindowManager::open_review_window(key_open.clone(), cx);
-                        }),
-                        Rc::new(move |window, cx| {
-                            ent_rereview.update(cx, |this, cx| {
-                                this.handle_quick_review(pr_rereview.clone(), window, cx);
-                            });
-                        }),
-                        window,
-                        cx,
-                    );
-                } else {
-                    WindowManager::open_review_window(item.key, cx);
-                }
+            on_open_results: Rc::new(move |item, _window, cx| {
+                WindowManager::open_review_window(item.key, cx);
             }),
             on_dismiss_error: Rc::new(move |key, window, cx| {
                 e_err.update(cx, |this, cx| {
@@ -1903,6 +1881,10 @@ mod tests {
             is_stale: false,
             is_finished: false,
             is_hidden,
+            manual_draft_count: 0,
+            flag_count: 0,
+            finished_file_count: 0,
+            total_file_count: 0,
         };
 
         let a = make_item("1", false);

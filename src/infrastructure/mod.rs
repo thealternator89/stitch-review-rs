@@ -1,6 +1,7 @@
 pub mod constants;
 pub mod copilot;
 pub mod database;
+pub mod diff;
 pub mod git;
 pub mod github_oauth;
 pub mod notifications;

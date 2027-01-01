@@ -9,7 +9,8 @@ use async_trait::async_trait;
 
 use crate::domain::{
     AppSettings, DocPageData, ExistingPrCommentThread, ParsedPrUrl, ParsedRemoteUrl,
-    PostPrCommentRequest, PrHostType, PrMetadata, PrSearchType, TicketData,
+    PostPrCommentRequest, PrChangedFile, PrHostType, PrMetadata, PrReviewer, PrSearchType,
+    PrVoteAction, TicketData,
 };
 
 use self::azure_devops::AzureDevOpsClient;
@@ -85,6 +86,35 @@ pub trait CodeReviewProvider: Send + Sync {
         _remote_url: Option<&str>,
     ) -> anyhow::Result<Option<String>> {
         Ok(None)
+    }
+
+    /// Returns `(base_commit_sha, head_commit_sha, changed_files)` for a PR.
+    async fn get_pr_changed_files(
+        &self,
+        _pr_url_or_id: &str,
+        _remote_url: Option<&str>,
+    ) -> anyhow::Result<(Option<String>, Option<String>, Vec<PrChangedFile>)> {
+        Ok((None, None, Vec::new()))
+    }
+
+    /// Returns reviewer vote status entries for a PR.
+    async fn get_pr_reviewers(
+        &self,
+        _pr_url_or_id: &str,
+        _remote_url: Option<&str>,
+    ) -> anyhow::Result<Vec<PrReviewer>> {
+        Ok(Vec::new())
+    }
+
+    /// Submits a review vote/decision on a PR.
+    async fn submit_pr_vote(
+        &self,
+        _pr_url_or_id: &str,
+        _action: PrVoteAction,
+        _summary: Option<&str>,
+        _remote_url: Option<&str>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("Submitting PR votes is not supported by this provider.")
     }
 }
 

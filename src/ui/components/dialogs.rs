@@ -1082,6 +1082,7 @@ pub fn open_dirty_repo_dialog(raw_error: String, window: &mut Window, cx: &mut A
 
 /// Opens a confirmation dialog discouraging opening stale review results.
 #[allow(clippy::type_complexity)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn open_stale_review_dialog(
     pr: PrMetadata,
     reviewed_commit_sha: Option<String>,
