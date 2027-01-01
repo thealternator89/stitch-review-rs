@@ -21,16 +21,19 @@ use gpui_kit::{
 
 use crate::backend::ReviewBackend;
 use crate::domain::{
-    AppSettings, CopilotModelInfo, PrMetadata, ReviewJobConfig, ReviewPhase, default_parallelism,
-    is_phase_model_missing, lookup_remembered_author_persona, pr_author_key,
+    AppSettings, CopilotModelInfo, PrMetadata, PrWorkspaceState, ReviewJobConfig, ReviewPhase,
+    default_parallelism, is_phase_model_missing, lookup_remembered_author_persona, pr_author_key,
     resolve_effective_parallelism, system_cpu_count,
 };
 use crate::infrastructure::runtime::spawn_tokio;
 use crate::ui::components::model_dropdown::{ModelOption, build_model_select_state};
 use crate::ui::components::phase_checklist::{PhaseChecklistCallbacks, render_phase_checklist};
 use crate::ui::popup::configure_subview::PersonaOption;
+use crate::ui::review_window::overview::resolve_phase_label;
 use crate::ui::settings_window::SettingsTab;
-use crate::ui::theme::{color_amber, color_amber_surface, color_red};
+use crate::ui::theme::{
+    color_amber, color_amber_surface, color_purple, color_purple_surface, color_red,
+};
 use crate::ui::window_manager::WindowManager;
 
 pub struct ConfigureAiModalView {
@@ -39,6 +42,7 @@ pub struct ConfigureAiModalView {
     backend: Arc<dyn ReviewBackend>,
     phases: Vec<ReviewPhase>,
     models: Vec<CopilotModelInfo>,
+    workspace: PrWorkspaceState,
     worktree_base_dir_configured: bool,
     repo_input: Entity<InputState>,
     enabled_phase_ids: HashSet<String>,
@@ -62,6 +66,7 @@ impl ConfigureAiModalView {
         settings: AppSettings,
         phases: Vec<ReviewPhase>,
         models: Vec<CopilotModelInfo>,
+        workspace: PrWorkspaceState,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -152,6 +157,7 @@ impl ConfigureAiModalView {
             backend,
             phases,
             models,
+            workspace,
             worktree_base_dir_configured: settings.git_worktree_base_dir.is_some(),
             repo_input,
             enabled_phase_ids,
@@ -280,6 +286,35 @@ impl Render for ConfigureAiModalView {
             }),
         };
 
+        let flag_count = self.workspace.flags.len();
+        let agent_note_count = self.workspace.total_agent_context_count();
+        let has_agent_inputs = flag_count > 0 || agent_note_count > 0;
+        let unchecked_target_phases: Vec<String> = {
+            let mut seen = HashSet::new();
+            let mut names = Vec::new();
+            for target_opt in self
+                .workspace
+                .flags
+                .iter()
+                .map(|f| f.target_phase_id.as_deref())
+                .chain(
+                    self.workspace
+                        .drafts
+                        .iter()
+                        .filter(|d| d.is_agent_context())
+                        .map(|d| d.target_phase_id.as_deref()),
+                )
+            {
+                if let Some(pid) = target_opt.map(str::trim).filter(|s| !s.is_empty())
+                    && !self.enabled_phase_ids.contains(pid)
+                    && seen.insert(pid.to_ascii_lowercase())
+                {
+                    names.push(resolve_phase_label(&self.phases, Some(pid)));
+                }
+            }
+            names
+        };
+
         v_flex()
             .w_full()
             .max_h(px(560.))
@@ -294,6 +329,68 @@ impl Render for ConfigureAiModalView {
                             .w_full()
                             .gap_3()
                             .pr_2()
+                            .when(has_agent_inputs, |el| {
+                                let mut parts = Vec::new();
+                                if flag_count > 0 {
+                                    parts.push(format!(
+                                        "{flag_count} flag{}",
+                                        if flag_count == 1 { "" } else { "s" }
+                                    ));
+                                }
+                                if agent_note_count > 0 {
+                                    parts.push(format!(
+                                        "{agent_note_count} agent context note{}",
+                                        if agent_note_count == 1 { "" } else { "s" }
+                                    ));
+                                }
+                                let summary = format!(
+                                    "{} will be passed to matching phases and cleared when the review completes.",
+                                    parts.join(" · ")
+                                );
+                                el.child(
+                                    v_flex()
+                                        .w_full()
+                                        .p_2p5()
+                                        .gap_1p5()
+                                        .rounded(theme.radius)
+                                        .bg(color_purple_surface())
+                                        .border_1()
+                                        .border_color(color_purple())
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(color_purple())
+                                                .child(Icon::new(LucideIcon::Sparkles).xsmall())
+                                                .child("Agent Review Input"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .child(summary),
+                                        )
+                                        .when(!unchecked_target_phases.is_empty(), |box_el| {
+                                            box_el.child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .text_xs()
+                                                    .text_color(color_amber())
+                                                    .child(
+                                                        Icon::new(LucideIcon::TriangleAlert)
+                                                            .xsmall(),
+                                                    )
+                                                    .child(format!(
+                                                        "Targeted phase(s) currently unchecked: {}",
+                                                        unchecked_target_phases.join(", ")
+                                                    )),
+                                            )
+                                        }),
+                                )
+                            })
                             .when(!self.worktree_base_dir_configured, |el| {
                                 el.child(
                                     h_flex()
@@ -479,6 +576,7 @@ pub fn open_configure_ai_modal(
     settings: AppSettings,
     phases: Vec<ReviewPhase>,
     models: Vec<CopilotModelInfo>,
+    workspace: PrWorkspaceState,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -496,6 +594,7 @@ pub fn open_configure_ai_modal(
             settings,
             phases,
             models,
+            workspace,
             window,
             cx,
         )

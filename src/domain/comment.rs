@@ -211,6 +211,14 @@ pub struct PostPrCommentRequest {
     pub thread_id: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManualCommentKind {
+    #[default]
+    PrComment,
+    AgentContext,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManualDraftComment {
@@ -224,8 +232,18 @@ pub struct ManualDraftComment {
     pub body: String,
     #[serde(default)]
     pub posted: bool,
+    #[serde(default)]
+    pub kind: ManualCommentKind,
+    #[serde(default)]
+    pub target_phase_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl ManualDraftComment {
+    pub fn is_agent_context(&self) -> bool {
+        self.kind == ManualCommentKind::AgentContext
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +254,8 @@ pub struct PrFlag {
     pub side: Option<DiffLineSide>,
     pub line: Option<usize>,
     pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub target_phase_id: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -354,5 +374,44 @@ mod tests {
         assert!(build_code_context_from_lines(&lines, 0, 2).is_none());
         assert!(build_code_context_from_lines(&lines, 61, 2).is_none());
         assert!(build_code_context_from_lines(&[], 1, 2).is_none());
+    }
+
+    #[test]
+    fn manual_draft_and_flag_serde_defaults_for_legacy_json() {
+        let draft_json = r#"{
+            "id": "d1",
+            "commentType": "line",
+            "file": "src/main.rs",
+            "side": "modified",
+            "startLine": 10,
+            "endLine": 12,
+            "body": "Legacy draft",
+            "posted": false,
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z"
+        }"#;
+        let draft: ManualDraftComment = serde_json::from_str(draft_json).unwrap();
+        assert_eq!(draft.kind, ManualCommentKind::PrComment);
+        assert_eq!(draft.target_phase_id, None);
+        assert!(!draft.is_agent_context());
+
+        let mut agent_draft = draft.clone();
+        agent_draft.kind = ManualCommentKind::AgentContext;
+        agent_draft.target_phase_id = Some("020-security.md".to_string());
+        assert!(agent_draft.is_agent_context());
+        let encoded = serde_json::to_string(&agent_draft).unwrap();
+        assert!(encoded.contains("\"kind\":\"agent_context\""));
+        assert!(encoded.contains("\"targetPhaseId\":\"020-security.md\""));
+
+        let flag_json = r#"{
+            "id": "f1",
+            "filePath": "src/lib.rs",
+            "side": "modified",
+            "line": 7,
+            "commitSha": "abc123",
+            "createdAt": "2026-01-01T00:00:00Z"
+        }"#;
+        let flag: PrFlag = serde_json::from_str(flag_json).unwrap();
+        assert_eq!(flag.target_phase_id, None);
     }
 }

@@ -88,6 +88,8 @@ pub struct PrListItem {
     #[serde(default)]
     pub manual_draft_count: usize,
     #[serde(default)]
+    pub agent_context_count: usize,
+    #[serde(default)]
     pub flag_count: usize,
     #[serde(default)]
     pub finished_file_count: usize,
@@ -121,19 +123,40 @@ impl PrWorkspaceState {
     pub fn pending_manual_draft_count_for_file(&self, file_path: &str) -> usize {
         self.drafts
             .iter()
-            .filter(|d| !d.posted && d.file.as_deref() == Some(file_path))
+            .filter(|d| !d.is_agent_context() && !d.posted && d.file.as_deref() == Some(file_path))
             .count()
     }
 
     pub fn pending_general_draft_count(&self) -> usize {
         self.drafts
             .iter()
-            .filter(|d| !d.posted && d.file.is_none())
+            .filter(|d| !d.is_agent_context() && !d.posted && d.file.is_none())
             .count()
     }
 
     pub fn total_pending_manual_draft_count(&self) -> usize {
-        self.drafts.iter().filter(|d| !d.posted).count()
+        self.drafts
+            .iter()
+            .filter(|d| !d.is_agent_context() && !d.posted)
+            .count()
+    }
+
+    pub fn agent_context_count_for_file(&self, file_path: &str) -> usize {
+        self.drafts
+            .iter()
+            .filter(|d| d.is_agent_context() && d.file.as_deref() == Some(file_path))
+            .count()
+    }
+
+    pub fn general_agent_context_count(&self) -> usize {
+        self.drafts
+            .iter()
+            .filter(|d| d.is_agent_context() && d.file.is_none())
+            .count()
+    }
+
+    pub fn total_agent_context_count(&self) -> usize {
+        self.drafts.iter().filter(|d| d.is_agent_context()).count()
     }
 
     pub fn flag_count_for_file(&self, file_path: &str) -> usize {
@@ -143,16 +166,24 @@ impl PrWorkspaceState {
             .count()
     }
 
-    pub fn has_file_flag(&self, file_path: &str) -> bool {
+    pub fn file_flag(&self, file_path: &str) -> Option<&PrFlag> {
         self.flags
             .iter()
-            .any(|f| f.file_path == file_path && f.line.is_none())
+            .find(|f| f.file_path == file_path && f.line.is_none())
+    }
+
+    pub fn line_flag(&self, file_path: &str, side: DiffLineSide, line: usize) -> Option<&PrFlag> {
+        self.flags
+            .iter()
+            .find(|f| f.file_path == file_path && f.side == Some(side) && f.line == Some(line))
+    }
+
+    pub fn has_file_flag(&self, file_path: &str) -> bool {
+        self.file_flag(file_path).is_some()
     }
 
     pub fn has_line_flag(&self, file_path: &str, side: DiffLineSide, line: usize) -> bool {
-        self.flags
-            .iter()
-            .any(|f| f.file_path == file_path && f.side == Some(side) && f.line == Some(line))
+        self.line_flag(file_path, side, line).is_some()
     }
 
     pub fn file_status(
@@ -352,5 +383,124 @@ mod tests {
         assert!(can_hide_pr(PrReviewState::Reviewed));
         assert!(!can_hide_pr(PrReviewState::Pending));
         assert!(!can_hide_pr(PrReviewState::Reviewing));
+    }
+
+    #[test]
+    fn workspace_state_separates_pr_drafts_from_agent_context_counts() {
+        use crate::domain::{ManualCommentKind, ReviewCommentType};
+        let now = Utc::now();
+        let ws = PrWorkspaceState {
+            drafts: vec![
+                ManualDraftComment {
+                    id: "d1".into(),
+                    comment_type: ReviewCommentType::Line,
+                    file: Some("src/a.rs".into()),
+                    side: DiffLineSide::Modified,
+                    start_line: Some(1),
+                    end_line: Some(1),
+                    body: "Postable line draft".into(),
+                    posted: false,
+                    kind: ManualCommentKind::PrComment,
+                    target_phase_id: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+                ManualDraftComment {
+                    id: "d2".into(),
+                    comment_type: ReviewCommentType::Line,
+                    file: Some("src/a.rs".into()),
+                    side: DiffLineSide::Modified,
+                    start_line: Some(2),
+                    end_line: Some(2),
+                    body: "Already posted".into(),
+                    posted: true,
+                    kind: ManualCommentKind::PrComment,
+                    target_phase_id: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+                ManualDraftComment {
+                    id: "a1".into(),
+                    comment_type: ReviewCommentType::Line,
+                    file: Some("src/a.rs".into()),
+                    side: DiffLineSide::Modified,
+                    start_line: Some(3),
+                    end_line: Some(3),
+                    body: "Agent note on file".into(),
+                    posted: false,
+                    kind: ManualCommentKind::AgentContext,
+                    target_phase_id: Some("020-security.md".into()),
+                    created_at: now,
+                    updated_at: now,
+                },
+                ManualDraftComment {
+                    id: "a2".into(),
+                    comment_type: ReviewCommentType::General,
+                    file: None,
+                    side: DiffLineSide::Modified,
+                    start_line: None,
+                    end_line: None,
+                    body: "General agent note".into(),
+                    posted: false,
+                    kind: ManualCommentKind::AgentContext,
+                    target_phase_id: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+                ManualDraftComment {
+                    id: "g1".into(),
+                    comment_type: ReviewCommentType::General,
+                    file: None,
+                    side: DiffLineSide::Modified,
+                    start_line: None,
+                    end_line: None,
+                    body: "General postable draft".into(),
+                    posted: false,
+                    kind: ManualCommentKind::PrComment,
+                    target_phase_id: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+            ],
+            flags: vec![
+                PrFlag {
+                    id: "f1".into(),
+                    file_path: "src/a.rs".into(),
+                    side: None,
+                    line: None,
+                    commit_sha: None,
+                    target_phase_id: None,
+                    created_at: now,
+                },
+                PrFlag {
+                    id: "f2".into(),
+                    file_path: "src/a.rs".into(),
+                    side: Some(DiffLineSide::Modified),
+                    line: Some(5),
+                    commit_sha: None,
+                    target_phase_id: Some("020-security.md".into()),
+                    created_at: now,
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(ws.pending_manual_draft_count_for_file("src/a.rs"), 1);
+        assert_eq!(ws.pending_general_draft_count(), 1);
+        assert_eq!(ws.total_pending_manual_draft_count(), 2);
+
+        assert_eq!(ws.agent_context_count_for_file("src/a.rs"), 1);
+        assert_eq!(ws.general_agent_context_count(), 1);
+        assert_eq!(ws.total_agent_context_count(), 2);
+
+        assert_eq!(ws.file_flag("src/a.rs").map(|f| f.id.as_str()), Some("f1"));
+        assert_eq!(
+            ws.line_flag("src/a.rs", DiffLineSide::Modified, 5)
+                .and_then(|f| f.target_phase_id.as_deref()),
+            Some("020-security.md")
+        );
+        assert!(ws.has_file_flag("src/a.rs"));
+        assert!(ws.has_line_flag("src/a.rs", DiffLineSide::Modified, 5));
+        assert!(!ws.has_line_flag("src/a.rs", DiffLineSide::Original, 5));
     }
 }

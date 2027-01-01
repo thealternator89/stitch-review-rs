@@ -304,6 +304,7 @@ impl SchedulerInner {
 
         if let Some((pr, active_comment_count, final_snap)) = completed_info {
             self.emit(BackendEvent::ReviewProgressUpdated(final_snap));
+            self.emit(BackendEvent::PrWorkspaceUpdated(pr_key.clone()));
             self.emit(BackendEvent::ReviewCompleted(pr_key));
             self.emit(BackendEvent::PrListChanged);
             self.notifications

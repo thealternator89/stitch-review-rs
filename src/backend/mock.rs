@@ -12,7 +12,8 @@ use crate::domain::{
     AppSettings, CodeContextLine, CommentLocationOverride, CommentPostEdit, CopilotAuthInfo,
     CopilotAuthSource, CopilotAuthStatus, CopilotModelInfo, CopilotUsage, DiffLineSide,
     ExistingPrCommentLineRange, ExistingPrCommentThread, ExistingPrThreadComment, GitCloneProtocol,
-    GitHubLoginState, ManualDraftComment, PersistedPrReview, PhaseMode, PhaseProgress,
+    GitHubLoginState, ManualCommentKind, ManualDraftComment, PersistedPrReview, PhaseMode,
+    PhaseProgress,
     PhaseRunStatus, PhaseUsage, PrChangedFile, PrDiffFile, PrDiffStatus, PrErrorInfo,
     PrFileDiffContent, PrFileReviewState, PrFlag, PrHostType, PrKey, PrListItem, PrMetadata,
     PrOverviewData, PrReviewer, PrReviewerSettingsConfig, PrTab, PrVoteAction, PrWorkspaceState,
@@ -572,8 +573,17 @@ impl ReviewBackend for MockBackend {
     async fn save_manual_draft(
         &self,
         pr_key: &PrKey,
-        draft: ManualDraftComment,
+        mut draft: ManualDraftComment,
     ) -> anyhow::Result<PrWorkspaceState> {
+        if draft.is_agent_context() {
+            draft.posted = false;
+        }
+        draft.target_phase_id = draft
+            .target_phase_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let ws = {
             let mut guard = self.state.write().await;
             let entry = guard.workspaces.entry(pr_key.clone()).or_default();
@@ -611,6 +621,9 @@ impl ReviewBackend for MockBackend {
         mut comment: ManualDraftComment,
         _line_length: Option<usize>,
     ) -> anyhow::Result<PrWorkspaceState> {
+        if comment.is_agent_context() {
+            anyhow::bail!("Agent context comments are local-only and cannot be posted to the PR.");
+        }
         tokio::time::sleep(Duration::from_millis(200)).await;
         let trimmed = comment.body.trim().to_string();
         if trimmed.is_empty() {
@@ -704,7 +717,13 @@ impl ReviewBackend for MockBackend {
         side: Option<DiffLineSide>,
         line: Option<usize>,
         commit_sha: Option<String>,
+        target_phase_id: Option<String>,
     ) -> anyhow::Result<PrWorkspaceState> {
+        let norm_phase = target_phase_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let ws = {
             let mut guard = self.state.write().await;
             let entry = guard.workspaces.entry(pr_key.clone()).or_default();
@@ -725,8 +744,33 @@ impl ReviewBackend for MockBackend {
                     side,
                     line,
                     commit_sha,
+                    target_phase_id: norm_phase,
                     created_at: now,
                 });
+            }
+            entry.clone()
+        };
+        self.emit(BackendEvent::PrWorkspaceUpdated(pr_key.clone()));
+        self.emit(BackendEvent::PrListChanged);
+        Ok(ws)
+    }
+
+    async fn set_pr_flag_phase(
+        &self,
+        pr_key: &PrKey,
+        flag_id: &str,
+        target_phase_id: Option<String>,
+    ) -> anyhow::Result<PrWorkspaceState> {
+        let norm_phase = target_phase_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let ws = {
+            let mut guard = self.state.write().await;
+            let entry = guard.workspaces.entry(pr_key.clone()).or_default();
+            if let Some(flag) = entry.flags.iter_mut().find(|f| f.id == flag_id) {
+                flag.target_phase_id = norm_phase;
             }
             entry.clone()
         };
@@ -1538,9 +1582,21 @@ async fn run_mock_pipeline(
     cancel_rx: watch::Receiver<bool>,
     start_phase_idx: usize,
 ) {
-    // Transition Pending -> Reviewing
-    {
+    // Transition Pending -> Reviewing & snapshot captured flags/agent context IDs
+    let (captured_flag_ids, captured_context_ids) = {
         let mut guard = state_arc.write().await;
+        let (f_ids, c_ids) = if let Some(ws) = guard.workspaces.get(&key) {
+            (
+                ws.flags.iter().map(|f| f.id.clone()).collect::<HashSet<_>>(),
+                ws.drafts
+                    .iter()
+                    .filter(|d| d.is_agent_context())
+                    .map(|d| d.id.clone())
+                    .collect::<HashSet<_>>(),
+            )
+        } else {
+            (HashSet::new(), HashSet::new())
+        };
         guard.active_sessions = guard.active_sessions.saturating_add(1);
         if let Some(rec) = guard
             .prs
@@ -1557,7 +1613,8 @@ async fn run_mock_pipeline(
         let ws = compute_worker_status(&guard);
         let _ = tx.send(BackendEvent::PrListChanged);
         let _ = tx.send(BackendEvent::WorkerPoolChanged(ws));
-    }
+        (f_ids, c_ids)
+    };
 
     // Optional simulated error when user enters "dirty" or "fail" in custom instructions
     let lower_instr = config.custom_instructions.to_ascii_lowercase();
@@ -1795,6 +1852,13 @@ async fn run_mock_pipeline(
             if let Some(ws) = guard.workspaces.get_mut(&key) {
                 ws.manual_finished_at = None;
                 ws.finished_commit_sha = None;
+                if !captured_flag_ids.is_empty() {
+                    ws.flags.retain(|f| !captured_flag_ids.contains(&f.id));
+                }
+                if !captured_context_ids.is_empty() {
+                    ws.drafts
+                        .retain(|d| !d.is_agent_context() || !captured_context_ids.contains(&d.id));
+                }
             }
         }
         (snap_out, compute_worker_status(&guard))
@@ -1803,6 +1867,7 @@ async fn run_mock_pipeline(
     if let Some(snap) = completed_snap {
         let _ = tx.send(BackendEvent::ReviewProgressUpdated(snap));
     }
+    let _ = tx.send(BackendEvent::PrWorkspaceUpdated(key.clone()));
     let _ = tx.send(BackendEvent::ReviewCompleted(key.clone()));
     let _ = tx.send(BackendEvent::ReviewResultUpdated(key));
     let _ = tx.send(BackendEvent::PrListChanged);
@@ -2064,6 +2129,7 @@ fn to_pr_list_item(
         is_finished,
         is_hidden,
         manual_draft_count: ws.map(|w| w.total_pending_manual_draft_count()).unwrap_or(0),
+        agent_context_count: ws.map(|w| w.total_agent_context_count()).unwrap_or(0),
         flag_count: ws.map(|w| w.flags.len()).unwrap_or(0),
         finished_file_count: ws.map(|w| w.file_reviews.len()).unwrap_or(0),
         total_file_count: if rec.metadata.id == "127" { 1 } else { 5 },
@@ -2955,8 +3021,38 @@ fn build_initial_mock_state() -> MockState {
         end_line: Some(29),
         body: "Consider surfacing a typed `PoolTimeout` error here so callers can retry cleanly.".into(),
         posted: false,
+        kind: ManualCommentKind::PrComment,
+        target_phase_id: None,
         created_at: now - ChronoDuration::minutes(25),
         updated_at: now - ChronoDuration::minutes(25),
+    });
+    pr131_ws.drafts.push(ManualDraftComment {
+        id: "mock-agent-ctx-1".into(),
+        comment_type: ReviewCommentType::Line,
+        file: Some("src/auth/token_refresh.rs".into()),
+        side: DiffLineSide::Modified,
+        start_line: Some(42),
+        end_line: Some(45),
+        body: "Please check whether concurrent token refreshes can race and invalidate the rotated refresh token.".into(),
+        posted: false,
+        kind: ManualCommentKind::AgentContext,
+        target_phase_id: Some("020-security-audit.md".into()),
+        created_at: now - ChronoDuration::minutes(22),
+        updated_at: now - ChronoDuration::minutes(22),
+    });
+    pr131_ws.drafts.push(ManualDraftComment {
+        id: "mock-agent-ctx-gen".into(),
+        comment_type: ReviewCommentType::General,
+        file: None,
+        side: DiffLineSide::Modified,
+        start_line: None,
+        end_line: None,
+        body: "Pay special attention to cancellation safety and connection cleanup paths across the whole PR.".into(),
+        posted: false,
+        kind: ManualCommentKind::AgentContext,
+        target_phase_id: None,
+        created_at: now - ChronoDuration::minutes(21),
+        updated_at: now - ChronoDuration::minutes(21),
     });
     pr131_ws.flags.push(PrFlag {
         id: "mock-flag-1".into(),
@@ -2964,6 +3060,7 @@ fn build_initial_mock_state() -> MockState {
         side: Some(DiffLineSide::Modified),
         line: Some(40),
         commit_sha: Some("7c31d90a".into()),
+        target_phase_id: Some("020-security-audit.md".into()),
         created_at: now - ChronoDuration::minutes(20),
     });
     pr131_ws.file_reviews.insert(
@@ -3974,6 +4071,8 @@ mod tests {
             end_line: Some(12),
             body: "Human draft note".into(),
             posted: false,
+            kind: ManualCommentKind::PrComment,
+            target_phase_id: None,
             created_at: now,
             updated_at: now,
         };
@@ -4009,6 +4108,7 @@ mod tests {
                 Some(DiffLineSide::Modified),
                 Some(5),
                 ov.head_commit_sha.clone(),
+                None,
             )
             .await
             .unwrap();
@@ -4033,7 +4133,7 @@ mod tests {
             FileReviewStatus::Stale
         );
 
-        // Trigger AI review and verify manual drafts/flags/file_reviews survive
+        // Trigger AI review and verify PR drafts/file_reviews survive while flags auto-clear
         backend
             .enqueue_review(
                 pr139.metadata.clone(),
@@ -4053,7 +4153,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1600)).await;
         let ws_after_ai = backend.get_pr_workspace(&key).await.unwrap();
         assert_eq!(ws_after_ai.drafts.len(), 1);
-        assert_eq!(ws_after_ai.flags.len(), 1);
+        assert_eq!(ws_after_ai.flags.len(), 0);
         assert_eq!(ws_after_ai.file_reviews.len(), 1);
 
         // Submit PR vote on an unreviewed PR (#138) -> marks finished and hides from Created
@@ -4235,5 +4335,214 @@ mod tests {
         assert_eq!(after_t42.status, "active");
         assert_eq!(after_t42.comments.len(), before_len + 1);
         assert_eq!(after_t42.comments.last().unwrap().author, "You");
+    }
+
+    #[tokio::test]
+    async fn agent_context_post_rejected_phase_update_and_auto_clear_behavior() {
+        let backend = MockBackend::new();
+        let key = PrKey::new(PrHostType::Azure, "api-core", "131");
+        let ov = backend.get_pr_overview(&key).await.unwrap();
+        let now = Utc::now();
+
+        // 1. AgentContext cannot be posted to the PR
+        let ctx_note = ManualDraftComment {
+            id: "ctx-no-post".into(),
+            comment_type: ReviewCommentType::General,
+            file: None,
+            side: DiffLineSide::Modified,
+            start_line: None,
+            end_line: None,
+            body: "Local only note".into(),
+            posted: false,
+            kind: ManualCommentKind::AgentContext,
+            target_phase_id: Some("020-security-audit.md".into()),
+            created_at: now,
+            updated_at: now,
+        };
+        backend.save_manual_draft(&key, ctx_note.clone()).await.unwrap();
+        assert!(
+            backend
+                .post_manual_comment(&key, ctx_note, None)
+                .await
+                .is_err()
+        );
+
+        // 2. set_pr_flag_phase updates target phase without removing the flag
+        let ws_before = backend.get_pr_workspace(&key).await.unwrap();
+        let flag_id = ws_before.flags[0].id.clone();
+        assert_eq!(
+            ws_before.flags[0].target_phase_id.as_deref(),
+            Some("020-security-audit.md")
+        );
+        let ws_updated = backend
+            .set_pr_flag_phase(&key, &flag_id, None)
+            .await
+            .unwrap();
+        assert_eq!(ws_updated.flags[0].id, flag_id);
+        assert_eq!(ws_updated.flags[0].target_phase_id, None);
+
+        // 3. Simulated failure preserves flags and agent context comments
+        let mut rx = backend.subscribe();
+        backend
+            .enqueue_review(
+                ov.metadata.clone(),
+                ReviewJobConfig {
+                    repo_path: PathBuf::from("/tmp/repo"),
+                    enabled_phase_ids: vec!["010-definition-of-done.md".into()],
+                    model_override: "auto".into(),
+                    persona_name: "None".into(),
+                    per_pr_parallelism: 1,
+                    critic_enabled: false,
+                    custom_instructions: "fail".into(),
+                    is_auto: false,
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(BackendEvent::ReviewError { pr_key, .. }) = rx.recv().await
+                    && pr_key == key
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let ws_after_fail = backend.get_pr_workspace(&key).await.unwrap();
+        assert!(!ws_after_fail.flags.is_empty());
+        assert!(ws_after_fail.total_agent_context_count() > 0);
+        assert!(ws_after_fail.total_pending_manual_draft_count() > 0);
+
+        // 4. Successful review auto-clears snapshotted flags/context while keeping PR drafts & mid-review additions
+        backend
+            .enqueue_review(
+                ov.metadata.clone(),
+                ReviewJobConfig {
+                    repo_path: PathBuf::from("/tmp/repo"),
+                    enabled_phase_ids: vec!["010-definition-of-done.md".into()],
+                    model_override: "auto".into(),
+                    persona_name: "None".into(),
+                    per_pr_parallelism: 1,
+                    critic_enabled: false,
+                    custom_instructions: String::new(),
+                    is_auto: false,
+                },
+            )
+            .await
+            .unwrap();
+        // Add a mid-review agent context note while the mock job is sleeping/running
+        let mid_ctx = ManualDraftComment {
+            id: "ctx-mid-review".into(),
+            comment_type: ReviewCommentType::General,
+            file: None,
+            side: DiffLineSide::Modified,
+            start_line: None,
+            end_line: None,
+            body: "Mid-review note".into(),
+            posted: false,
+            kind: ManualCommentKind::AgentContext,
+            target_phase_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        backend.save_manual_draft(&key, mid_ctx).await.unwrap();
+
+        // Wait until the pipeline transitions to Reviewing (after snapshot) -> actually wait for completion.
+        // Wait: because enqueue_review sleeps 350ms before calling run_mock_pipeline, let's test the
+        // completed clear on a second run where we add mid-review right after ReviewProgressUpdated!
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(BackendEvent::ReviewCompleted(k)) = rx.recv().await
+                    && k == key
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let ws_after_ok = backend.get_pr_workspace(&key).await.unwrap();
+        assert!(ws_after_ok.flags.is_empty());
+        assert_eq!(ws_after_ok.total_agent_context_count(), 0);
+        // Regular PR draft MUST survive
+        assert!(ws_after_ok.drafts.iter().any(|d| d.id == "mock-draft-1"));
+
+        // Second run: verify mid-review addition made AFTER snapshot survives completion
+        backend
+            .toggle_pr_flag(
+                &key,
+                "src/auth/token_refresh.rs".into(),
+                Some(DiffLineSide::Modified),
+                Some(40),
+                ov.head_commit_sha.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        backend
+            .enqueue_review(
+                ov.metadata.clone(),
+                ReviewJobConfig {
+                    repo_path: PathBuf::from("/tmp/repo"),
+                    enabled_phase_ids: vec!["010-definition-of-done.md".into()],
+                    model_override: "auto".into(),
+                    persona_name: "None".into(),
+                    per_pr_parallelism: 1,
+                    critic_enabled: false,
+                    custom_instructions: String::new(),
+                    is_auto: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut added_mid = false;
+            loop {
+                match rx.recv().await {
+                    Ok(BackendEvent::ReviewProgressUpdated(snap)) if snap.pr_key == key && !added_mid => {
+                        added_mid = true;
+                        backend
+                            .save_manual_draft(
+                                &key,
+                                ManualDraftComment {
+                                    id: "ctx-after-snapshot".into(),
+                                    comment_type: ReviewCommentType::General,
+                                    file: None,
+                                    side: DiffLineSide::Modified,
+                                    start_line: None,
+                                    end_line: None,
+                                    body: "Should survive".into(),
+                                    posted: false,
+                                    kind: ManualCommentKind::AgentContext,
+                                    target_phase_id: None,
+                                    created_at: Utc::now(),
+                                    updated_at: Utc::now(),
+                                },
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    Ok(BackendEvent::ReviewCompleted(k)) if k == key => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let ws_final = backend.get_pr_workspace(&key).await.unwrap();
+        assert!(ws_final.flags.is_empty());
+        assert_eq!(ws_final.total_agent_context_count(), 1);
+        assert_eq!(
+            ws_final
+                .drafts
+                .iter()
+                .find(|d| d.is_agent_context())
+                .map(|d| d.id.as_str()),
+            Some("ctx-after-snapshot")
+        );
     }
 }

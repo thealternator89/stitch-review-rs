@@ -16,9 +16,9 @@ use libsqlite3_sys::{
 };
 
 use crate::domain::{
-    CommentLocationOverride, CopilotUsage, DiffLineSide, ManualDraftComment, PersistedPrReview,
-    PhaseProgress, PrDiffFile, PrFileReviewState, PrFlag, PrHostType, PrKey, PrMetadata,
-    PrWorkspaceState, ReviewComment, ReviewCommentType, UsageTelemetrySummary,
+    CommentLocationOverride, CopilotUsage, DiffLineSide, ManualCommentKind, ManualDraftComment,
+    PersistedPrReview, PhaseProgress, PrDiffFile, PrFileReviewState, PrFlag, PrHostType, PrKey,
+    PrMetadata, PrWorkspaceState, ReviewComment, ReviewCommentType, UsageTelemetrySummary,
 };
 use crate::infrastructure::settings::default_data_local_dir;
 
@@ -69,6 +69,7 @@ pub struct PrReviewSummary {
 pub struct PrWorkspaceSummary {
     pub key: PrKey,
     pub manual_draft_count: usize,
+    pub agent_context_count: usize,
     pub flag_count: usize,
     pub finished_file_count: usize,
     pub manual_finished_at: Option<DateTime<Utc>>,
@@ -671,6 +672,7 @@ impl Database {
                             PrWorkspaceSummary {
                                 key,
                                 manual_draft_count: 0,
+                                agent_context_count: 0,
                                 flag_count: 0,
                                 finished_file_count: 0,
                                 manual_finished_at,
@@ -692,7 +694,7 @@ impl Database {
                 guard.0,
                 "SELECT host_type, repository_name, pr_id, COUNT(*)
                  FROM pr_manual_drafts
-                 WHERE posted = 0
+                 WHERE posted = 0 AND comment_kind = 'pr_comment'
                  GROUP BY host_type, repository_name, pr_id",
             )?;
             loop {
@@ -709,6 +711,7 @@ impl Database {
                             .or_insert_with(|| PrWorkspaceSummary {
                                 key,
                                 manual_draft_count: 0,
+                                agent_context_count: 0,
                                 flag_count: 0,
                                 finished_file_count: 0,
                                 manual_finished_at: None,
@@ -716,6 +719,45 @@ impl Database {
                                 metadata: None,
                             })
                             .manual_draft_count = count;
+                    }
+                    SQLITE_DONE => break,
+                    _ => anyhow::bail!("SQLite query failed: {}", unsafe {
+                        last_sqlite_error(guard.0)
+                    }),
+                }
+            }
+        }
+
+        {
+            let stmt = prepare(
+                guard.0,
+                "SELECT host_type, repository_name, pr_id, COUNT(*)
+                 FROM pr_manual_drafts
+                 WHERE comment_kind = 'agent_context'
+                 GROUP BY host_type, repository_name, pr_id",
+            )?;
+            loop {
+                let rc = unsafe { sqlite3_step(stmt.0) };
+                match rc {
+                    SQLITE_ROW => {
+                        let key = PrKey::new(
+                            decode_host_type(&col_text(stmt.0, 0)),
+                            col_text(stmt.0, 1),
+                            col_text(stmt.0, 2),
+                        );
+                        let count = col_i64(stmt.0, 3).max(0) as usize;
+                        map.entry(key.clone())
+                            .or_insert_with(|| PrWorkspaceSummary {
+                                key,
+                                manual_draft_count: 0,
+                                agent_context_count: 0,
+                                flag_count: 0,
+                                finished_file_count: 0,
+                                manual_finished_at: None,
+                                finished_commit_sha: None,
+                                metadata: None,
+                            })
+                            .agent_context_count = count;
                     }
                     SQLITE_DONE => break,
                     _ => anyhow::bail!("SQLite query failed: {}", unsafe {
@@ -746,6 +788,7 @@ impl Database {
                             .or_insert_with(|| PrWorkspaceSummary {
                                 key,
                                 manual_draft_count: 0,
+                                agent_context_count: 0,
                                 flag_count: 0,
                                 finished_file_count: 0,
                                 manual_finished_at: None,
@@ -783,6 +826,7 @@ impl Database {
                             .or_insert_with(|| PrWorkspaceSummary {
                                 key,
                                 manual_draft_count: 0,
+                                agent_context_count: 0,
                                 flag_count: 0,
                                 finished_file_count: 0,
                                 manual_finished_at: None,
@@ -942,13 +986,20 @@ impl Database {
         draft: &ManualDraftComment,
     ) -> anyhow::Result<PrWorkspaceState> {
         let norm = PrKey::new(key.host_type, &key.repository_name, &key.pr_id);
+        let posted = if draft.is_agent_context() {
+            0
+        } else {
+            i64::from(draft.posted)
+        };
+        let target_phase_id = normalize_target_phase_id(draft.target_phase_id.as_deref());
         let guard = self.conn.lock().expect("database mutex poisoned");
         let stmt = prepare(
             guard.0,
             "INSERT INTO pr_manual_drafts (
                 id, host_type, repository_name, pr_id, comment_type, file_path,
-                side, start_line, end_line, body, posted, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                side, start_line, end_line, body, posted, comment_kind,
+                target_phase_id, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                 comment_type = excluded.comment_type,
                 file_path = excluded.file_path,
@@ -957,6 +1008,8 @@ impl Database {
                 end_line = excluded.end_line,
                 body = excluded.body,
                 posted = excluded.posted,
+                comment_kind = excluded.comment_kind,
+                target_phase_id = excluded.target_phase_id,
                 updated_at = excluded.updated_at",
         )?;
         bind_text(guard.0, stmt.0, 1, &draft.id)?;
@@ -969,9 +1022,11 @@ impl Database {
         bind_opt_i64(guard.0, stmt.0, 8, draft.start_line.map(|n| n as i64))?;
         bind_opt_i64(guard.0, stmt.0, 9, draft.end_line.map(|n| n as i64))?;
         bind_text(guard.0, stmt.0, 10, &draft.body)?;
-        bind_i64(guard.0, stmt.0, 11, i64::from(draft.posted))?;
-        bind_i64(guard.0, stmt.0, 12, draft.created_at.timestamp_millis())?;
-        bind_i64(guard.0, stmt.0, 13, draft.updated_at.timestamp_millis())?;
+        bind_i64(guard.0, stmt.0, 11, posted)?;
+        bind_text(guard.0, stmt.0, 12, encode_manual_comment_kind(draft.kind))?;
+        bind_opt_text(guard.0, stmt.0, 13, target_phase_id.as_deref())?;
+        bind_i64(guard.0, stmt.0, 14, draft.created_at.timestamp_millis())?;
+        bind_i64(guard.0, stmt.0, 15, draft.updated_at.timestamp_millis())?;
         step_done(guard.0, stmt.0)?;
         get_pr_workspace_locked(guard.0, &norm)
     }
@@ -1020,6 +1075,7 @@ impl Database {
         get_pr_workspace_locked(guard.0, &norm)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn toggle_pr_flag(
         &self,
         key: &PrKey,
@@ -1027,12 +1083,14 @@ impl Database {
         side: Option<DiffLineSide>,
         line: Option<usize>,
         commit_sha: Option<&str>,
+        target_phase_id: Option<&str>,
         now: DateTime<Utc>,
     ) -> anyhow::Result<PrWorkspaceState> {
         let norm = PrKey::new(key.host_type, &key.repository_name, &key.pr_id);
         let norm_file = file_path.trim().replace('\\', "/");
         let side_str = side.map(encode_diff_side);
         let line_i64 = line.map(|n| n as i64);
+        let norm_phase = normalize_target_phase_id(target_phase_id);
         let guard = self.conn.lock().expect("database mutex poisoned");
         exec_sql(guard.0, "BEGIN IMMEDIATE TRANSACTION;")?;
         let res = (|| {
@@ -1065,8 +1123,8 @@ impl Database {
                     guard.0,
                     "INSERT INTO pr_flags (
                         id, host_type, repository_name, pr_id, file_path,
-                        side, line, commit_sha, created_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        side, line, commit_sha, target_phase_id, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 )?;
                 bind_text(guard.0, ins.0, 1, &id)?;
                 bind_text(guard.0, ins.0, 2, encode_host_type(norm.host_type))?;
@@ -1076,7 +1134,8 @@ impl Database {
                 bind_opt_text(guard.0, ins.0, 6, side_str)?;
                 bind_opt_i64(guard.0, ins.0, 7, line_i64)?;
                 bind_opt_text(guard.0, ins.0, 8, commit_sha.map(str::trim).filter(|s| !s.is_empty()))?;
-                bind_i64(guard.0, ins.0, 9, now.timestamp_millis())?;
+                bind_opt_text(guard.0, ins.0, 9, norm_phase.as_deref())?;
+                bind_i64(guard.0, ins.0, 10, now.timestamp_millis())?;
                 step_done(guard.0, ins.0)?;
             }
             get_pr_workspace_locked(guard.0, &norm)
@@ -1086,6 +1145,86 @@ impl Database {
             Ok(ws) => {
                 exec_sql(guard.0, "COMMIT;")?;
                 Ok(ws)
+            }
+            Err(err) => {
+                let _ = exec_sql(guard.0, "ROLLBACK;");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn set_pr_flag_phase(
+        &self,
+        key: &PrKey,
+        flag_id: &str,
+        target_phase_id: Option<&str>,
+    ) -> anyhow::Result<PrWorkspaceState> {
+        let norm = PrKey::new(key.host_type, &key.repository_name, &key.pr_id);
+        let norm_phase = normalize_target_phase_id(target_phase_id);
+        let guard = self.conn.lock().expect("database mutex poisoned");
+        let stmt = prepare(
+            guard.0,
+            "UPDATE pr_flags
+             SET target_phase_id = ?1
+             WHERE id = ?2 AND host_type = ?3 AND repository_name = ?4 AND pr_id = ?5",
+        )?;
+        bind_opt_text(guard.0, stmt.0, 1, norm_phase.as_deref())?;
+        bind_text(guard.0, stmt.0, 2, flag_id)?;
+        bind_text(guard.0, stmt.0, 3, encode_host_type(norm.host_type))?;
+        bind_text(guard.0, stmt.0, 4, &norm.repository_name)?;
+        bind_text(guard.0, stmt.0, 5, &norm.pr_id)?;
+        step_done(guard.0, stmt.0)?;
+        get_pr_workspace_locked(guard.0, &norm)
+    }
+
+    pub fn clear_pr_agent_inputs(
+        &self,
+        key: &PrKey,
+        flag_ids: &[String],
+        context_draft_ids: &[String],
+    ) -> anyhow::Result<bool> {
+        if flag_ids.is_empty() && context_draft_ids.is_empty() {
+            return Ok(false);
+        }
+        let norm = PrKey::new(key.host_type, &key.repository_name, &key.pr_id);
+        let guard = self.conn.lock().expect("database mutex poisoned");
+        exec_sql(guard.0, "BEGIN IMMEDIATE TRANSACTION;")?;
+        let res = (|| {
+            let mut total_deleted: i64 = 0;
+            for fid in flag_ids {
+                let stmt = prepare(
+                    guard.0,
+                    "DELETE FROM pr_flags
+                     WHERE id = ?1 AND host_type = ?2 AND repository_name = ?3 AND pr_id = ?4",
+                )?;
+                bind_text(guard.0, stmt.0, 1, fid)?;
+                bind_text(guard.0, stmt.0, 2, encode_host_type(norm.host_type))?;
+                bind_text(guard.0, stmt.0, 3, &norm.repository_name)?;
+                bind_text(guard.0, stmt.0, 4, &norm.pr_id)?;
+                step_done(guard.0, stmt.0)?;
+                total_deleted += i64::from(unsafe { sqlite3_changes(guard.0) });
+            }
+            for cid in context_draft_ids {
+                let stmt = prepare(
+                    guard.0,
+                    "DELETE FROM pr_manual_drafts
+                     WHERE id = ?1 AND host_type = ?2 AND repository_name = ?3 AND pr_id = ?4
+                       AND comment_kind = 'agent_context'",
+                )?;
+                bind_text(guard.0, stmt.0, 1, cid)?;
+                bind_text(guard.0, stmt.0, 2, encode_host_type(norm.host_type))?;
+                bind_text(guard.0, stmt.0, 3, &norm.repository_name)?;
+                bind_text(guard.0, stmt.0, 4, &norm.pr_id)?;
+                step_done(guard.0, stmt.0)?;
+                total_deleted += i64::from(unsafe { sqlite3_changes(guard.0) });
+            }
+            Ok::<bool, anyhow::Error>(total_deleted > 0)
+        })();
+
+        match res {
+            Ok(changed) => {
+                exec_sql(guard.0, "COMMIT;")?;
+                Ok(changed)
             }
             Err(err) => {
                 let _ = exec_sql(guard.0, "ROLLBACK;");
@@ -1305,6 +1444,8 @@ fn init_schema(db: *mut sqlite3) -> anyhow::Result<()> {
             end_line INTEGER,
             body TEXT NOT NULL,
             posted INTEGER NOT NULL DEFAULT 0,
+            comment_kind TEXT NOT NULL DEFAULT 'pr_comment',
+            target_phase_id TEXT,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
         );
@@ -1319,6 +1460,7 @@ fn init_schema(db: *mut sqlite3) -> anyhow::Result<()> {
             side TEXT,
             line INTEGER,
             commit_sha TEXT,
+            target_phase_id TEXT,
             created_at INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_pr_flags_pr ON pr_flags(host_type, repository_name, pr_id);
@@ -1334,7 +1476,69 @@ fn init_schema(db: *mut sqlite3) -> anyhow::Result<()> {
             PRIMARY KEY (host_type, repository_name, pr_id, file_path)
         );",
     )?;
-    ensure_pr_reviews_columns(db)
+    ensure_pr_reviews_columns(db)?;
+    ensure_pr_workspace_columns(db)
+}
+
+fn ensure_pr_workspace_columns(db: *mut sqlite3) -> anyhow::Result<()> {
+    {
+        let stmt = prepare(db, "PRAGMA table_info(pr_manual_drafts);")?;
+        let mut has_comment_kind = false;
+        let mut has_target_phase_id = false;
+        loop {
+            let rc = unsafe { sqlite3_step(stmt.0) };
+            match rc {
+                SQLITE_ROW => {
+                    let col_name = col_text(stmt.0, 1);
+                    if col_name == "comment_kind" {
+                        has_comment_kind = true;
+                    } else if col_name == "target_phase_id" {
+                        has_target_phase_id = true;
+                    }
+                }
+                SQLITE_DONE => break,
+                _ => anyhow::bail!("SQLite PRAGMA table_info failed: {}", unsafe {
+                    last_sqlite_error(db)
+                }),
+            }
+        }
+        if !has_comment_kind {
+            exec_sql(
+                db,
+                "ALTER TABLE pr_manual_drafts ADD COLUMN comment_kind TEXT NOT NULL DEFAULT 'pr_comment';",
+            )?;
+        }
+        if !has_target_phase_id {
+            exec_sql(
+                db,
+                "ALTER TABLE pr_manual_drafts ADD COLUMN target_phase_id TEXT;",
+            )?;
+        }
+    }
+
+    {
+        let stmt = prepare(db, "PRAGMA table_info(pr_flags);")?;
+        let mut has_target_phase_id = false;
+        loop {
+            let rc = unsafe { sqlite3_step(stmt.0) };
+            match rc {
+                SQLITE_ROW => {
+                    if col_text(stmt.0, 1) == "target_phase_id" {
+                        has_target_phase_id = true;
+                    }
+                }
+                SQLITE_DONE => break,
+                _ => anyhow::bail!("SQLite PRAGMA table_info failed: {}", unsafe {
+                    last_sqlite_error(db)
+                }),
+            }
+        }
+        if !has_target_phase_id {
+            exec_sql(db, "ALTER TABLE pr_flags ADD COLUMN target_phase_id TEXT;")?;
+        }
+    }
+
+    Ok(())
 }
 
 fn ensure_pr_reviews_columns(db: *mut sqlite3) -> anyhow::Result<()> {
@@ -1510,7 +1714,7 @@ fn get_pr_workspace_locked(db: *mut sqlite3, key: &PrKey) -> anyhow::Result<PrWo
         let stmt = prepare(
             db,
             "SELECT id, comment_type, file_path, side, start_line, end_line,
-                    body, posted, created_at, updated_at
+                    body, posted, comment_kind, target_phase_id, created_at, updated_at
              FROM pr_manual_drafts
              WHERE host_type = ?1 AND repository_name = ?2 AND pr_id = ?3
              ORDER BY created_at ASC",
@@ -1522,12 +1726,13 @@ fn get_pr_workspace_locked(db: *mut sqlite3, key: &PrKey) -> anyhow::Result<PrWo
             let rc = unsafe { sqlite3_step(stmt.0) };
             match rc {
                 SQLITE_ROW => {
+                    let kind = decode_manual_comment_kind(&col_text(stmt.0, 8));
                     let created_at = Utc
-                        .timestamp_millis_opt(col_i64(stmt.0, 8))
+                        .timestamp_millis_opt(col_i64(stmt.0, 10))
                         .single()
                         .unwrap_or_else(Utc::now);
                     let updated_at = Utc
-                        .timestamp_millis_opt(col_i64(stmt.0, 9))
+                        .timestamp_millis_opt(col_i64(stmt.0, 11))
                         .single()
                         .unwrap_or(created_at);
                     state.drafts.push(ManualDraftComment {
@@ -1538,7 +1743,9 @@ fn get_pr_workspace_locked(db: *mut sqlite3, key: &PrKey) -> anyhow::Result<PrWo
                         start_line: col_opt_i64(stmt.0, 4).map(|n| n.max(1) as usize),
                         end_line: col_opt_i64(stmt.0, 5).map(|n| n.max(1) as usize),
                         body: col_text(stmt.0, 6),
-                        posted: col_i64(stmt.0, 7) != 0,
+                        posted: kind != ManualCommentKind::AgentContext && col_i64(stmt.0, 7) != 0,
+                        kind,
+                        target_phase_id: col_opt_text(stmt.0, 9),
                         created_at,
                         updated_at,
                     });
@@ -1552,7 +1759,7 @@ fn get_pr_workspace_locked(db: *mut sqlite3, key: &PrKey) -> anyhow::Result<PrWo
     {
         let stmt = prepare(
             db,
-            "SELECT id, file_path, side, line, commit_sha, created_at
+            "SELECT id, file_path, side, line, commit_sha, target_phase_id, created_at
              FROM pr_flags
              WHERE host_type = ?1 AND repository_name = ?2 AND pr_id = ?3
              ORDER BY created_at ASC",
@@ -1565,7 +1772,7 @@ fn get_pr_workspace_locked(db: *mut sqlite3, key: &PrKey) -> anyhow::Result<PrWo
             match rc {
                 SQLITE_ROW => {
                     let created_at = Utc
-                        .timestamp_millis_opt(col_i64(stmt.0, 5))
+                        .timestamp_millis_opt(col_i64(stmt.0, 6))
                         .single()
                         .unwrap_or_else(Utc::now);
                     state.flags.push(PrFlag {
@@ -1574,6 +1781,7 @@ fn get_pr_workspace_locked(db: *mut sqlite3, key: &PrKey) -> anyhow::Result<PrWo
                         side: col_opt_text(stmt.0, 2).as_deref().map(decode_diff_side),
                         line: col_opt_i64(stmt.0, 3).map(|n| n.max(1) as usize),
                         commit_sha: col_opt_text(stmt.0, 4),
+                        target_phase_id: col_opt_text(stmt.0, 5),
                         created_at,
                     });
                 }
@@ -1619,6 +1827,27 @@ fn get_pr_workspace_locked(db: *mut sqlite3, key: &PrKey) -> anyhow::Result<PrWo
     }
 
     Ok(state)
+}
+
+fn encode_manual_comment_kind(kind: ManualCommentKind) -> &'static str {
+    match kind {
+        ManualCommentKind::PrComment => "pr_comment",
+        ManualCommentKind::AgentContext => "agent_context",
+    }
+}
+
+fn decode_manual_comment_kind(raw: &str) -> ManualCommentKind {
+    if raw.eq_ignore_ascii_case("agent_context") {
+        ManualCommentKind::AgentContext
+    } else {
+        ManualCommentKind::PrComment
+    }
+}
+
+fn normalize_target_phase_id(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
 }
 
 fn encode_comment_type(ct: ReviewCommentType) -> &'static str {
@@ -2420,6 +2649,8 @@ mod tests {
             end_line: Some(12),
             body: "Check error handling".into(),
             posted: false,
+            kind: ManualCommentKind::PrComment,
+            target_phase_id: None,
             created_at: now,
             updated_at: now,
         };
@@ -2442,15 +2673,29 @@ mod tests {
                 Some(DiffLineSide::Original),
                 Some(5),
                 Some("sha-1"),
+                None,
                 now,
             )
             .unwrap();
         assert!(ws.has_line_flag("src/main.rs", DiffLineSide::Original, 5));
         let ws = db
-            .toggle_pr_flag(&key, "src/main.rs", None, None, Some("sha-1"), now)
+            .toggle_pr_flag(
+                &key,
+                "src/main.rs",
+                None,
+                None,
+                Some("sha-1"),
+                Some("020-security.md"),
+                now,
+            )
             .unwrap();
         assert!(ws.has_file_flag("src/main.rs"));
         assert_eq!(ws.flag_count_for_file("src/main.rs"), 2);
+        assert_eq!(
+            ws.file_flag("src/main.rs")
+                .and_then(|f| f.target_phase_id.as_deref()),
+            Some("020-security.md")
+        );
 
         // Toggle off line flag
         let ws = db
@@ -2460,6 +2705,7 @@ mod tests {
                 Some(DiffLineSide::Original),
                 Some(5),
                 Some("sha-1"),
+                None,
                 now,
             )
             .unwrap();
@@ -2498,5 +2744,170 @@ mod tests {
         assert!(ws.manual_finished_at.is_none());
         assert_eq!(ws.flags.len(), 1);
         assert_eq!(ws.file_reviews.len(), 1);
+    }
+
+    #[test]
+    fn agent_context_flag_phases_migration_and_selective_clear() {
+        let db = Database::open_in_memory().unwrap();
+        let key = PrKey::new(PrHostType::Azure, "acme/core", "55");
+        let now = Utc::now();
+
+        // Simulate legacy tables lacking comment_kind and target_phase_id columns
+        {
+            let guard = db.conn.lock().unwrap();
+            exec_sql(
+                guard.0,
+                "DROP TABLE pr_manual_drafts;
+                 DROP TABLE pr_flags;
+                 CREATE TABLE pr_manual_drafts (
+                     id TEXT PRIMARY KEY,
+                     host_type TEXT NOT NULL,
+                     repository_name TEXT NOT NULL,
+                     pr_id TEXT NOT NULL,
+                     comment_type TEXT NOT NULL,
+                     file_path TEXT,
+                     side TEXT NOT NULL DEFAULT 'modified',
+                     start_line INTEGER,
+                     end_line INTEGER,
+                     body TEXT NOT NULL,
+                     posted INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE pr_flags (
+                     id TEXT PRIMARY KEY,
+                     host_type TEXT NOT NULL,
+                     repository_name TEXT NOT NULL,
+                     pr_id TEXT NOT NULL,
+                     file_path TEXT NOT NULL,
+                     side TEXT,
+                     line INTEGER,
+                     commit_sha TEXT,
+                     created_at INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            init_schema(guard.0).unwrap();
+        }
+
+        // Save regular PR comment draft
+        let pr_draft = ManualDraftComment {
+            id: "pr-draft-1".into(),
+            comment_type: ReviewCommentType::Line,
+            file: Some("src/auth.rs".into()),
+            side: DiffLineSide::Modified,
+            start_line: Some(12),
+            end_line: Some(12),
+            body: "Regular PR comment".into(),
+            posted: false,
+            kind: ManualCommentKind::PrComment,
+            target_phase_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        db.save_manual_draft(&key, &pr_draft).unwrap();
+
+        // Save AgentContext drafts (posted=true must be forced to false)
+        let ctx_1 = ManualDraftComment {
+            id: "ctx-1".into(),
+            comment_type: ReviewCommentType::Line,
+            file: Some("src/auth.rs".into()),
+            side: DiffLineSide::Modified,
+            start_line: Some(20),
+            end_line: Some(24),
+            body: "Check nonce reuse".into(),
+            posted: true,
+            kind: ManualCommentKind::AgentContext,
+            target_phase_id: Some(" 020-security.md ".into()),
+            created_at: now,
+            updated_at: now,
+        };
+        let ws = db.save_manual_draft(&key, &ctx_1).unwrap();
+        let saved_ctx = ws.drafts.iter().find(|d| d.id == "ctx-1").unwrap();
+        assert!(saved_ctx.is_agent_context());
+        assert!(!saved_ctx.posted);
+        assert_eq!(saved_ctx.target_phase_id.as_deref(), Some("020-security.md"));
+
+        // Save a flag and update its phase target in place
+        let ws = db
+            .toggle_pr_flag(
+                &key,
+                "src/auth.rs",
+                Some(DiffLineSide::Modified),
+                Some(30),
+                Some("sha-1"),
+                None,
+                now,
+            )
+            .unwrap();
+        let flag_1_id = ws.flags[0].id.clone();
+        assert_eq!(ws.flags[0].target_phase_id, None);
+
+        let ws = db
+            .set_pr_flag_phase(&key, &flag_1_id, Some("020-security.md"))
+            .unwrap();
+        assert_eq!(
+            ws.flags[0].target_phase_id.as_deref(),
+            Some("020-security.md")
+        );
+
+        let summaries = db.list_pr_workspace_summaries().unwrap();
+        let summary = summaries.get(&key).unwrap();
+        assert_eq!(summary.manual_draft_count, 1);
+        assert_eq!(summary.agent_context_count, 1);
+        assert_eq!(summary.flag_count, 1);
+
+        // Add mid-review flag and context note AFTER snapshot
+        let ctx_mid = ManualDraftComment {
+            id: "ctx-mid".into(),
+            comment_type: ReviewCommentType::General,
+            file: None,
+            side: DiffLineSide::Modified,
+            start_line: None,
+            end_line: None,
+            body: "Added mid-review".into(),
+            posted: false,
+            kind: ManualCommentKind::AgentContext,
+            target_phase_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        db.save_manual_draft(&key, &ctx_mid).unwrap();
+        let ws = db
+            .toggle_pr_flag(
+                &key,
+                "src/lib.rs",
+                None,
+                None,
+                Some("sha-1"),
+                None,
+                now,
+            )
+            .unwrap();
+        let flag_mid_id = ws
+            .flags
+            .iter()
+            .find(|f| f.file_path == "src/lib.rs")
+            .unwrap()
+            .id
+            .clone();
+
+        // Clear only snapshotted IDs (also pass pr-draft-1 to confirm comment_kind guard)
+        let changed = db
+            .clear_pr_agent_inputs(
+                &key,
+                &[flag_1_id],
+                &["ctx-1".to_string(), "pr-draft-1".to_string()],
+            )
+            .unwrap();
+        assert!(changed);
+
+        let ws = db.get_pr_workspace(&key).unwrap();
+        assert_eq!(ws.flags.len(), 1);
+        assert_eq!(ws.flags[0].id, flag_mid_id);
+        assert_eq!(ws.drafts.len(), 2);
+        assert!(ws.drafts.iter().any(|d| d.id == "pr-draft-1"));
+        assert!(ws.drafts.iter().any(|d| d.id == "ctx-mid"));
+        assert!(!ws.drafts.iter().any(|d| d.id == "ctx-1"));
     }
 }

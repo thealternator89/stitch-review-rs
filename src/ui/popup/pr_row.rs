@@ -436,7 +436,10 @@ pub fn render_pr_row(
         )
         // Optional manual Mission Control progress pills
         .when(
-            item.manual_draft_count > 0 || item.flag_count > 0 || item.finished_file_count > 0,
+            item.manual_draft_count > 0
+                || item.agent_context_count > 0
+                || item.flag_count > 0
+                || item.finished_file_count > 0,
             |el| {
                 let mut parts = Vec::new();
                 if item.manual_draft_count > 0 {
@@ -444,6 +447,13 @@ pub fn render_pr_row(
                         "{} draft{}",
                         item.manual_draft_count,
                         if item.manual_draft_count == 1 { "" } else { "s" }
+                    ));
+                }
+                if item.agent_context_count > 0 {
+                    parts.push(format!(
+                        "{} agent note{}",
+                        item.agent_context_count,
+                        if item.agent_context_count == 1 { "" } else { "s" }
                     ));
                 }
                 if item.flag_count > 0 {

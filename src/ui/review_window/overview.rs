@@ -2,11 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -15,8 +17,9 @@ use gpui_kit::{
 };
 
 use crate::domain::{
-    CopilotUsage, ExistingPrCommentThread, ManualDraftComment, PersistedPrReview, PrMetadata,
-    PrOverviewData, ReviewComment, ReviewCommentStatus,
+    CopilotUsage, ExistingPrCommentThread, ManualCommentKind, ManualDraftComment,
+    PersistedPrReview, PrMetadata, PrOverviewData, ReviewComment, ReviewCommentStatus,
+    ReviewPhase,
 };
 use crate::ui::components::comment_card::{
     CommentCardCallbacks, render_comment_card, render_critic_status_badge, render_phase_pill,
@@ -25,8 +28,85 @@ use crate::ui::components::comment_card::{
 use crate::ui::components::markdown_view::MarkdownView;
 use crate::ui::theme::{
     color_amber, color_amber_surface, color_blue, color_blue_surface, color_green,
-    color_green_surface, color_red, color_red_surface,
+    color_green_surface, color_purple, color_purple_surface, color_red, color_red_surface,
 };
+
+pub fn resolve_phase_label(phases: &[ReviewPhase], target_phase_id: Option<&str>) -> String {
+    let Some(target) = target_phase_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "All phases".to_string();
+    };
+    phases
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(target))
+        .map(|p| p.title.clone())
+        .unwrap_or_else(|| target.to_string())
+}
+
+#[allow(clippy::type_complexity)]
+pub fn render_phase_target_dropdown(
+    id: impl Into<ElementId>,
+    phases: &[ReviewPhase],
+    selected_phase_id: Option<&str>,
+    prefix_label: Option<&str>,
+    on_select: Rc<dyn Fn(Option<String>, &mut Window, &mut App)>,
+    _cx: &App,
+) -> AnyElement {
+    let selected_norm = selected_phase_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let label_core = resolve_phase_label(phases, selected_norm.as_deref());
+    let btn_label = match prefix_label {
+        Some(prefix) => format!("{prefix}: {label_core}"),
+        None => label_core,
+    };
+    let elem_id: ElementId = id.into();
+    let btn_id = ElementId::Name(format!("{elem_id:?}-btn").into());
+    let menu_phases: Vec<(String, String)> = phases
+        .iter()
+        .map(|p| (p.id.clone(), p.title.clone()))
+        .collect();
+
+    DropdownButton::new(elem_id)
+        .xsmall()
+        .outline()
+        .button(
+            Button::new(btn_id)
+                .outline()
+                .xsmall()
+                .label(btn_label),
+        )
+        .dropdown_menu(move |mut menu, _, _| {
+            let on_all = on_select.clone();
+            let all_label = if selected_norm.is_none() {
+                "✓ All phases".to_string()
+            } else {
+                "All phases".to_string()
+            };
+            menu = menu.item(PopupMenuItem::new(all_label).on_click(move |_, window, cx| {
+                on_all(None, window, cx);
+            }));
+            for (pid, title) in &menu_phases {
+                let on_p = on_select.clone();
+                let pid_owned = pid.clone();
+                let is_active = selected_norm
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(pid));
+                let item_label = if is_active {
+                    format!("✓ {title}")
+                } else {
+                    title.clone()
+                };
+                menu = menu.item(
+                    PopupMenuItem::new(item_label).on_click(move |_, window, cx| {
+                        on_p(Some(pid_owned.clone()), window, cx);
+                    }),
+                );
+            }
+            menu
+        })
+        .into_any_element()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommentsMode {
@@ -41,11 +121,15 @@ pub struct OverviewCallbacks {
     pub on_toggle_rejected: Rc<dyn Fn(String, &mut Window, &mut App)>,
     pub on_save_general_draft: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_post_general_comment: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_set_general_composer_kind: Rc<dyn Fn(ManualCommentKind, &mut Window, &mut App)>,
+    pub on_set_general_composer_phase: Rc<dyn Fn(Option<String>, &mut Window, &mut App)>,
     pub on_post_manual_draft: Rc<dyn Fn(ManualDraftComment, &mut Window, &mut App)>,
     pub on_delete_manual_draft: Rc<dyn Fn(String, &mut Window, &mut App)>,
     pub on_start_edit_draft: Rc<dyn Fn(ManualDraftComment, &mut Window, &mut App)>,
     pub on_save_edit_draft: Rc<dyn Fn(ManualDraftComment, &mut Window, &mut App)>,
     pub on_cancel_edit_draft: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_set_edit_draft_phase: Rc<dyn Fn(Option<String>, &mut Window, &mut App)>,
+    pub on_change_draft_phase: Rc<dyn Fn(ManualDraftComment, Option<String>, &mut Window, &mut App)>,
     pub on_open_reply: Rc<dyn Fn(u64, &mut Window, &mut App)>,
     pub on_submit_reply: Rc<dyn Fn(u64, &mut Window, &mut App)>,
     pub on_cancel_reply: Rc<dyn Fn(&mut Window, &mut App)>,
@@ -60,6 +144,7 @@ pub fn render_overview_panel(
     overview_loading: bool,
     overview_error: Option<&str>,
     review: Option<&PersistedPrReview>,
+    phases: &[ReviewPhase],
     mode: CommentsMode,
     general_drafts: &[&ManualDraftComment],
     general_threads: &[&ExistingPrCommentThread],
@@ -72,8 +157,11 @@ pub fn render_overview_panel(
     expanded_rejected: &HashSet<String>,
     expanded_resolved_threads: &HashSet<u64>,
     general_composer_input: &Entity<TextareaState>,
+    general_composer_kind: ManualCommentKind,
+    general_composer_phase_id: Option<&str>,
     editing_draft_id: Option<&str>,
     edit_draft_input: &Entity<TextareaState>,
+    edit_draft_phase_id: Option<&str>,
     replying_thread_id: Option<u64>,
     reply_input: &Entity<TextareaState>,
     callbacks: &OverviewCallbacks,
@@ -494,27 +582,34 @@ pub fn render_overview_panel(
         ));
     }
 
-    // General manual draft comments
+    // General manual draft comments & agent context notes
     for draft in general_drafts {
         general_section = general_section.child(render_manual_draft_card(
             draft,
+            phases,
             editing_draft_id == Some(draft.id.as_str()),
             edit_draft_input,
+            edit_draft_phase_id,
             posting_ids.contains(&draft.id),
             callbacks.on_start_edit_draft.clone(),
             callbacks.on_save_edit_draft.clone(),
             callbacks.on_cancel_edit_draft.clone(),
+            callbacks.on_set_edit_draft_phase.clone(),
+            callbacks.on_change_draft_phase.clone(),
             callbacks.on_delete_manual_draft.clone(),
             callbacks.on_post_manual_draft.clone(),
             cx,
         ));
     }
 
-    // New general comment composer
+    // New general comment / agent context composer
     let general_has_text = !general_composer_input.read(cx).value().trim().is_empty();
     let on_save_gen = callbacks.on_save_general_draft.clone();
     let on_post_gen = callbacks.on_post_general_comment.clone();
+    let on_gen_kind = callbacks.on_set_general_composer_kind.clone();
+    let on_gen_phase = callbacks.on_set_general_composer_phase.clone();
     let is_posting_gen = posting_ids.contains("new-general-comment");
+    let is_agent_ctx = general_composer_kind == ManualCommentKind::AgentContext;
 
     general_section = general_section.child(
         v_flex()
@@ -523,14 +618,81 @@ pub fn render_overview_panel(
             .gap_2()
             .rounded(theme.radius)
             .border_1()
-            .border_color(theme.border)
-            .bg(theme.sidebar)
+            .border_color(if is_agent_ctx {
+                color_purple()
+            } else {
+                theme.border
+            })
+            .bg(if is_agent_ctx {
+                color_purple_surface()
+            } else {
+                theme.sidebar
+            })
             .child(
-                div()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(theme.muted_foreground)
-                    .child("New general PR comment (no attribution footer)"),
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                ButtonGroup::new("mc-gen-kind-group")
+                                    .outline()
+                                    .xsmall()
+                                    .child(
+                                        Button::new("mc-gen-kind-pr")
+                                            .xsmall()
+                                            .icon(Icon::new(LucideIcon::MessageSquare).xsmall())
+                                            .label("PR Comment")
+                                            .selected(!is_agent_ctx),
+                                    )
+                                    .child(
+                                        Button::new("mc-gen-kind-agent")
+                                            .xsmall()
+                                            .icon(Icon::new(LucideIcon::Sparkles).xsmall())
+                                            .label("Agent Context")
+                                            .selected(is_agent_ctx),
+                                    )
+                                    .on_click(move |clicks: &Vec<usize>, window, cx| {
+                                        if let Some(&ix) = clicks.first() {
+                                            let next = if ix == 1 {
+                                                ManualCommentKind::AgentContext
+                                            } else {
+                                                ManualCommentKind::PrComment
+                                            };
+                                            on_gen_kind(next, window, cx);
+                                        }
+                                    }),
+                            )
+                            .when(is_agent_ctx, |el| {
+                                el.child(render_phase_target_dropdown(
+                                    "mc-gen-phase-dd",
+                                    phases,
+                                    general_composer_phase_id,
+                                    Some("Target"),
+                                    on_gen_phase,
+                                    cx,
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if is_agent_ctx {
+                                color_purple()
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(if is_agent_ctx {
+                                "Passed to AI agent · not posted to PR · auto-cleared after review"
+                            } else {
+                                "New general PR comment (no attribution footer)"
+                            }),
+                    ),
             )
             .child(Textarea::new(general_composer_input).h(px(72.)))
             .child(
@@ -538,30 +700,48 @@ pub fn render_overview_panel(
                     .w_full()
                     .justify_end()
                     .gap_2()
-                    .child(
-                        Button::new("mc-gen-save-draft")
-                            .outline()
-                            .xsmall()
-                            .disabled(!general_has_text || is_posting_gen)
-                            .label("Save Draft")
-                            .on_click(move |_, window, cx| {
-                                on_save_gen(window, cx);
-                            }),
-                    )
-                    .child(
-                        Button::new("mc-gen-post")
-                            .primary()
-                            .xsmall()
-                            .disabled(!general_has_text || is_posting_gen)
-                            .label(if is_posting_gen {
-                                "Posting..."
-                            } else {
-                                "Post Comment"
-                            })
-                            .on_click(move |_, window, cx| {
-                                on_post_gen(window, cx);
-                            }),
-                    ),
+                    .when(is_agent_ctx, |el| {
+                        let on_save = on_save_gen.clone();
+                        el.child(
+                            Button::new("mc-gen-save-agent-note")
+                                .primary()
+                                .xsmall()
+                                .disabled(!general_has_text)
+                                .icon(Icon::new(LucideIcon::Sparkles).xsmall())
+                                .label("Save Agent Note")
+                                .on_click(move |_, window, cx| {
+                                    on_save(window, cx);
+                                }),
+                        )
+                    })
+                    .when(!is_agent_ctx, |el| {
+                        let on_save = on_save_gen.clone();
+                        let on_post = on_post_gen.clone();
+                        el.child(
+                            Button::new("mc-gen-save-draft")
+                                .outline()
+                                .xsmall()
+                                .disabled(!general_has_text || is_posting_gen)
+                                .label("Save Draft")
+                                .on_click(move |_, window, cx| {
+                                    on_save(window, cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("mc-gen-post")
+                                .primary()
+                                .xsmall()
+                                .disabled(!general_has_text || is_posting_gen)
+                                .label(if is_posting_gen {
+                                    "Posting..."
+                                } else {
+                                    "Post Comment"
+                                })
+                                .on_click(move |_, window, cx| {
+                                    on_post(window, cx);
+                                }),
+                        )
+                    }),
             ),
     );
 
@@ -1169,20 +1349,25 @@ pub fn render_remote_thread_card(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn render_manual_draft_card(
     draft: &ManualDraftComment,
+    phases: &[ReviewPhase],
     is_editing: bool,
     edit_input: &Entity<TextareaState>,
+    edit_phase_id: Option<&str>,
     is_posting: bool,
     on_start_edit: Rc<dyn Fn(ManualDraftComment, &mut Window, &mut App)>,
     on_save_edit: Rc<dyn Fn(ManualDraftComment, &mut Window, &mut App)>,
     on_cancel_edit: Rc<dyn Fn(&mut Window, &mut App)>,
+    on_set_edit_phase: Rc<dyn Fn(Option<String>, &mut Window, &mut App)>,
+    on_change_phase: Rc<dyn Fn(ManualDraftComment, Option<String>, &mut Window, &mut App)>,
     on_delete: Rc<dyn Fn(String, &mut Window, &mut App)>,
     on_post: Rc<dyn Fn(ManualDraftComment, &mut Window, &mut App)>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme().clone();
     let draft_id = draft.id.clone();
+    let is_agent_ctx = draft.is_agent_context();
 
-    if draft.posted {
+    if !is_agent_ctx && draft.posted {
         return h_flex()
             .w_full()
             .px_3()
@@ -1217,8 +1402,19 @@ pub fn render_manual_draft_card(
     let draft_for_edit = draft.clone();
     let draft_for_save = draft.clone();
     let draft_for_post = draft.clone();
+    let draft_for_phase = draft.clone();
     let id_for_del = draft.id.clone();
     let edit_has_text = !edit_input.read(cx).value().trim().is_empty();
+    let accent = if is_agent_ctx {
+        color_purple()
+    } else {
+        color_amber()
+    };
+    let surface = if is_agent_ctx {
+        color_purple_surface()
+    } else {
+        color_amber_surface()
+    };
 
     let mut card = v_flex()
         .w_full()
@@ -1226,8 +1422,8 @@ pub fn render_manual_draft_card(
         .gap_2()
         .rounded(theme.radius)
         .border_1()
-        .border_color(color_amber())
-        .bg(color_amber_surface())
+        .border_color(accent)
+        .bg(surface)
         .child(
             h_flex()
                 .w_full()
@@ -1238,17 +1434,41 @@ pub fn render_manual_draft_card(
                     h_flex()
                         .gap_1p5()
                         .items_center()
+                        .flex_wrap()
                         .child(
-                            div()
+                            h_flex()
+                                .gap_1()
+                                .items_center()
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded(px(4.))
                                 .bg(theme.background)
                                 .text_xs()
                                 .font_semibold()
-                                .text_color(color_amber())
-                                .child("Draft"),
+                                .text_color(accent)
+                                .when(is_agent_ctx, |el| {
+                                    el.child(Icon::new(LucideIcon::Sparkles).xsmall())
+                                })
+                                .child(if is_agent_ctx {
+                                    "Agent Context"
+                                } else {
+                                    "Draft"
+                                }),
                         )
+                        .when(is_agent_ctx && !is_editing, |el| {
+                            let on_ch = on_change_phase.clone();
+                            let d_ch = draft_for_phase.clone();
+                            el.child(render_phase_target_dropdown(
+                                ElementId::Name(format!("mc-draft-phase-{draft_id}").into()),
+                                phases,
+                                draft.target_phase_id.as_deref(),
+                                None,
+                                Rc::new(move |next_phase, window, cx| {
+                                    on_ch(d_ch.clone(), next_phase, window, cx);
+                                }),
+                                cx,
+                            ))
+                        })
                         .when(draft.start_line.is_some(), |el| {
                             let label = match (draft.start_line, draft.end_line) {
                                 (Some(s), Some(e)) if s != e => format!("Lines {s}-{e}"),
@@ -1273,7 +1493,11 @@ pub fn render_manual_draft_card(
                                     .ghost()
                                     .xsmall()
                                     .icon(Icon::new(LucideIcon::Trash).xsmall())
-                                    .tooltip("Delete draft")
+                                    .tooltip(if is_agent_ctx {
+                                        "Delete agent note"
+                                    } else {
+                                        "Delete draft"
+                                    })
                                     .on_click(move |_, window, cx| {
                                         on_delete(id_for_del.clone(), window, cx);
                                     }),
@@ -1288,22 +1512,40 @@ pub fn render_manual_draft_card(
                                         on_start_edit(draft_for_edit.clone(), window, cx);
                                     }),
                             )
-                            .child(
-                                Button::new(ElementId::Name(format!("mc-draft-post-{draft_id}").into()))
-                                    .primary()
-                                    .xsmall()
-                                    .disabled(is_posting)
-                                    .label(if is_posting { "Posting..." } else { "Post" })
-                                    .on_click(move |_, window, cx| {
-                                        on_post(draft_for_post.clone(), window, cx);
-                                    }),
-                            ),
+                            .when(!is_agent_ctx, |b_el| {
+                                let on_p = on_post.clone();
+                                let d_p = draft_for_post.clone();
+                                b_el.child(
+                                    Button::new(ElementId::Name(format!("mc-draft-post-{draft_id}").into()))
+                                        .primary()
+                                        .xsmall()
+                                        .disabled(is_posting)
+                                        .label(if is_posting { "Posting..." } else { "Post" })
+                                        .on_click(move |_, window, cx| {
+                                            on_p(d_p.clone(), window, cx);
+                                        }),
+                                )
+                            }),
                     )
                 }),
         );
 
     if is_editing {
         card = card
+            .when(is_agent_ctx, |el| {
+                el.child(
+                    h_flex().gap_2().items_center().child(
+                        render_phase_target_dropdown(
+                            ElementId::Name(format!("mc-draft-edit-phase-{draft_id}").into()),
+                            phases,
+                            edit_phase_id,
+                            Some("Target"),
+                            on_set_edit_phase,
+                            cx,
+                        ),
+                    ),
+                )
+            })
             .child(Textarea::new(edit_input).h(px(64.)))
             .child(
                 h_flex()
@@ -1324,7 +1566,7 @@ pub fn render_manual_draft_card(
                             .primary()
                             .xsmall()
                             .disabled(!edit_has_text)
-                            .label("Save Draft")
+                            .label(if is_agent_ctx { "Save Note" } else { "Save Draft" })
                             .on_click(move |_, window, cx| {
                                 on_save_edit(draft_for_save.clone(), window, cx);
                             }),
